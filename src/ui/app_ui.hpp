@@ -1,0 +1,234 @@
+#pragma once
+
+#include "core/config.hpp"
+#include "core/cover_loader.hpp"
+#include "core/i18n.hpp"
+#include "core/logger.hpp"
+#include "core/telemetry.hpp"
+#include "core/ui_sounds.hpp"
+#include "ui/deko_renderer.hpp"
+#include "video/video_decoder.hpp"
+
+#include <SDL2/SDL.h>
+#include <SDL2/SDL_ttf.h>
+#include <switch.h>
+
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace switchlink {
+
+enum class UiScreen {
+    FirstRunLanguage,
+    FirstRunNetOffer,
+    MainMenu,
+    HostPicker,
+    Settings,
+    NetworkTest,
+    Streaming
+};
+
+enum class SettingsTab {
+    Handheld = 0,
+    Docked = 1,
+    Network = 2,
+    App = 3
+};
+
+class AppUI {
+public:
+    AppUI(AppConfig& config, Logger& logger, TelemetryStore& telemetry, I18n& i18n);
+    ~AppUI();
+
+    bool init();
+    void shutdown();
+
+    void set_connect_callback(std::function<void(uint64_t)> cb) { on_connect_ = std::move(cb); }
+    void set_scan_hosts_callback(std::function<void()> cb) { on_scan_hosts_ = std::move(cb); }
+    void set_net_test_callback(std::function<void()> cb) { on_net_test_ = std::move(cb); }
+    void set_disconnect_callback(std::function<void()> cb) { on_disconnect_ = std::move(cb); }
+    void set_quit_game_callback(std::function<void()> cb) { on_quit_game_ = std::move(cb); }
+    void set_sdl_event_callback(std::function<void(const SDL_Event&)> cb) { on_sdl_event_ = std::move(cb); }
+    void set_frame_consumer(std::function<bool(DecodedFrameNV12&)> cb) { on_consume_frame_ = std::move(cb); }
+    void set_frame_waiter(std::function<bool(int)> cb) { on_wait_frame_ = std::move(cb); }
+    void set_guide_pulse_callback(std::function<void()> cb) { on_guide_pulse_ = std::move(cb); }
+    void set_focus_lost_callback(std::function<void()> cb) { on_focus_lost_ = std::move(cb); }
+    void set_fast_input_callback(std::function<void()> cb) { on_fast_input_ = std::move(cb); }
+    void set_touch_callback(std::function<void(int, uint64_t, float, float)> cb) { on_touch_ = std::move(cb); }
+    void set_manual_ip_callback(std::function<void(const std::string&)> cb) { on_manual_ip_ = std::move(cb); }
+    void set_host_disconnected_checker(std::function<bool()> cb) { on_check_host_disc_ = std::move(cb); }
+    void set_desktop_failed_checker(std::function<bool()> cb) { on_check_desktop_fail_ = std::move(cb); }
+
+    void upload_video_frame(DecodedFrameNV12& frame);
+    void clear_video_frame();
+    void set_screen(UiScreen screen) { screen_ = screen; }
+    UiScreen screen() const { return screen_; }
+    SDL_GameController* controller() const { return controller_; }
+    SDL_JoystickID controller_instance_id() const;
+
+    bool poll_and_render();
+
+private:
+    struct FontGroup {
+        TTF_Font* title = nullptr;
+        TTF_Font* body = nullptr;
+        TTF_Font* small = nullptr;
+    };
+
+    struct Particle {
+        float x = 0.0f, y = 0.0f;
+        float vx = 0.0f, vy = 0.0f;
+        float size = 4.0f;
+        uint8_t r = 80, g = 180, b = 255, a = 60;
+    };
+
+    bool load_fonts();
+    void load_romfs_assets();
+    void free_romfs_assets();
+    void init_particles();
+    void update_and_draw_background(float dt);
+    void start_fade_out_then(std::function<void()> action);
+    void trigger_home_shortcut_install();
+    void begin_connect_to_host(const std::string& ip, uint64_t game_id, bool check_first_time_offer);
+    void launch_stream_with_tutorial_check(uint64_t game_id);
+
+    const FontGroup& active_fonts() const;
+    const FontGroup& fonts_for_lang(int lang_idx) const;
+
+    int current_tab_row_count() const;
+    int main_tile_count() const;
+    void switch_settings_tab(int delta);
+    void apply_net_test_recommendations();
+    DekoTexture* get_or_load_cover(uint64_t game_id);
+    void clear_cover_cache();
+
+    void handle_action_up();
+    void handle_action_down();
+    void handle_action_left();
+    void handle_action_right();
+    void handle_action_confirm();
+    void handle_action_back();
+    void handle_click_at(int x, int y);
+
+    void cycle_selected_host(int dir);
+    void adjust_setting(int row, int dir);
+    std::string current_host_display() const;
+    std::string preset_display_name(ProfilePreset p) const;
+    std::string quality_display_name(QualityPreset q) const;
+    std::string filter_display_name(VideoFilter f) const;
+    std::string bitrate_display_name(int kbps) const;
+    void open_manual_ip_keyboard();
+    bool poll_stream_sdl_events();
+    void handle_side_menu_action(int btn);
+    void render_side_menu();
+    void render_hotkeys_tutorial_popup();
+    void render_applet_warning_popup();
+    void render_desktop_fail_popup();
+
+    void render_first_run();
+    void render_first_run_net_offer();
+    void render_main_menu();
+    void render_host_picker();
+    void render_settings();
+    void render_network_test();
+    void render_streaming();
+    void render_overlay(const StreamStats& stats);
+
+    void draw_rect(const SDL_Rect& r, SDL_Color fill, SDL_Color border, int border_w = 2);
+    void draw_vgradient(float x, float y, float w, float h, uint8_t r, uint8_t g, uint8_t b, uint8_t a_top, uint8_t a_bot, int steps = 16);
+    void draw_rounded_card(const SDL_Rect& r, SDL_Color fill, SDL_Color border, int radius = 10, int border_w = 2);
+    void draw_icon(const std::string& category, const std::string& name, float x, float y, float w, float h, uint8_t alpha = 255);
+    int draw_button_hint(const std::string& btn_icon, const std::string& label, int x, int y, bool align_right = false);
+    void draw_footer(const std::vector<std::pair<std::string, std::string>>& left_actions,
+                     const std::vector<std::pair<std::string, std::string>>& right_globals);
+    void draw_text(TTF_Font* font, const std::string& text, int x, int y, SDL_Color color, bool center_x = false, bool center_y = false);
+    void draw_text_wrapped(TTF_Font* font, const std::string& text, int x, int y, int max_w, int line_step, SDL_Color color, bool center_x = false);
+
+    AppConfig& config_;
+    Logger& logger_;
+    TelemetryStore& telemetry_;
+    I18n& i18n_;
+
+    DekoRenderer deko_;
+    UiSounds sounds_;
+    SDL_GameController* controller_ = nullptr;
+    DecodedFrameNV12 current_video_frame_;
+    DecodedFrameNV12 side_video_frame_;
+    bool has_video_frame_ = false;
+    bool has_side_frame_ = false;
+    bool touch_was_down_ = false;
+    bool was_in_focus_ = true;
+    bool was_docked_ = false;
+    bool is_applet_mode_ = false;
+    bool side_menu_open_ = false;
+    int side_menu_focus_ = 0;
+    HidTouchScreenState prev_stream_touch_{};
+
+    FontGroup font_groups_[3]{};
+    DekoTexture* bg_tex_ = nullptr;
+    std::unordered_map<std::string, DekoTexture*> romfs_icons_;
+    std::vector<Particle> particles_;
+    uint64_t last_frame_ms_ = 0;
+    int stick_dir_x_ = 0;
+    int stick_dir_y_ = 0;
+    uint64_t stick_next_ms_ = 0;
+
+    float fade_alpha_ = 1.0f;
+    int fade_dir_ = -1; // -1: fading in from black, +1: fading out to black, 0: idle
+    std::function<void()> pending_fade_action_;
+
+    UiScreen screen_ = UiScreen::MainMenu;
+    UiScreen net_test_return_screen_ = UiScreen::Settings;
+    SettingsTab settings_tab_ = SettingsTab::Handheld;
+
+    int main_tab_ = 0; // 0: Games, 1: Users (PCs)
+    int tile_focus_ = 0;
+    float tile_scroll_ = 0.0f;
+    float tile_scroll_target_ = 0.0f;
+    int settings_focus_ = 0;
+    int net_offer_focus_ = 0;
+    int picker_focus_ = 0;
+    int net_result_focus_ = 0;
+    bool net_rec_applied_ = false;
+    bool show_hotkeys_popup_ = false;
+    bool show_applet_popup_ = false;
+    bool show_desktop_fail_popup_ = false;
+    uint64_t pending_stream_game_id_ = 0;
+    std::string log_clear_status_;
+    std::string toast_text_;
+    uint64_t toast_until_ms_ = 0;
+
+    std::unordered_map<uint64_t, DekoTexture*> cover_textures_;
+    std::unordered_set<uint64_t, std::hash<uint64_t>> cover_failed_;
+    std::mutex cover_mutex_;
+    std::unordered_set<uint64_t> cover_fetching_;
+    std::unordered_map<uint64_t, DecodedCoverRGBA> cover_decoded_ready_;
+
+    SDL_Rect btn_first_run_ok_{460, 560, 360, 64};
+    SDL_Rect btn_offer_run_{260, 440, 350, 68};
+    SDL_Rect btn_offer_skip_{670, 440, 350, 68};
+
+    std::function<void(uint64_t)> on_connect_;
+    std::function<void()> on_scan_hosts_;
+    std::function<void()> on_net_test_;
+    std::function<void()> on_disconnect_;
+    std::function<void()> on_quit_game_;
+    std::function<void(const SDL_Event&)> on_sdl_event_;
+    std::function<bool(DecodedFrameNV12&)> on_consume_frame_;
+    std::function<bool(int)> on_wait_frame_;
+    double late_latch_wait_ms_ = 0.0;
+    std::function<void()> on_guide_pulse_;
+    std::function<void()> on_focus_lost_;
+    std::function<void()> on_fast_input_;
+    std::function<void(int, uint64_t, float, float)> on_touch_;
+    std::function<void(const std::string&)> on_manual_ip_;
+    std::function<bool()> on_check_host_disc_;
+    std::function<bool()> on_check_desktop_fail_;
+};
+
+} // namespace switchlink

@@ -1,0 +1,185 @@
+#pragma once
+
+#include "core/config.hpp"
+#include "core/i18n.hpp"
+#include "core/logger.hpp"
+#include "core/telemetry.hpp"
+#include "video/video_decoder.hpp"
+
+#include <SDL2/SDL.h>
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+extern "C" {
+#include <ihslib/client.h>
+#include <ihslib/session.h>
+#include <ihslib/hid/sdl.h>
+}
+
+struct OpusDecoder;
+
+namespace switchlink {
+
+class SteamClient {
+public:
+    SteamClient(AppConfig& config, Logger& logger, TelemetryStore& telemetry, const I18n& i18n);
+    ~SteamClient();
+
+    SteamClient(const SteamClient&) = delete;
+    SteamClient& operator=(const SteamClient&) = delete;
+
+    bool start_connect(uint64_t game_id = 0);
+    bool start_discovery_only();
+    bool ping_manual_ip(const std::string& ip);
+    bool start_network_test();
+    void stop();
+
+    void tick();
+    using ControllerGetter = std::function<SDL_GameController*()>;
+    void set_controller_getter(ControllerGetter getter) { get_controller_ = std::move(getter); }
+    void handle_sdl_event(const SDL_Event& ev);
+    void poll_fast_input();
+    void send_guide_pulse();
+    void send_quit_game();
+    void on_focus_lost();
+    void send_touch_event(int kind, uint64_t finger_id, float x, float y);
+    bool wait_for_video_frame(int max_wait_ms);
+    bool consume_video_frame(DecodedFrameNV12& out_frame);
+    bool take_host_disconnected() { return host_disconnected_.exchange(false); }
+    bool take_desktop_capture_failed() { return desktop_capture_failed_.exchange(false); }
+
+private:
+    bool init_ihs_client();
+    bool load_or_create_identity();
+    void save_identity(IHS_Client* client);
+    std::string generate_pin() const;
+    void request_streaming(const IHS_HostInfo& host);
+
+    void start_decode_worker();
+    void stop_decode_worker();
+    void decode_worker_loop();
+    void start_net_test_worker(const std::string& host_ip);
+    void stop_net_test_worker();
+    void net_test_worker_loop(std::string host_ip);
+    void close_audio();
+
+    // IHS_Client callbacks
+    static void on_discovered(IHS_Client* client, const IHS_HostInfo* host, void* context);
+    static void on_auth_progress(IHS_Client* client, const IHS_HostInfo* host, void* context);
+    static void on_auth_success(IHS_Client* client, const IHS_HostInfo* host, uint64_t steam_id, void* context);
+    static void on_auth_failed(IHS_Client* client, const IHS_HostInfo* host, IHS_AuthorizationResult result, void* context);
+    static void on_stream_progress(IHS_Client* client, const IHS_HostInfo* host, void* context);
+    static void on_stream_success(IHS_Client* client, const IHS_HostInfo* host, const IHS_SocketAddress* address,
+                                  const uint8_t* session_key, size_t session_key_len, void* context);
+    static void on_stream_failed(IHS_Client* client, const IHS_HostInfo* host, IHS_StreamingResult result, void* context);
+
+    // IHS_Session callbacks
+    static void on_session_configuring(IHS_Session* session, IHS_SessionConfig* config, void* context);
+    static void on_session_connected(IHS_Session* session, void* context);
+    static void on_session_disconnected(IHS_Session* session, void* context);
+    static void on_activity_changed(IHS_Session* session, uint64_t game_id, const char* game_name, void* context);
+    static void on_net_test_packet(uint32_t bytes, uint16_t packet_id, uint32_t host_target_kbps, void* context);
+
+    // IHS_Video callbacks
+    static int on_video_start(IHS_Session* session, const IHS_StreamVideoConfig* config, void* context);
+    static IHS_StreamVideoSubmitResult on_video_submit(IHS_Session* session, IHS_Buffer* data,
+                                                       IHS_StreamVideoFrameFlag flags, void* context);
+    static void on_video_stop(IHS_Session* session, void* context);
+
+    // IHS_Audio callbacks
+    static int on_audio_start(IHS_Session* session, const IHS_StreamAudioConfig* config, void* context);
+    static int on_audio_submit(IHS_Session* session, IHS_Buffer* data, void* context);
+    static void on_audio_stop(IHS_Session* session, void* context);
+
+    static void on_ihs_log(IHS_LogLevel level, const char* tag, const char* message);
+
+    SDL_JoystickID active_controller_instance_id() const;
+    static size_t hid_list_count(void* context);
+    static int hid_list_index(SDL_JoystickID instance_id, void* context);
+    static SDL_JoystickID hid_list_instance_id(int index, void* context);
+    static SDL_GameController* hid_list_controller(int index, void* context);
+
+    AppConfig& config_;
+    Logger& logger_;
+    TelemetryStore& telemetry_;
+    const I18n& i18n_;
+    VideoDecoder decoder_;
+
+    uint64_t device_id_ = 0;
+    uint8_t secret_key_[32]{};
+    IHS_ClientConfig client_cfg_{};
+
+    IHS_Client* client_ = nullptr;
+    IHS_Session* session_ = nullptr;
+    IHS_HIDProvider* hid_provider_ = nullptr;
+    ControllerGetter get_controller_;
+
+    OpusDecoder* opus_decoder_ = nullptr;
+    SDL_AudioDeviceID audio_dev_ = 0;
+    int audio_channels_ = 2;
+    int audio_freq_ = 48000;
+
+    std::mutex state_mutex_;
+    bool host_locked_ = false;
+    bool connect_on_discover_ = false;
+    IHS_HostInfo current_host_{};
+    std::string current_pin_ = "0000";
+
+    bool has_pending_session_ = false;
+    IHS_SessionInfo pending_session_info_{};
+
+    std::mutex decode_mutex_;
+    std::condition_variable decode_cv_;
+    struct QueuedVideoPacket { uint16_t frame_id = 0; std::vector<uint8_t> data; };
+    std::deque<QueuedVideoPacket> packet_queue_;
+    std::thread decode_thread_;
+    bool decode_running_ = false;
+    std::atomic<bool> need_keyframe_{false};
+    std::atomic<bool> wait_for_keyframe_{false};
+
+    std::mutex frame_mutex_;
+    std::condition_variable frame_cv_;
+    DecodedFrameNV12 latest_frame_;
+    bool has_new_frame_ = false;
+    bool hid_input_dirty_ = false;
+    bool touch_mouse_down_ = false;
+    uint64_t touch_primary_finger_ = 0;
+    bool video_started_ = false;
+    bool desktop_fallback_used_ = false;
+    std::chrono::steady_clock::time_point session_connected_at_{};
+    int guide_pulse_phase_ = 0; // 0: idle, 1: wait 25ms after reset -> press Guide, 2: wait 80ms -> release
+    std::chrono::steady_clock::time_point guide_pulse_due_{};
+
+    std::chrono::steady_clock::time_point rate_window_start_{};
+    size_t window_bytes_ = 0;
+    uint32_t window_frames_ = 0;
+    uint64_t total_frames_decoded_ = 0;
+    uint64_t total_frames_dropped_ = 0;
+    std::atomic<uint64_t> core1_busy_ticks_{0};
+    std::atomic<uint64_t> core2_audio_ticks_{0};
+    uint64_t last_core2_net_ticks_ = 0;
+
+    uint64_t pending_game_id_ = 0;
+    std::atomic<bool> net_test_mode_{false};
+    std::atomic<bool> host_disconnected_{false};
+    std::atomic<bool> desktop_capture_failed_{false};
+    std::atomic<bool> net_test_running_{false};
+    std::atomic<bool> net_test_stop_requested_{false};
+    std::atomic<uint64_t> net_test_bucket_bytes_{0};
+    std::atomic<uint64_t> net_test_total_bytes_{0};
+    std::atomic<uint64_t> net_test_packets_{0};
+    std::atomic<uint64_t> net_test_last_idr_tick_{0};
+    std::atomic<uint32_t> net_test_host_target_kbps_{0};
+    std::thread net_test_thread_;
+};
+
+} // namespace switchlink

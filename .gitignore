@@ -1,0 +1,13 @@
+# Build directories & release artifacts (published via GitHub Releases)
+/build*/
+/dist/
+*.nro
+*.elf
+*.nacp
+*.dksh
+
+# Temporary installer payload & editor files
+/installer/switchlink.nro
+.DS_Store
+*.swp
+*~

@@ -1,0 +1,2222 @@
+#include "ui/app_ui.hpp"
+#include "core/cover_loader.hpp"
+#include "core/platform.hpp"
+#include "core/shortcut_installer.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <iomanip>
+#include <jpeglib.h>
+#include <pthread.h>
+#include <sstream>
+#include <vector>
+
+namespace switchlink {
+
+namespace {
+constexpr int kLogicalW = 1280;
+constexpr int kLogicalH = 720;
+
+constexpr const char* kSwitchFaceLabelMapping =
+    "000038f853776974636820436f6e7400,Switch Controller,"
+    "a:b0,b:b1,back:b11,dpdown:b15,dpleft:b12,dpright:b14,dpup:b13,"
+    "leftshoulder:b6,leftstick:b4,lefttrigger:b8,leftx:a0,lefty:a1,"
+    "rightshoulder:b7,rightstick:b5,righttrigger:b9,rightx:a2,righty:a3,"
+    "start:b10,x:b2,y:b3,";
+
+const SDL_Color kBgColor       = {10, 16, 28, 255};
+const SDL_Color kPanelColor    = {20, 30, 48, 220};
+const SDL_Color kCardColor     = {26, 38, 62, 230};
+const SDL_Color kCardFocus     = {38, 64, 108, 245};
+const SDL_Color kHintBgColor   = {14, 22, 36, 235};
+const SDL_Color kAccentColor   = {46, 124, 246, 255};
+const SDL_Color kAccentHover   = {76, 155, 255, 255};
+const SDL_Color kBorderNormal  = {62, 84, 122, 200};
+const SDL_Color kBorderFocus   = {120, 198, 255, 255};
+const SDL_Color kTextPrimary   = {242, 246, 255, 255};
+const SDL_Color kTextMuted     = {156, 174, 202, 255};
+const SDL_Color kGoodGreen     = {86, 228, 138, 255};
+const SDL_Color kWarnYellow    = {252, 202, 82, 255};
+
+bool point_in_rect(int x, int y, const SDL_Rect& r) {
+    return x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
+}
+
+const char* flag_code_for_lang(int index) {
+    static const char* const kFlags[I18n::kLangCount] = {
+        "gb", "ru", "es", "de", "pt", "cn", "jp", "kr"
+    };
+    return (index >= 0 && index < I18n::kLangCount) ? kFlags[index] : "gb";
+}
+
+struct CachedTextEntry {
+    DekoRenderer* owner = nullptr;
+    TTF_Font* font = nullptr;
+    std::string text;
+    SDL_Color color{};
+    DekoTexture* tex = nullptr;
+    int w = 0;
+    int h = 0;
+    uint64_t last_use = 0;
+};
+
+std::vector<CachedTextEntry> g_text_cache;
+uint64_t g_text_cache_tick = 0;
+
+void clear_text_cache_for(DekoRenderer* owner) {
+    for (auto it = g_text_cache.begin(); it != g_text_cache.end();) {
+        if (!owner || it->owner == owner) {
+            if (it->tex && it->owner) it->owner->destroy_texture(it->tex);
+            it = g_text_cache.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+DekoTexture* load_jpeg_file_to_tex(DekoRenderer& deko, const char* path) {
+    FILE* f = std::fopen(path, "rb");
+    if (!f) return nullptr;
+    jpeg_decompress_struct cinfo{};
+    jpeg_error_mgr jerr{};
+    cinfo.err = jpeg_std_error(&jerr);
+    jpeg_create_decompress(&cinfo);
+    jpeg_stdio_src(&cinfo, f);
+    if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
+        jpeg_destroy_decompress(&cinfo);
+        std::fclose(f);
+        return nullptr;
+    }
+    cinfo.out_color_space = JCS_RGB;
+    jpeg_start_decompress(&cinfo);
+    const int w = static_cast<int>(cinfo.output_width);
+    const int h = static_cast<int>(cinfo.output_height);
+    std::vector<uint8_t> rgb(static_cast<size_t>(w) * 3u);
+    std::vector<uint8_t> rgba(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+    while (cinfo.output_scanline < cinfo.output_height) {
+        const int y = static_cast<int>(cinfo.output_scanline);
+        JSAMPROW row = rgb.data();
+        jpeg_read_scanlines(&cinfo, &row, 1);
+        uint8_t* dst = rgba.data() + static_cast<size_t>(y) * static_cast<size_t>(w) * 4u;
+        for (int x = 0; x < w; ++x) {
+            dst[x * 4 + 0] = rgb[x * 3 + 0];
+            dst[x * 4 + 1] = rgb[x * 3 + 1];
+            dst[x * 4 + 2] = rgb[x * 3 + 2];
+            dst[x * 4 + 3] = 255;
+        }
+    }
+    jpeg_finish_decompress(&cinfo);
+    jpeg_destroy_decompress(&cinfo);
+    std::fclose(f);
+    return deko.create_rgba_texture(rgba.data(), w, h, w * 4);
+}
+
+DekoTexture* load_rgba_file_to_tex(DekoRenderer& deko, const std::string& path) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return nullptr;
+    uint32_t dims[2]{};
+    if (std::fread(dims, sizeof(uint32_t), 2, f) != 2 || dims[0] == 0 || dims[1] == 0 || dims[0] > 1024 || dims[1] > 1024) {
+        std::fclose(f);
+        return nullptr;
+    }
+    const size_t nbytes = static_cast<size_t>(dims[0]) * static_cast<size_t>(dims[1]) * 4u;
+    std::vector<uint8_t> buf(nbytes);
+    if (std::fread(buf.data(), 1, nbytes, f) != nbytes) {
+        std::fclose(f);
+        return nullptr;
+    }
+    std::fclose(f);
+    return deko.create_rgba_texture(buf.data(), static_cast<int>(dims[0]), static_cast<int>(dims[1]), static_cast<int>(dims[0] * 4u));
+}
+
+} // namespace
+
+AppUI::AppUI(AppConfig& config, Logger& logger, TelemetryStore& telemetry, I18n& i18n)
+    : config_(config), logger_(logger), telemetry_(telemetry), i18n_(i18n) {
+    screen_ = config_.first_run ? UiScreen::FirstRunLanguage : UiScreen::MainMenu;
+    was_docked_ = AppConfig::is_docked_now();
+    settings_tab_ = was_docked_ ? SettingsTab::Docked : SettingsTab::Handheld;
+}
+
+AppUI::~AppUI() {
+    shutdown();
+}
+
+bool AppUI::init() {
+    if (SDL_Init(SDL_INIT_GAMECONTROLLER | SDL_INIT_AUDIO) != 0) {
+        logger_.error(std::string("SDL_Init failed: ") + SDL_GetError());
+        return false;
+    }
+
+    hidInitializeTouchScreen();
+    const AppletType atype = appletGetAppletType();
+    is_applet_mode_ = (atype != AppletType_Application && atype != AppletType_SystemApplication);
+    show_applet_popup_ = is_applet_mode_;
+
+    SDL_GameControllerAddMapping(kSwitchFaceLabelMapping);
+
+    if (!deko_.init(logger_)) {
+        logger_.error("Failed to initialize DekoRenderer");
+        return false;
+    }
+    if (TTF_Init() != 0) return false;
+
+    const int joy_count = SDL_NumJoysticks();
+    for (int i = 0; i < joy_count; ++i) {
+        if (SDL_IsGameController(i)) {
+            controller_ = SDL_GameControllerOpen(i);
+            if (controller_) break;
+        }
+    }
+
+    if (!load_fonts()) return false;
+    load_romfs_assets();
+    init_particles();
+    sounds_.set_volume(config_.ui_sound_volume);
+    sounds_.init();
+    sounds_.play(show_applet_popup_ ? UiSfx::Warn : UiSfx::Boot);
+
+    fade_alpha_ = 1.0f;
+    fade_dir_ = -1;
+    last_frame_ms_ = SDL_GetTicks64();
+    return true;
+}
+
+void AppUI::load_romfs_assets() {
+    bg_tex_ = load_jpeg_file_to_tex(deko_, "romfs:/bg.jpg");
+    const char* cats[3] = {"buttons", "flags", "icons"};
+    for (const char* cat : cats) {
+        std::error_code ec;
+        const std::string dir = std::string("romfs:/") + cat;
+        if (!std::filesystem::exists(dir, ec)) continue;
+        for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+            if (entry.path().extension() == ".rgba") {
+                const std::string key = std::string(cat) + "/" + entry.path().stem().string();
+                DekoTexture* t = load_rgba_file_to_tex(deko_, entry.path().string());
+                if (t) romfs_icons_[key] = t;
+            }
+        }
+    }
+}
+
+void AppUI::free_romfs_assets() {
+    if (bg_tex_) { deko_.destroy_texture(bg_tex_); bg_tex_ = nullptr; }
+    for (auto& kv : romfs_icons_) {
+        if (kv.second) deko_.destroy_texture(kv.second);
+    }
+    romfs_icons_.clear();
+}
+
+void AppUI::init_particles() {
+    particles_.clear();
+    particles_.reserve(36);
+    uint32_t seed = 0x53574C4Bu;
+    auto rnd = [&]() -> float {
+        seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+        return static_cast<float>(seed & 0xFFFFu) / 65535.0f;
+    };
+    for (int i = 0; i < 36; ++i) {
+        Particle p{};
+        p.x = rnd() * 1280.0f;
+        p.y = rnd() * 720.0f;
+        p.vx = (rnd() - 0.5f) * 26.0f;
+        p.vy = -8.0f - rnd() * 20.0f;
+        p.size = 2.0f + rnd() * 4.5f;
+        const bool purple = (p.x > 740.0f) || (rnd() > 0.65f);
+        p.r = purple ? 165 : 70;
+        p.g = purple ? 95  : 195;
+        p.b = 255;
+        p.a = static_cast<uint8_t>(28 + rnd() * 64.0f);
+        particles_.push_back(p);
+    }
+}
+
+void AppUI::update_and_draw_background(float dt) {
+    if (bg_tex_) {
+        deko_.draw_texture(bg_tex_, 0.0f, 0.0f, 1280.0f, 720.0f, 255);
+    }
+    for (auto& p : particles_) {
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.vx += std::sin(p.y * 0.018f) * 4.0f * dt;
+        if (p.y < -10.0f) { p.y = 730.0f; }
+        if (p.x < -10.0f) { p.x = 1290.0f; }
+        if (p.x > 1290.0f) { p.x = -10.0f; }
+        deko_.draw_rect(p.x - p.size, p.y - p.size, p.size * 2.2f, p.size * 2.2f, p.r, p.g, p.b, p.a / 3);
+        deko_.draw_rect(p.x, p.y, p.size, p.size, p.r, p.g, p.b, p.a);
+    }
+}
+
+void AppUI::start_fade_out_then(std::function<void()> action) {
+    fade_dir_ = 1;
+    pending_fade_action_ = std::move(action);
+}
+
+void AppUI::trigger_home_shortcut_install() {
+    std::string detail;
+    const ShortcutResult res = ShortcutInstaller::install(detail);
+    if (res == ShortcutResult::Added) {
+        sounds_.play(UiSfx::Notify);
+        toast_text_ = i18n_.tr("shortcut_added");
+    } else if (res == ShortcutResult::AlreadyExists) {
+        sounds_.play(UiSfx::Notify);
+        toast_text_ = i18n_.tr("shortcut_exists");
+    } else {
+        sounds_.play(UiSfx::Error);
+        toast_text_ = i18n_.tr("shortcut_failed");
+    }
+    toast_until_ms_ = SDL_GetTicks64() + 3800;
+}
+
+SDL_JoystickID AppUI::controller_instance_id() const {
+    if (!controller_) return -1;
+    SDL_Joystick* joy = SDL_GameControllerGetJoystick(controller_);
+    return joy ? SDL_JoystickInstanceID(joy) : -1;
+}
+
+void AppUI::clear_video_frame() {
+    has_video_frame_ = false;
+    has_side_frame_ = false;
+    deko_.clear_video_cache();
+    current_video_frame_.release_hw_frame();
+    side_video_frame_.release_hw_frame();
+}
+
+void AppUI::clear_cover_cache() {
+    for (auto& kv : cover_textures_) {
+        if (kv.second) deko_.destroy_texture(kv.second);
+    }
+    cover_textures_.clear();
+}
+
+void AppUI::shutdown() {
+    clear_video_frame();
+    clear_cover_cache();
+    free_romfs_assets();
+    clear_text_cache_for(&deko_);
+    sounds_.shutdown();
+    deko_.shutdown();
+    for (auto& fg : font_groups_) {
+        if (fg.title) { TTF_CloseFont(fg.title); fg.title = nullptr; }
+        if (fg.body)  { TTF_CloseFont(fg.body);  fg.body = nullptr; }
+        if (fg.small) { TTF_CloseFont(fg.small); fg.small = nullptr; }
+    }
+    if (controller_) { SDL_GameControllerClose(controller_); controller_ = nullptr; }
+    TTF_Quit();
+    SDL_Quit();
+}
+
+bool AppUI::load_fonts() {
+    const PlSharedFontType types[3] = {
+        PlSharedFontType_Standard,
+        PlSharedFontType_ChineseSimplified,
+        PlSharedFontType_KO
+    };
+    PlFontData std_data{};
+    if (R_FAILED(plGetSharedFontByType(&std_data, PlSharedFontType_Standard))) return false;
+    for (int i = 0; i < 3; ++i) {
+        PlFontData fd{};
+        if (R_FAILED(plGetSharedFontByType(&fd, types[i])) || !fd.address || fd.size == 0) fd = std_data;
+        auto open_mem = [&](int pt) -> TTF_Font* {
+            SDL_RWops* rw = SDL_RWFromConstMem(fd.address, static_cast<int>(fd.size));
+            return rw ? TTF_OpenFontRW(rw, 1, pt) : nullptr;
+        };
+        font_groups_[i].title = open_mem(38);
+        font_groups_[i].body  = open_mem(22);
+        font_groups_[i].small = open_mem(17);
+        if (!font_groups_[i].title || !font_groups_[i].body || !font_groups_[i].small) return false;
+    }
+    return true;
+}
+
+const AppUI::FontGroup& AppUI::active_fonts() const {
+    const int idx = static_cast<int>(i18n_.active_font_script());
+    return font_groups_[(idx >= 0 && idx < 3) ? idx : 0];
+}
+
+const AppUI::FontGroup& AppUI::fonts_for_lang(int lang_idx) const {
+    const int idx = static_cast<int>(I18n::font_script_for_language(lang_idx));
+    return font_groups_[(idx >= 0 && idx < 3) ? idx : 0];
+}
+
+DekoTexture* AppUI::get_or_load_cover(uint64_t game_id) {
+    if (game_id == 0 || cover_failed_.count(game_id)) return nullptr;
+    auto it = cover_textures_.find(game_id);
+    if (it != cover_textures_.end()) return it->second;
+
+    DecodedCoverRGBA ready_dec;
+    bool has_ready = false;
+    {
+        std::lock_guard<std::mutex> lock(cover_mutex_);
+        auto dit = cover_decoded_ready_.find(game_id);
+        if (dit != cover_decoded_ready_.end()) {
+            ready_dec = std::move(dit->second);
+            cover_decoded_ready_.erase(dit);
+            has_ready = true;
+        }
+    }
+    if (has_ready) {
+        if (!ready_dec.pixels.empty()) {
+            DekoTexture* tex = deko_.create_rgba_texture(ready_dec.pixels.data(), ready_dec.width, ready_dec.height, ready_dec.width * 4);
+            if (tex) { cover_textures_[game_id] = tex; return tex; }
+        }
+        cover_failed_.insert(game_id);
+        return nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> lock(cover_mutex_);
+        if (cover_fetching_.empty()) {
+            cover_fetching_.insert(game_id);
+            struct FetchCtx { AppUI* self; uint64_t gid; };
+            auto* fctx = new FetchCtx{this, game_id};
+            pthread_t th{};
+            pthread_attr_t attr{};
+            pthread_attr_init(&attr);
+            pthread_attr_setstacksize(&attr, 256 * 1024);
+            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+            if (pthread_create(&th, &attr, [](void* arg) -> void* {
+                    auto* c = static_cast<FetchCtx*>(arg);
+                    DecodedCoverRGBA dec;
+                    const bool ok = CoverLoader::ensure_cover_cached(c->gid) &&
+                                    CoverLoader::load_and_decode_cover(c->gid, 368, 284, dec);
+                    {
+                        std::lock_guard<std::mutex> l(c->self->cover_mutex_);
+                        if (ok) c->self->cover_decoded_ready_[c->gid] = std::move(dec);
+                        else c->self->cover_failed_.insert(c->gid);
+                        c->self->cover_fetching_.erase(c->gid);
+                    }
+                    delete c;
+                    return nullptr;
+                }, fctx) != 0) {
+                cover_fetching_.erase(game_id);
+                cover_failed_.insert(game_id);
+                delete fctx;
+            }
+            pthread_attr_destroy(&attr);
+        }
+    }
+    return nullptr;
+}
+
+int AppUI::main_tile_count() const {
+    if (main_tab_ == 0) {
+        if (config_.saved_hosts.empty()) return 1;
+        return 1 + static_cast<int>(config_.recent_games_for_selected().size());
+    }
+    return 1 + static_cast<int>(config_.saved_hosts.size());
+}
+
+void AppUI::launch_stream_with_tutorial_check(uint64_t game_id) {
+    pending_stream_game_id_ = game_id;
+    if (!config_.hotkeys_tutorial_shown) {
+        config_.hotkeys_tutorial_shown = true;
+        config_.save(Platform::config_path());
+        show_hotkeys_popup_ = true;
+        sounds_.play(UiSfx::Warn);
+        return;
+    }
+    sounds_.play(UiSfx::Connect);
+    start_fade_out_then([this, game_id]() {
+        config_.save(Platform::config_path());
+        clear_video_frame();
+        sounds_.suspend();
+        screen_ = UiScreen::Streaming;
+        if (on_connect_) on_connect_(game_id);
+    });
+}
+
+void AppUI::begin_connect_to_host(const std::string& ip, uint64_t game_id, bool check_first_time_offer) {
+    if (!ip.empty()) {
+        config_.selected_host_ip = ip;
+        config_.last_host_ip = ip;
+    }
+    const bool first_time_for_pc = config_.mark_host_connected_once(config_.selected_host_ip);
+    config_.save(Platform::config_path());
+    if (check_first_time_offer && first_time_for_pc && game_id == 0) {
+        net_offer_focus_ = 0;
+        sounds_.play(UiSfx::Warn);
+        screen_ = UiScreen::FirstRunNetOffer;
+        return;
+    }
+    launch_stream_with_tutorial_check(game_id);
+}
+
+int AppUI::current_tab_row_count() const {
+    switch (settings_tab_) {
+        case SettingsTab::Handheld: return 6;
+        case SettingsTab::Docked:   return 6;
+        case SettingsTab::Network:  return 4;
+        case SettingsTab::App:      return 8;
+    }
+    return 6;
+}
+
+void AppUI::switch_settings_tab(int delta) {
+    const int cur = static_cast<int>(settings_tab_);
+    settings_tab_ = static_cast<SettingsTab>((cur + delta + 4) % 4);
+    settings_focus_ = 0;
+    sounds_.play(UiSfx::Notify);
+}
+
+void AppUI::apply_net_test_recommendations() {
+    const NetTestStats nt = telemetry_.net_test_snapshot();
+    if (!nt.finished) return;
+    config_.handheld.apply_preset(nt.rec_handheld_preset, false);
+    config_.handheld.resolution = nt.rec_handheld_res;
+    config_.handheld.fps = nt.rec_handheld_fps;
+    config_.handheld.bitrate_kbps = std::min(50000, nt.rec_handheld_bitrate_kbps);
+    config_.docked.apply_preset(nt.rec_docked_preset, true);
+    config_.docked.resolution = nt.rec_docked_res;
+    config_.docked.fps = nt.rec_docked_fps;
+    config_.docked.bitrate_kbps = std::min(50000, nt.rec_docked_bitrate_kbps);
+    config_.sync_legacy_from_active();
+    config_.save(Platform::config_path());
+}
+
+void AppUI::upload_video_frame(DecodedFrameNV12& frame) {
+    if (frame.width <= 0 || frame.height <= 0) return;
+    if (frame.width < frame.height) {
+        side_video_frame_.swap(frame);
+        has_side_frame_ = (side_video_frame_.hw_frame != nullptr);
+    } else {
+        current_video_frame_.swap(frame);
+        has_video_frame_ = (current_video_frame_.hw_frame != nullptr);
+        if (has_side_frame_) {
+            has_side_frame_ = false;
+            side_video_frame_.release_hw_frame();
+        }
+    }
+}
+
+bool AppUI::poll_and_render() {
+    if (!appletMainLoop()) return false;
+
+    const uint64_t now_ms = SDL_GetTicks64();
+    const float dt = std::clamp(static_cast<float>(now_ms - last_frame_ms_) / 1000.0f, 0.001f, 0.1f);
+    last_frame_ms_ = now_ms;
+
+    // Dock / Handheld transition sound (paid)
+    const bool docked_now = AppConfig::is_docked_now();
+    if (docked_now != was_docked_) {
+        was_docked_ = docked_now;
+        sounds_.play(UiSfx::ModeChange);
+    }
+
+    // Bug 6 fix: if PC stopped streaming, clear last video frame & return to MainMenu
+    if (on_check_host_disc_ && on_check_host_disc_()) {
+        if (screen_ == UiScreen::Streaming) {
+            side_menu_open_ = false;
+            prev_stream_touch_ = HidTouchScreenState{};
+            clear_video_frame();
+            if (on_disconnect_) on_disconnect_();
+            sounds_.resume();
+            if (on_check_desktop_fail_ && on_check_desktop_fail_()) {
+                show_desktop_fail_popup_ = true;
+                sounds_.play(UiSfx::Error);
+            } else {
+                sounds_.play(UiSfx::Back);
+            }
+            screen_ = UiScreen::MainMenu;
+            fade_alpha_ = 1.0f;
+            fade_dir_ = -1;
+        }
+    }
+
+    // Smooth darkness fade-in / fade-out
+    if (fade_dir_ < 0) {
+        fade_alpha_ = std::max(0.0f, fade_alpha_ - dt * 1.85f);
+        if (fade_alpha_ <= 0.0f) fade_dir_ = 0;
+    } else if (fade_dir_ > 0) {
+        fade_alpha_ = std::min(1.0f, fade_alpha_ + dt * 2.4f);
+        if (fade_alpha_ >= 1.0f) {
+            fade_dir_ = -1;
+            if (pending_fade_action_) {
+                auto act = std::move(pending_fade_action_);
+                pending_fade_action_ = nullptr;
+                act();
+            }
+        }
+    }
+
+    // Smooth tile carousel scroll
+    tile_scroll_ += (tile_scroll_target_ - tile_scroll_) * std::min(1.0f, dt * 14.0f);
+
+    const bool in_focus = (appletGetFocusState() == AppletFocusState_InFocus);
+    if (was_in_focus_ && !in_focus) {
+        if (on_focus_lost_) on_focus_lost_();
+        if (screen_ == UiScreen::Streaming && on_touch_) {
+            for (s32 i = 0; i < prev_stream_touch_.count; ++i) {
+                on_touch_(2, prev_stream_touch_.touches[i].finger_id,
+                          prev_stream_touch_.touches[i].x / 1280.0f,
+                          prev_stream_touch_.touches[i].y / 720.0f);
+            }
+        }
+        prev_stream_touch_ = HidTouchScreenState{};
+    }
+    was_in_focus_ = in_focus;
+
+    HidTouchScreenState touch{};
+    if (in_focus && hidGetTouchScreenStates(&touch, 1) > 0) {
+        const bool down = (touch.count > 0);
+        if (show_desktop_fail_popup_) {
+            if (down && !touch_was_down_) {
+                show_desktop_fail_popup_ = false;
+                sounds_.play(UiSfx::Confirm);
+            }
+        } else if (show_applet_popup_) {
+            if (down && !touch_was_down_) {
+                show_applet_popup_ = false;
+                sounds_.play(UiSfx::Confirm);
+            }
+        } else if (show_hotkeys_popup_) {
+            if (down && !touch_was_down_) {
+                show_hotkeys_popup_ = false;
+                launch_stream_with_tutorial_check(pending_stream_game_id_);
+            }
+        } else if (screen_ != UiScreen::Streaming) {
+            if (down && !touch_was_down_) {
+                handle_click_at(static_cast<int>(touch.touches[0].x),
+                                static_cast<int>(touch.touches[0].y));
+            }
+        } else if (side_menu_open_) {
+            if (down && !touch_was_down_) {
+                const int tx = static_cast<int>(touch.touches[0].x);
+                const int ty = static_cast<int>(touch.touches[0].y);
+                if (tx < 840) {
+                    side_menu_open_ = false;
+                    config_.save(Platform::config_path());
+                } else {
+                    for (int i = 0; i < 8; ++i) {
+                        SDL_Rect r{864, 92 + i * 68, 392, 58};
+                        if (point_in_rect(tx, ty, r)) {
+                            side_menu_focus_ = i;
+                            handle_side_menu_action(SDL_CONTROLLER_BUTTON_A);
+                            break;
+                        }
+                    }
+                }
+            }
+        } else if (config_.touch_input_enabled && on_touch_) {
+            if (touch.count > 16) touch.count = 16;
+            for (s32 i = 0; i < prev_stream_touch_.count; ++i) {
+                bool found = false;
+                for (s32 j = 0; j < touch.count; ++j)
+                    if (touch.touches[j].finger_id == prev_stream_touch_.touches[i].finger_id) { found = true; break; }
+                if (!found)
+                    on_touch_(2, prev_stream_touch_.touches[i].finger_id,
+                              prev_stream_touch_.touches[i].x / 1280.0f,
+                              prev_stream_touch_.touches[i].y / 720.0f);
+            }
+            for (s32 i = 0; i < touch.count; ++i) {
+                s32 prev_idx = -1;
+                for (s32 j = 0; j < prev_stream_touch_.count; ++j)
+                    if (prev_stream_touch_.touches[j].finger_id == touch.touches[i].finger_id) { prev_idx = j; break; }
+                if (prev_idx < 0)
+                    on_touch_(0, touch.touches[i].finger_id, touch.touches[i].x / 1280.0f, touch.touches[i].y / 720.0f);
+                else if (touch.touches[i].x != prev_stream_touch_.touches[prev_idx].x ||
+                         touch.touches[i].y != prev_stream_touch_.touches[prev_idx].y)
+                    on_touch_(1, touch.touches[i].finger_id, touch.touches[i].x / 1280.0f, touch.touches[i].y / 720.0f);
+            }
+            prev_stream_touch_ = touch;
+        }
+        touch_was_down_ = down;
+    }
+
+    // Left analog stick navigation in menus & side menu
+    if (in_focus && controller_ && !show_desktop_fail_popup_ && !show_applet_popup_ && !show_hotkeys_popup_ && (screen_ != UiScreen::Streaming || side_menu_open_)) {
+        const int ax = SDL_GameControllerGetAxis(controller_, SDL_CONTROLLER_AXIS_LEFTX);
+        const int ay = SDL_GameControllerGetAxis(controller_, SDL_CONTROLLER_AXIS_LEFTY);
+        int nx = stick_dir_x_, ny = stick_dir_y_;
+        if (std::abs(ax) < 11000) nx = 0;
+        if (std::abs(ay) < 11000) ny = 0;
+        if (std::abs(ax) > 18000 || std::abs(ay) > 18000) {
+            if (std::abs(ax) >= std::abs(ay)) { nx = (ax > 0) ? 1 : -1; ny = 0; }
+            else { ny = (ay > 0) ? 1 : -1; nx = 0; }
+        }
+        const bool changed = (nx != stick_dir_x_ || ny != stick_dir_y_);
+        stick_dir_x_ = nx; stick_dir_y_ = ny;
+        if ((nx != 0 || ny != 0) && (changed || now_ms >= stick_next_ms_)) {
+            stick_next_ms_ = now_ms + (changed ? 320 : 135);
+            if (side_menu_open_) {
+                if (ny < 0) handle_side_menu_action(SDL_CONTROLLER_BUTTON_DPAD_UP);
+                else if (ny > 0) handle_side_menu_action(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+                else if (nx < 0) handle_side_menu_action(SDL_CONTROLLER_BUTTON_DPAD_LEFT);
+                else if (nx > 0) handle_side_menu_action(SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
+            } else {
+                if (ny < 0) handle_action_up();
+                else if (ny > 0) handle_action_down();
+                else if (nx < 0) handle_action_left();
+                else if (nx > 0) handle_action_right();
+            }
+        }
+    }
+
+    // Bug 2 fix: check physical L+R via libnx pad OR SDL so hotkeys are never missed or leaked to Steam
+    SDL_Event ev;
+    while (SDL_PollEvent(&ev)) {
+        if (ev.type == SDL_QUIT) return false;
+        if (ev.type == SDL_CONTROLLERDEVICEADDED && !controller_ && SDL_IsGameController(ev.cdevice.which)) {
+            controller_ = SDL_GameControllerOpen(ev.cdevice.which);
+        } else if (ev.type == SDL_CONTROLLERDEVICEREMOVED && controller_ && ev.cdevice.which == controller_instance_id()) {
+            SDL_GameControllerClose(controller_);
+            controller_ = nullptr;
+        }
+
+        const bool lr_held = controller_ &&
+            SDL_GameControllerGetButton(controller_, SDL_CONTROLLER_BUTTON_LEFTSHOULDER) &&
+            SDL_GameControllerGetButton(controller_, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
+
+        if (show_desktop_fail_popup_) {
+            if (ev.type == SDL_CONTROLLERBUTTONDOWN &&
+                (ev.cbutton.button == SDL_CONTROLLER_BUTTON_A || ev.cbutton.button == SDL_CONTROLLER_BUTTON_B)) {
+                show_desktop_fail_popup_ = false;
+                sounds_.play(UiSfx::Confirm);
+            }
+            continue;
+        }
+        if (show_applet_popup_) {
+            if (ev.type == SDL_CONTROLLERBUTTONDOWN &&
+                (ev.cbutton.button == SDL_CONTROLLER_BUTTON_A || ev.cbutton.button == SDL_CONTROLLER_BUTTON_B)) {
+                show_applet_popup_ = false;
+                sounds_.play(UiSfx::Confirm);
+            }
+            continue;
+        }
+        if (show_hotkeys_popup_) {
+            if (ev.type == SDL_CONTROLLERBUTTONDOWN &&
+                (ev.cbutton.button == SDL_CONTROLLER_BUTTON_A || ev.cbutton.button == SDL_CONTROLLER_BUTTON_B)) {
+                show_hotkeys_popup_ = false;
+                launch_stream_with_tutorial_check(pending_stream_game_id_);
+            }
+            continue;
+        }
+
+        if (screen_ == UiScreen::Streaming) {
+            if (ev.type == SDL_CONTROLLERBUTTONDOWN) {
+                if (lr_held && ev.cbutton.button == SDL_CONTROLLER_BUTTON_START) {
+                    side_menu_open_ = !side_menu_open_;
+                    sounds_.play(side_menu_open_ ? UiSfx::Notify : UiSfx::Back);
+                    if (side_menu_open_) {
+                        side_menu_focus_ = 0;
+                        if (on_focus_lost_) on_focus_lost_();
+                    } else {
+                        config_.save(Platform::config_path());
+                    }
+                    continue;
+                }
+                if (side_menu_open_) {
+                    handle_side_menu_action(ev.cbutton.button);
+                    continue;
+                }
+                if (lr_held && ev.cbutton.button == SDL_CONTROLLER_BUTTON_BACK) {
+                    sounds_.play(UiSfx::Notify);
+                    if (on_guide_pulse_) on_guide_pulse_();
+                    continue;
+                }
+                if (!telemetry_.snapshot().streaming && ev.cbutton.button == SDL_CONTROLLER_BUTTON_B) {
+                    handle_action_back();
+                    continue;
+                }
+            }
+            if (!side_menu_open_ && on_sdl_event_) {
+                if (lr_held && (ev.type == SDL_CONTROLLERBUTTONDOWN || ev.type == SDL_CONTROLLERBUTTONUP) &&
+                    (ev.cbutton.button == SDL_CONTROLLER_BUTTON_BACK || ev.cbutton.button == SDL_CONTROLLER_BUTTON_START)) {
+                    continue;
+                }
+                on_sdl_event_(ev);
+            }
+            continue;
+        }
+
+        if (ev.type == SDL_CONTROLLERBUTTONDOWN) {
+            switch (ev.cbutton.button) {
+                case SDL_CONTROLLER_BUTTON_START:
+                    if (screen_ == UiScreen::MainMenu) {
+                        sounds_.play(UiSfx::Confirm);
+                        settings_tab_ = AppConfig::is_docked_now() ? SettingsTab::Docked : SettingsTab::Handheld;
+                        settings_focus_ = 0;
+                        log_clear_status_ = i18n_.tr("val_press_a");
+                        screen_ = UiScreen::Settings;
+                    }
+                    break;
+                case SDL_CONTROLLER_BUTTON_BACK:
+                    if (screen_ == UiScreen::MainMenu) {
+                        trigger_home_shortcut_install();
+                    }
+                    break;
+                case SDL_CONTROLLER_BUTTON_X:
+                    if (screen_ == UiScreen::MainMenu) {
+                        sounds_.play(UiSfx::Confirm);
+                        open_manual_ip_keyboard();
+                    } else if (screen_ == UiScreen::HostPicker) {
+                        sounds_.play(UiSfx::Confirm);
+                        open_manual_ip_keyboard();
+                    } else if (screen_ == UiScreen::NetworkTest && telemetry_.net_test_snapshot().finished) {
+                        begin_connect_to_host(config_.selected_host_ip, 0, false);
+                    }
+                    break;
+                case SDL_CONTROLLER_BUTTON_Y:
+                    if ((screen_ == UiScreen::MainMenu || screen_ == UiScreen::HostPicker) && on_scan_hosts_) {
+                        sounds_.play(UiSfx::Notify);
+                        on_scan_hosts_();
+                    } else if (screen_ == UiScreen::NetworkTest) {
+                        sounds_.play(UiSfx::Confirm);
+                        net_rec_applied_ = false;
+                        net_result_focus_ = 0;
+                        if (on_net_test_) on_net_test_();
+                    }
+                    break;
+                case SDL_CONTROLLER_BUTTON_LEFTSHOULDER:
+                    if (screen_ == UiScreen::MainMenu) {
+                        main_tab_ = (main_tab_ + 1) % 2;
+                        tile_focus_ = 0;
+                        tile_scroll_target_ = 0.0f;
+                        sounds_.play(UiSfx::Notify);
+                    } else if (screen_ == UiScreen::Settings) {
+                        switch_settings_tab(-1);
+                    }
+                    break;
+                case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER:
+                    if (screen_ == UiScreen::MainMenu) {
+                        main_tab_ = (main_tab_ + 1) % 2;
+                        tile_focus_ = 0;
+                        tile_scroll_target_ = 0.0f;
+                        sounds_.play(UiSfx::Notify);
+                    } else if (screen_ == UiScreen::Settings) {
+                        switch_settings_tab(1);
+                    }
+                    break;
+                case SDL_CONTROLLER_BUTTON_DPAD_UP:    handle_action_up(); break;
+                case SDL_CONTROLLER_BUTTON_DPAD_DOWN:  handle_action_down(); break;
+                case SDL_CONTROLLER_BUTTON_DPAD_LEFT:  handle_action_left(); break;
+                case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: handle_action_right(); break;
+                case SDL_CONTROLLER_BUTTON_A:          handle_action_confirm(); break;
+                case SDL_CONTROLLER_BUTTON_B:          handle_action_back(); break;
+                default: break;
+            }
+        }
+    }
+
+    const SDL_Color bg = (screen_ == UiScreen::Streaming && has_video_frame_)
+                         ? SDL_Color{0, 0, 0, 255}
+                         : kBgColor;
+    if (deko_.begin_frame(bg.r, bg.g, bg.b)) {
+        if (screen_ != UiScreen::Streaming) {
+            update_and_draw_background(dt);
+        }
+        switch (screen_) {
+            case UiScreen::FirstRunLanguage: render_first_run(); break;
+            case UiScreen::FirstRunNetOffer: render_first_run_net_offer(); break;
+            case UiScreen::MainMenu:         render_main_menu(); break;
+            case UiScreen::HostPicker:       render_host_picker(); break;
+            case UiScreen::Settings:         render_settings(); break;
+            case UiScreen::NetworkTest:      render_network_test(); break;
+            case UiScreen::Streaming:        render_streaming(); break;
+        }
+        if (show_hotkeys_popup_) {
+            render_hotkeys_tutorial_popup();
+        }
+        if (show_applet_popup_) {
+            render_applet_warning_popup();
+        }
+        if (show_desktop_fail_popup_) {
+            render_desktop_fail_popup();
+        }
+        if (toast_until_ms_ > now_ms && !toast_text_.empty()) {
+            const auto& fg = active_fonts();
+            SDL_Rect tr{240, 24, 800, 48};
+            draw_rounded_card(tr, SDL_Color{22, 58, 44, 245}, kGoodGreen, 10, 2);
+            draw_text(fg.body, toast_text_, kLogicalW / 2, 48, kTextPrimary, true, true);
+        }
+        if (fade_alpha_ > 0.005f) {
+            deko_.draw_rect(0.0f, 0.0f, 1280.0f, 720.0f, 0, 0, 0,
+                            static_cast<uint8_t>(std::clamp(fade_alpha_ * 255.0f, 0.0f, 255.0f)));
+        }
+        deko_.end_frame();
+    }
+    // Bug 2 fix: mid-frame 125 Hz poll ONLY samples 6-axis IMU without draining SDL button queue!
+    if (screen_ == UiScreen::Streaming && !side_menu_open_ && config_.fast_vsync_input && in_focus && late_latch_wait_ms_ < 3.0) {
+        svcSleepThread(6000000ULL);
+        if (!poll_stream_sdl_events()) return false;
+        if (on_fast_input_) on_fast_input_();
+    }
+    return true;
+}
+
+void AppUI::cycle_selected_host(int dir) {
+    if (config_.saved_hosts.empty()) return;
+    int idx = 0;
+    for (size_t i = 0; i < config_.saved_hosts.size(); ++i) {
+        if (config_.saved_hosts[i].ip == config_.selected_host_ip) { idx = static_cast<int>(i); break; }
+    }
+    const int n = static_cast<int>(config_.saved_hosts.size());
+    idx = (idx + dir + n) % n;
+    config_.selected_host_ip = config_.saved_hosts[static_cast<size_t>(idx)].ip;
+    config_.last_host_ip = config_.selected_host_ip;
+}
+
+std::string AppUI::current_host_display() const {
+    if (config_.saved_hosts.empty()) return i18n_.tr("lbl_host_auto");
+    const SavedHost* sh = config_.find_saved_host(config_.selected_host_ip);
+    if (!sh) sh = &config_.saved_hosts.front();
+    return sh->hostname.empty() ? sh->ip : (sh->hostname + " (" + sh->ip + ")");
+}
+
+std::string AppUI::preset_display_name(ProfilePreset p) const {
+    switch (p) {
+        case ProfilePreset::Low:      return i18n_.tr("preset_low");
+        case ProfilePreset::Medium:   return i18n_.tr("preset_medium");
+        case ProfilePreset::High:     return i18n_.tr("preset_high");
+        case ProfilePreset::VeryHigh: return i18n_.tr("preset_very_high");
+        case ProfilePreset::Custom:   return i18n_.tr("preset_custom");
+    }
+    return i18n_.tr("preset_high");
+}
+
+std::string AppUI::quality_display_name(QualityPreset q) const {
+    switch (q) {
+        case QualityPreset::Fast:      return i18n_.tr("qual_fast");
+        case QualityPreset::Balanced:  return i18n_.tr("qual_balanced");
+        case QualityPreset::Beautiful: return i18n_.tr("qual_beautiful");
+    }
+    return i18n_.tr("qual_balanced");
+}
+
+std::string AppUI::filter_display_name(VideoFilter f) const {
+    switch (f) {
+        case VideoFilter::Bilinear:      return "Bilinear";
+        case VideoFilter::Lanczos2:      return "Lanczos2";
+        case VideoFilter::Lanczos2Sharp: return "Lanczos2 + Sharp";
+    }
+    return "Lanczos2";
+}
+
+std::string AppUI::bitrate_display_name(int kbps) const {
+    if (kbps <= 0) return i18n_.tr("val_auto");
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(1) << (kbps / 1000.0) << " " << i18n_.tr("unit_mbps");
+    return oss.str();
+}
+
+void AppUI::open_manual_ip_keyboard() {
+    SwkbdConfig kbd;
+    if (R_FAILED(swkbdCreate(&kbd, 0))) return;
+    swkbdConfigMakePresetDefault(&kbd);
+    swkbdConfigSetHeaderText(&kbd, i18n_.tr("row_enter_ip").c_str());
+    swkbdConfigSetGuideText(&kbd, "192.168.1.100");
+    if (!config_.selected_host_ip.empty()) {
+        swkbdConfigSetInitialText(&kbd, config_.selected_host_ip.c_str());
+    }
+    swkbdConfigSetStringLenMax(&kbd, 15);
+    char out_buf[32]{};
+    if (R_SUCCEEDED(swkbdShow(&kbd, out_buf, sizeof(out_buf)))) {
+        const std::string ip(out_buf);
+        if (!ip.empty() && on_manual_ip_) {
+            sounds_.play(UiSfx::Confirm);
+            on_manual_ip_(ip);
+        }
+    }
+    swkbdClose(&kbd);
+}
+
+void AppUI::adjust_setting(int row, int dir) {
+    sounds_.play(UiSfx::Move);
+    if (settings_tab_ == SettingsTab::Handheld || settings_tab_ == SettingsTab::Docked) {
+        const bool is_dock = (settings_tab_ == SettingsTab::Docked);
+        StreamProfile& prof = is_dock ? config_.docked : config_.handheld;
+        switch (row) {
+            case 0: {
+                const int next = (static_cast<int>(prof.preset) + dir + 5) % 5;
+                prof.apply_preset(static_cast<ProfilePreset>(next), is_dock);
+                break;
+            }
+            case 1: {
+                if (!is_dock) {
+                    const StreamResolution order[3] = {StreamResolution::Res720p, StreamResolution::Res900p, StreamResolution::Res1080p};
+                    int idx = 0;
+                    for (int i = 0; i < 3; ++i) if (prof.resolution == order[i]) idx = i;
+                    prof.set_resolution_manual(order[(idx + dir + 3) % 3], false);
+                } else {
+                    prof.set_resolution_manual(prof.resolution == StreamResolution::Res1440p ? StreamResolution::Res1080p : StreamResolution::Res1440p, true);
+                }
+                break;
+            }
+            case 2: prof.set_fps_manual(prof.fps == 60 ? 30 : 60); break;
+            case 3: {
+                // Bug 1 fix: cap manual bitrate steps at 50 Mbps + Auto (-1)
+                static const int kSteps[] = {-1, 2500, 5000, 7500, 10000, 12500, 15000, 20000, 25000, 30000, 35000, 40000, 45000, 50000};
+                constexpr int kN = sizeof(kSteps) / sizeof(kSteps[0]);
+                int idx = 6;
+                for (int i = 0; i < kN; ++i) if (prof.bitrate_kbps == kSteps[i]) { idx = i; break; }
+                prof.set_bitrate_manual(kSteps[(idx + dir + kN) % kN], is_dock);
+                break;
+            }
+            case 4: {
+                int q = (static_cast<int>(prof.host_quality) - 1 + dir + 3) % 3;
+                prof.set_host_quality_manual(static_cast<QualityPreset>(q + 1));
+                break;
+            }
+            case 5: {
+                int f = (static_cast<int>(prof.filter) + dir + 3) % 3;
+                prof.set_filter_manual(static_cast<VideoFilter>(f));
+                break;
+            }
+            default: break;
+        }
+    } else if (settings_tab_ == SettingsTab::Network) {
+        switch (row) {
+            case 0:
+                if (dir > 0) config_.codec = (config_.codec == CodecPreference::HEVC) ? CodecPreference::Auto : (config_.codec == CodecPreference::Auto ? CodecPreference::H264 : CodecPreference::HEVC);
+                else config_.codec = (config_.codec == CodecPreference::HEVC) ? CodecPreference::H264 : (config_.codec == CodecPreference::H264 ? CodecPreference::Auto : CodecPreference::HEVC);
+                break;
+            case 1: config_.launch_mode = (config_.launch_mode == StreamLaunchMode::BigPicture) ? StreamLaunchMode::Desktop : StreamLaunchMode::BigPicture; break;
+            case 2: config_.fec_enabled = !config_.fec_enabled; break;
+            default: break;
+        }
+    } else if (settings_tab_ == SettingsTab::App) {
+        switch (row) {
+            case 0:
+                config_.language_index = (config_.language_index + dir + I18n::kLangCount) % I18n::kLangCount;
+                i18n_.set_language(config_.language_index);
+                log_clear_status_ = i18n_.tr("val_press_a");
+                break;
+            case 1:
+                config_.ui_sound_volume = (config_.ui_sound_volume + dir * 10 + 110) % 110;
+                sounds_.set_volume(config_.ui_sound_volume);
+                sounds_.play(UiSfx::Move);
+                break;
+            case 2: config_.overlay_enabled = !config_.overlay_enabled; break;
+            case 3: config_.low_latency_video = !config_.low_latency_video; break;
+            case 4: config_.low_latency_audio = !config_.low_latency_audio; break;
+            case 5: config_.fast_vsync_input = !config_.fast_vsync_input; break;
+            case 6: config_.touch_input_enabled = !config_.touch_input_enabled; break;
+            default: break;
+        }
+    }
+    config_.sync_legacy_from_active();
+}
+
+void AppUI::handle_action_up() {
+    if (screen_ == UiScreen::HostPicker) {
+        const int n = static_cast<int>(config_.saved_hosts.size());
+        if (n > 0) { picker_focus_ = (picker_focus_ + n - 1) % n; sounds_.play(UiSfx::Move); }
+    } else if (screen_ == UiScreen::Settings) {
+        const int n = current_tab_row_count();
+        settings_focus_ = (settings_focus_ + n - 1) % n;
+        sounds_.play(UiSfx::Move);
+    }
+}
+
+void AppUI::handle_action_down() {
+    if (screen_ == UiScreen::HostPicker) {
+        const int n = static_cast<int>(config_.saved_hosts.size());
+        if (n > 0) { picker_focus_ = (picker_focus_ + 1) % n; sounds_.play(UiSfx::Move); }
+    } else if (screen_ == UiScreen::Settings) {
+        const int n = current_tab_row_count();
+        settings_focus_ = (settings_focus_ + 1) % n;
+        sounds_.play(UiSfx::Move);
+    }
+}
+
+void AppUI::handle_action_left() {
+    if (screen_ == UiScreen::FirstRunLanguage) {
+        config_.language_index = (config_.language_index + I18n::kLangCount - 1) % I18n::kLangCount;
+        i18n_.set_language(config_.language_index);
+        sounds_.play(UiSfx::Move);
+    } else if (screen_ == UiScreen::FirstRunNetOffer) {
+        net_offer_focus_ = 0;
+        sounds_.play(UiSfx::Move);
+    } else if (screen_ == UiScreen::MainMenu) {
+        const int n = main_tile_count();
+        if (n > 0 && tile_focus_ > 0) {
+            --tile_focus_;
+            tile_scroll_target_ = std::max(0.0f, static_cast<float>(tile_focus_) * 412.0f - 372.0f);
+            sounds_.play(UiSfx::Move);
+        }
+    } else if (screen_ == UiScreen::NetworkTest) {
+        net_result_focus_ = (net_result_focus_ + 2) % 3;
+        sounds_.play(UiSfx::Move);
+    } else if (screen_ == UiScreen::Settings) {
+        adjust_setting(settings_focus_, -1);
+    }
+}
+
+void AppUI::handle_action_right() {
+    if (screen_ == UiScreen::FirstRunLanguage) {
+        config_.language_index = (config_.language_index + 1) % I18n::kLangCount;
+        i18n_.set_language(config_.language_index);
+        sounds_.play(UiSfx::Move);
+    } else if (screen_ == UiScreen::FirstRunNetOffer) {
+        net_offer_focus_ = 1;
+        sounds_.play(UiSfx::Move);
+    } else if (screen_ == UiScreen::MainMenu) {
+        const int n = main_tile_count();
+        if (tile_focus_ + 1 < n) {
+            ++tile_focus_;
+            tile_scroll_target_ = std::max(0.0f, static_cast<float>(tile_focus_) * 412.0f - 372.0f);
+            sounds_.play(UiSfx::Move);
+        }
+    } else if (screen_ == UiScreen::NetworkTest) {
+        net_result_focus_ = (net_result_focus_ + 1) % 3;
+        sounds_.play(UiSfx::Move);
+    } else if (screen_ == UiScreen::Settings) {
+        adjust_setting(settings_focus_, 1);
+    }
+}
+
+void AppUI::handle_action_confirm() {
+    if (screen_ == UiScreen::FirstRunLanguage) {
+        sounds_.play(UiSfx::Confirm);
+        config_.first_run = false;
+        config_.save(Platform::config_path());
+        if (on_scan_hosts_) on_scan_hosts_();
+        screen_ = UiScreen::MainMenu;
+        return;
+    }
+    if (screen_ == UiScreen::HostPicker) {
+        const int n = static_cast<int>(config_.saved_hosts.size());
+        if (n > 0) {
+            sounds_.play(UiSfx::Confirm);
+            picker_focus_ = std::clamp(picker_focus_, 0, n - 1);
+            begin_connect_to_host(config_.saved_hosts[static_cast<size_t>(picker_focus_)].ip, 0, true);
+        } else {
+            open_manual_ip_keyboard();
+        }
+        return;
+    }
+    if (screen_ == UiScreen::FirstRunNetOffer) {
+        if (net_offer_focus_ == 0) {
+            sounds_.play(UiSfx::Confirm);
+            net_rec_applied_ = false;
+            net_result_focus_ = 0;
+            net_test_return_screen_ = UiScreen::MainMenu;
+            screen_ = UiScreen::NetworkTest;
+            if (on_net_test_) on_net_test_();
+        } else {
+            launch_stream_with_tutorial_check(0);
+        }
+        return;
+    }
+    if (screen_ == UiScreen::NetworkTest) {
+        const NetTestStats nt = telemetry_.net_test_snapshot();
+        if (nt.finished) {
+            if (net_result_focus_ == 0) {
+                sounds_.play(UiSfx::Notify);
+                apply_net_test_recommendations();
+                net_rec_applied_ = true;
+                net_result_focus_ = 1;
+            } else if (net_result_focus_ == 1) {
+                launch_stream_with_tutorial_check(0);
+            } else {
+                sounds_.play(UiSfx::Confirm);
+                net_rec_applied_ = false;
+                net_result_focus_ = 0;
+                if (on_net_test_) on_net_test_();
+            }
+        }
+        return;
+    }
+    if (screen_ == UiScreen::MainMenu) {
+        if (main_tab_ == 0) {
+            if (config_.saved_hosts.empty() || tile_focus_ == 0) {
+                if (config_.saved_hosts.empty()) {
+                    sounds_.play(UiSfx::Confirm);
+                    picker_focus_ = 0;
+                    screen_ = UiScreen::HostPicker;
+                    if (on_scan_hosts_) on_scan_hosts_();
+                } else {
+                    const std::string ip = config_.selected_host_ip.empty()
+                        ? config_.saved_hosts.front().ip : config_.selected_host_ip;
+                    begin_connect_to_host(ip, 0, true);
+                }
+            } else {
+                const auto recent_list = config_.recent_games_for_selected();
+                const size_t g_idx = static_cast<size_t>(tile_focus_ - 1);
+                if (g_idx < recent_list.size()) {
+                    begin_connect_to_host(config_.selected_host_ip, recent_list[g_idx].game_id, false);
+                }
+            }
+        } else {
+            if (tile_focus_ == 0) {
+                sounds_.play(UiSfx::Confirm);
+                picker_focus_ = 0;
+                screen_ = UiScreen::HostPicker;
+                if (on_scan_hosts_) on_scan_hosts_();
+            } else {
+                const size_t h_idx = static_cast<size_t>(tile_focus_ - 1);
+                if (h_idx < config_.saved_hosts.size()) {
+                    begin_connect_to_host(config_.saved_hosts[h_idx].ip, 0, true);
+                }
+            }
+        }
+        return;
+    }
+    if (screen_ == UiScreen::Settings) {
+        sounds_.play(UiSfx::Confirm);
+        if (settings_tab_ == SettingsTab::Network && settings_focus_ == 3) {
+            net_rec_applied_ = false;
+            net_result_focus_ = 0;
+            net_test_return_screen_ = UiScreen::Settings;
+            screen_ = UiScreen::NetworkTest;
+            if (on_net_test_) on_net_test_();
+        } else if (settings_tab_ == SettingsTab::App && settings_focus_ == 7) {
+            if (logger_.clear()) log_clear_status_ = i18n_.tr("val_cleared");
+        } else {
+            adjust_setting(settings_focus_, 1);
+        }
+    }
+}
+
+void AppUI::handle_action_back() {
+    sounds_.play(UiSfx::Back);
+    if (screen_ == UiScreen::HostPicker || screen_ == UiScreen::FirstRunNetOffer) {
+        screen_ = UiScreen::MainMenu;
+    } else if (screen_ == UiScreen::NetworkTest) {
+        if (on_disconnect_) on_disconnect_();
+        screen_ = net_test_return_screen_;
+    } else if (screen_ == UiScreen::Settings) {
+        config_.sync_legacy_from_active();
+        config_.save(Platform::config_path());
+        screen_ = UiScreen::MainMenu;
+    } else if (screen_ == UiScreen::Streaming) {
+        side_menu_open_ = false;
+        prev_stream_touch_ = HidTouchScreenState{};
+        clear_video_frame();
+        if (on_disconnect_) on_disconnect_();
+        sounds_.resume();
+        sounds_.play(UiSfx::Back);
+        screen_ = UiScreen::MainMenu;
+        fade_alpha_ = 1.0f;
+        fade_dir_ = -1;
+    }
+}
+
+void AppUI::handle_click_at(int x, int y) {
+    if (screen_ == UiScreen::FirstRunLanguage) {
+        if (point_in_rect(x, y, SDL_Rect{150, 200, 240, 240})) { handle_action_left(); return; }
+        if (point_in_rect(x, y, SDL_Rect{890, 200, 240, 240})) { handle_action_right(); return; }
+        if (point_in_rect(x, y, SDL_Rect{490, 170, 300, 300}) || point_in_rect(x, y, btn_first_run_ok_)) {
+            handle_action_confirm();
+        }
+    } else if (screen_ == UiScreen::FirstRunNetOffer) {
+        if (point_in_rect(x, y, btn_offer_run_)) { net_offer_focus_ = 0; handle_action_confirm(); }
+        else if (point_in_rect(x, y, btn_offer_skip_)) { net_offer_focus_ = 1; handle_action_confirm(); }
+    } else if (screen_ == UiScreen::MainMenu) {
+        if (point_in_rect(x, y, SDL_Rect{430, 8, 200, 64})) { main_tab_ = 0; tile_focus_ = 0; tile_scroll_target_ = 0.0f; sounds_.play(UiSfx::Notify); return; }
+        if (point_in_rect(x, y, SDL_Rect{640, 8, 240, 64})) { main_tab_ = 1; tile_focus_ = 0; tile_scroll_target_ = 0.0f; sounds_.play(UiSfx::Notify); return; }
+        if (point_in_rect(x, y, SDL_Rect{175, 650, 120, 66})) { sounds_.play(UiSfx::Confirm); open_manual_ip_keyboard(); return; }
+        if (point_in_rect(x, y, SDL_Rect{760, 650, 175, 66}) && on_scan_hosts_) { sounds_.play(UiSfx::Notify); on_scan_hosts_(); return; }
+        if (point_in_rect(x, y, SDL_Rect{936, 650, 124, 66})) { trigger_home_shortcut_install(); return; }
+        if (point_in_rect(x, y, SDL_Rect{1060, 650, 210, 66})) {
+            sounds_.play(UiSfx::Confirm);
+            settings_tab_ = AppConfig::is_docked_now() ? SettingsTab::Docked : SettingsTab::Handheld;
+            settings_focus_ = 0;
+            screen_ = UiScreen::Settings;
+            return;
+        }
+        const int n = main_tile_count();
+        for (int i = 0; i < n; ++i) {
+            const int tx = 76 + i * 412 - static_cast<int>(tile_scroll_);
+            SDL_Rect tile{tx, 168, 384, 384};
+            if (tx + 384 >= 0 && tx <= 1280 && point_in_rect(x, y, tile)) {
+                tile_focus_ = i;
+                handle_action_confirm();
+                return;
+            }
+        }
+    } else if (screen_ == UiScreen::HostPicker) {
+        const int n = std::min<int>(5, static_cast<int>(config_.saved_hosts.size()));
+        for (int i = 0; i < n; ++i) {
+            SDL_Rect r{180, 150 + i * 86, 920, 72};
+            if (point_in_rect(x, y, r)) { picker_focus_ = i; handle_action_confirm(); return; }
+        }
+        if (point_in_rect(x, y, SDL_Rect{240, 582, 360, 52}) && on_scan_hosts_) { sounds_.play(UiSfx::Notify); on_scan_hosts_(); }
+        else if (point_in_rect(x, y, SDL_Rect{680, 582, 360, 52})) open_manual_ip_keyboard();
+    } else if (screen_ == UiScreen::Settings) {
+        for (int t = 0; t < 4; ++t) {
+            SDL_Rect tab_r{156 + t * 244, 14, 228, 56};
+            if (point_in_rect(x, y, tab_r)) {
+                settings_tab_ = static_cast<SettingsTab>(t);
+                settings_focus_ = 0;
+                sounds_.play(UiSfx::Notify);
+                return;
+            }
+        }
+        const int n = current_tab_row_count();
+        for (int i = 0; i < n; ++i) {
+            SDL_Rect row{56, 102 + i * 64, 720, 54};
+            if (n > 6) row = SDL_Rect{56, 100 + i * 56, 720, 48};
+            if (point_in_rect(x, y, row)) {
+                settings_focus_ = i;
+                handle_action_confirm();
+                break;
+            }
+        }
+    } else if (screen_ == UiScreen::NetworkTest) {
+        if (telemetry_.net_test_snapshot().finished) {
+            if (point_in_rect(x, y, SDL_Rect{56, 582, 368, 52})) { net_result_focus_ = 0; handle_action_confirm(); }
+            else if (point_in_rect(x, y, SDL_Rect{456, 582, 368, 52})) { net_result_focus_ = 1; handle_action_confirm(); }
+            else if (point_in_rect(x, y, SDL_Rect{856, 582, 368, 52})) { net_result_focus_ = 2; handle_action_confirm(); }
+        }
+    }
+}
+
+void AppUI::render_first_run() {
+    const auto& fg = active_fonts();
+    draw_text(fg.title, i18n_.tr("welcome_title"), kLogicalW / 2, 76, kTextPrimary, true, true);
+    draw_text(fg.body, i18n_.tr("welcome_sub"), kLogicalW / 2, 124, kTextMuted, true, true);
+
+    const int cur = config_.language_index;
+    const int slots[3] = {
+        (cur + I18n::kLangCount - 1) % I18n::kLangCount,
+        cur,
+        (cur + 1) % I18n::kLangCount
+    };
+    const SDL_Rect rects[3] = {
+        SDL_Rect{150, 200, 240, 240},
+        SDL_Rect{490, 170, 300, 300},
+        SDL_Rect{890, 200, 240, 240}
+    };
+
+    for (int s = 0; s < 3; ++s) {
+        const bool is_center = (s == 1);
+        const int lang_idx = slots[s];
+        draw_rounded_card(rects[s], is_center ? kCardFocus : kCardColor,
+                          is_center ? kBorderFocus : kBorderNormal, 14, is_center ? 4 : 2);
+        const float flag_sz = is_center ? 136.0f : 104.0f;
+        draw_icon("flags", flag_code_for_lang(lang_idx),
+                  rects[s].x + (rects[s].w - flag_sz) * 0.5f,
+                  rects[s].y + (is_center ? 44.0f : 38.0f),
+                  flag_sz, flag_sz);
+        const auto& lfg = fonts_for_lang(lang_idx);
+        draw_text(is_center ? lfg.title : lfg.body,
+                  I18n::language_native_name(lang_idx),
+                  rects[s].x + rects[s].w / 2,
+                  rects[s].y + rects[s].h - (is_center ? 54 : 44),
+                  is_center ? kTextPrimary : kTextMuted, true, true);
+    }
+
+    for (int i = 0; i < I18n::kLangCount; ++i) {
+        const bool act = (i == cur);
+        SDL_Rect dot{532 + i * 30, 506, act ? 16 : 10, act ? 16 : 10};
+        draw_rect(dot, act ? kGoodGreen : kBorderNormal, SDL_Color{0, 0, 0, 0}, 0);
+    }
+
+    draw_rounded_card(btn_first_run_ok_, kAccentColor, kBorderFocus, 10, 3);
+    draw_text(fg.body, i18n_.tr("act_select"),
+              btn_first_run_ok_.x + btn_first_run_ok_.w / 2,
+              btn_first_run_ok_.y + btn_first_run_ok_.h / 2,
+              kTextPrimary, true, true);
+
+    draw_footer({{"a", i18n_.tr("act_select")}, {"dpad_left", ""}, {"dpad_right", i18n_.tr("act_change")}}, {});
+}
+
+void AppUI::render_first_run_net_offer() {
+    const auto& fg = active_fonts();
+    SDL_Rect panel{180, 130, 920, 430};
+    draw_rounded_card(panel, kCardColor, kBorderFocus, 14, 3);
+
+    draw_icon("icons", "network-check", kLogicalW / 2 - 32.0f, 154.0f, 64.0f, 64.0f);
+    draw_text(fg.title, i18n_.tr("net_offer_title"), kLogicalW / 2, 246, kTextPrimary, true, true);
+    draw_text(fg.body, current_host_display(), kLogicalW / 2, 294, kGoodGreen, true, true);
+    draw_text_wrapped(fg.body, i18n_.tr("net_offer_sub"), 230, 342, 820, 30, kTextMuted, true);
+
+    const bool run_foc = (net_offer_focus_ == 0);
+    draw_rounded_card(btn_offer_run_, run_foc ? kAccentColor : kPanelColor,
+                      run_foc ? kBorderFocus : kBorderNormal, 10, run_foc ? 3 : 1);
+    draw_text(fg.body, i18n_.tr("row_net_test"),
+              btn_offer_run_.x + btn_offer_run_.w / 2,
+              btn_offer_run_.y + btn_offer_run_.h / 2, kTextPrimary, true, true);
+
+    const bool skip_foc = (net_offer_focus_ == 1);
+    draw_rounded_card(btn_offer_skip_, skip_foc ? kAccentColor : kPanelColor,
+                      skip_foc ? kBorderFocus : kBorderNormal, 10, skip_foc ? 3 : 1);
+    draw_text(fg.body, i18n_.tr("btn_connect_now"),
+              btn_offer_skip_.x + btn_offer_skip_.w / 2,
+              btn_offer_skip_.y + btn_offer_skip_.h / 2, kTextPrimary, true, true);
+
+    draw_footer({{"a", i18n_.tr("act_select")}, {"b", i18n_.tr("act_back")}}, {});
+}
+
+void AppUI::render_hotkeys_tutorial_popup() {
+    const auto& fg = active_fonts();
+    deko_.draw_rect(0.0f, 0.0f, 1280.0f, 720.0f, 0, 0, 0, 185);
+    SDL_Rect panel{220, 140, 840, 440};
+    draw_rounded_card(panel, kCardColor, kBorderFocus, 14, 3);
+
+    draw_icon("icons", "info", kLogicalW / 2 - 28.0f, 166.0f, 56.0f, 56.0f);
+    draw_text(fg.title, i18n_.tr("tut_title"), kLogicalW / 2, 248, kTextPrimary, true, true);
+
+    // Row 1: L + R + (-)
+    SDL_Rect r1{260, 294, 760, 68};
+    draw_rounded_card(r1, kPanelColor, kBorderNormal, 8, 1);
+    draw_icon("buttons", "l", 284.0f, 310.0f, 36.0f, 36.0f);
+    draw_text(fg.body, "+", 332, 328, kTextMuted, true, true);
+    draw_icon("buttons", "r", 346.0f, 310.0f, 36.0f, 36.0f);
+    draw_text(fg.body, "+", 394, 328, kTextMuted, true, true);
+    draw_icon("buttons", "minus", 408.0f, 310.0f, 36.0f, 36.0f);
+    draw_text(fg.small, i18n_.tr("tut_steam_menu"), 468, 328, kTextPrimary, false, true);
+
+    // Row 2: L + R + (+)
+    SDL_Rect r2{260, 376, 760, 68};
+    draw_rounded_card(r2, kPanelColor, kBorderNormal, 8, 1);
+    draw_icon("buttons", "l", 284.0f, 392.0f, 36.0f, 36.0f);
+    draw_text(fg.body, "+", 332, 410, kTextMuted, true, true);
+    draw_icon("buttons", "r", 346.0f, 392.0f, 36.0f, 36.0f);
+    draw_text(fg.body, "+", 394, 410, kTextMuted, true, true);
+    draw_icon("buttons", "plus", 408.0f, 392.0f, 36.0f, 36.0f);
+    draw_text(fg.small, i18n_.tr("tut_app_menu"), 468, 410, kTextPrimary, false, true);
+
+    SDL_Rect bok{450, 480, 380, 64};
+    draw_rounded_card(bok, kAccentColor, kBorderFocus, 10, 3);
+    draw_icon("buttons", "a", bok.x + 26.0f, bok.y + 14.0f, 36.0f, 36.0f);
+    draw_text(fg.body, i18n_.tr("tut_ok"), bok.x + bok.w / 2 + 16, bok.y + bok.h / 2, kTextPrimary, true, true);
+}
+
+void AppUI::render_desktop_fail_popup() {
+    const auto& fg = active_fonts();
+    deko_.draw_rect(0.0f, 0.0f, 1280.0f, 720.0f, 0, 0, 0, 205);
+    SDL_Rect panel{190, 140, 900, 440};
+    draw_rounded_card(panel, SDL_Color{24, 28, 46, 252}, SDL_Color{235, 85, 95, 255}, 14, 3);
+    draw_icon("icons", "error", kLogicalW / 2 - 36.0f, 168.0f, 72.0f, 72.0f);
+    draw_text(fg.title, i18n_.tr("desktop_fail_title"), kLogicalW / 2, 268, SDL_Color{255, 110, 120, 255}, true, true);
+    draw_text_wrapped(fg.body, i18n_.tr("desktop_fail_body"), 240, 316, 800, 30, kTextPrimary, true);
+    SDL_Rect bok{460, 488, 360, 62};
+    draw_rounded_card(bok, kAccentColor, kBorderFocus, 10, 3);
+    draw_icon("buttons", "a", bok.x + 28.0f, bok.y + 15.0f, 32.0f, 32.0f);
+    draw_text(fg.body, i18n_.tr("tut_ok"), bok.x + bok.w / 2 + 14, bok.y + bok.h / 2, kTextPrimary, true, true);
+}
+
+void AppUI::render_applet_warning_popup() {
+    const auto& fg = active_fonts();
+    deko_.draw_rect(0.0f, 0.0f, 1280.0f, 720.0f, 0, 0, 0, 200);
+    SDL_Rect panel{210, 150, 860, 420};
+    draw_rounded_card(panel, SDL_Color{22, 30, 48, 250}, kWarnYellow, 14, 3);
+    draw_icon("icons", "error", kLogicalW / 2 - 36.0f, 178.0f, 72.0f, 72.0f);
+    draw_text(fg.title, i18n_.tr("applet_warn_title"), kLogicalW / 2, 280, kWarnYellow, true, true);
+    draw_text_wrapped(fg.body, i18n_.tr("applet_warn_body"), 260, 326, 760, 30, kTextPrimary, true);
+    SDL_Rect bok{460, 476, 360, 62};
+    draw_rounded_card(bok, kAccentColor, kBorderFocus, 10, 3);
+    draw_icon("buttons", "a", bok.x + 28.0f, bok.y + 15.0f, 32.0f, 32.0f);
+    draw_text(fg.body, i18n_.tr("tut_ok"), bok.x + bok.w / 2 + 14, bok.y + bok.h / 2, kTextPrimary, true, true);
+}
+
+void AppUI::render_main_menu() {
+    const auto& fg = active_fonts();
+    const StreamProfile& prof = config_.active_profile();
+    const SavedHost* sh = config_.find_saved_host(config_.selected_host_ip);
+    if (!sh && !config_.saved_hosts.empty()) sh = &config_.saved_hosts.front();
+
+    // 1. Top 10% Header: smooth black vertical gradient, wide spacing, underline only, dynamic [L]/[R] placement
+    draw_vgradient(0.0f, 0.0f, 1280.0f, 96.0f, 0, 0, 0, 215, 0, 18);
+    const bool t0 = (main_tab_ == 0);
+    const bool t1 = (main_tab_ == 1);
+    const std::string lbl0 = i18n_.tr("tab_main_games");
+    const std::string lbl1 = i18n_.tr("tab_main_users");
+    TTF_Font* f0 = t0 ? fg.title : fg.body;
+    TTF_Font* f1 = t1 ? fg.title : fg.body;
+    int w0 = 100, h0 = 30, w1 = 140, h1 = 30;
+    if (f0) TTF_SizeUTF8(f0, lbl0.c_str(), &w0, &h0);
+    if (f1) TTF_SizeUTF8(f1, lbl1.c_str(), &w1, &h1);
+
+    constexpr int kTabGap = 96;
+    const int total_tabs_w = w0 + kTabGap + w1;
+    const int start_x = (kLogicalW - total_tabs_w) / 2;
+    const int cx0 = start_x + w0 / 2;
+    const int cx1 = start_x + w0 + kTabGap + w1 / 2;
+
+    draw_icon("buttons", "l", static_cast<float>(start_x - 56), 22.0f, 32.0f, 32.0f, 220);
+    draw_text(f0, lbl0, cx0, 38, t0 ? kTextPrimary : SDL_Color{164, 180, 206, 175}, true, true);
+    draw_text(f1, lbl1, cx1, 38, t1 ? kTextPrimary : SDL_Color{164, 180, 206, 175}, true, true);
+    if (t0) {
+        deko_.draw_rect(static_cast<float>(cx0 - w0 / 2), 62.0f, static_cast<float>(w0), 3.0f, 120, 202, 255, 245);
+    } else {
+        deko_.draw_rect(static_cast<float>(cx1 - w1 / 2), 62.0f, static_cast<float>(w1), 3.0f, 120, 202, 255, 245);
+    }
+    draw_icon("buttons", "r", static_cast<float>(start_x + total_tabs_w + 24), 22.0f, 32.0f, 32.0f, 220);
+
+
+
+    // 2. Middle 80% Area: 1:1 square tiles with large edge-to-edge game covers
+    const int n_tiles = main_tile_count();
+    tile_focus_ = std::clamp(tile_focus_, 0, std::max(0, n_tiles - 1));
+    const auto recent_list = config_.recent_games_for_selected();
+
+    for (int i = 0; i < n_tiles; ++i) {
+        const bool foc = (tile_focus_ == i);
+        const int tsz = foc ? 384 : 356;
+        const int base_x = 76 + i * 412 - static_cast<int>(tile_scroll_);
+        const int tx = base_x + (foc ? 0 : 14);
+        const int ty = foc ? 166 : 180;
+        if (tx + tsz < -20 || tx > 1300) continue;
+
+        SDL_Rect tile{tx, ty, tsz, tsz};
+        draw_rounded_card(tile, foc ? kCardFocus : kCardColor,
+                          foc ? kBorderFocus : kBorderNormal, 16, foc ? 4 : 2);
+
+        if (main_tab_ == 0) {
+            if (config_.saved_hosts.empty() || i == 0) {
+                const bool is_new = config_.saved_hosts.empty();
+                const float isz = foc ? 156.0f : 140.0f;
+                draw_icon("icons", is_new ? "add" : "desktop",
+                          tile.x + (tile.w - isz) * 0.5f, tile.y + 58.0f, isz, isz);
+                draw_text_wrapped(fg.body, is_new ? i18n_.tr("tile_add_pc") : i18n_.tr("tile_connect_pc"),
+                                  tile.x + 24, tile.y + 236, tile.w - 48, 28, kTextPrimary, true);
+                if (!is_new && sh) {
+                    draw_text(fg.small, sh->hostname.empty() ? sh->ip : sh->hostname,
+                              tile.x + tile.w / 2, tile.y + tile.h - 36, kGoodGreen, true, true);
+                }
+            } else {
+                const auto& g = recent_list[static_cast<size_t>(i - 1)];
+                DekoTexture* cov = get_or_load_cover(g.game_id);
+                const int pad = foc ? 6 : 4;
+                const int cw = tile.w - pad * 2;
+                const int ch = tile.h - 78 - pad;
+                if (cov) {
+                    deko_.draw_texture(cov, static_cast<float>(tile.x + pad), static_cast<float>(tile.y + pad),
+                                       static_cast<float>(cw), static_cast<float>(ch));
+                } else {
+                    SDL_Rect ph{tile.x + pad, tile.y + pad, cw, ch};
+                    draw_rect(ph, kHintBgColor, kBorderNormal, 1);
+                    draw_icon("icons", "desktop", ph.x + (ph.w - 96.0f) * 0.5f, ph.y + (ph.h - 96.0f) * 0.5f, 96.0f, 96.0f);
+                }
+                // Dark bottom caption bar inside tile
+                deko_.draw_rect(static_cast<float>(tile.x + pad), static_cast<float>(tile.y + pad + ch),
+                                static_cast<float>(cw), static_cast<float>(tile.h - pad * 2 - ch), 10, 16, 28, 242);
+                draw_text_wrapped(fg.body, g.title, tile.x + 16, tile.y + pad + ch + 14, tile.w - 32, 26,
+                                  foc ? kGoodGreen : kTextPrimary, true);
+            }
+        } else {
+            if (i == 0) {
+                const float isz = foc ? 156.0f : 140.0f;
+                draw_icon("icons", "add", tile.x + (tile.w - isz) * 0.5f, tile.y + 68.0f, isz, isz);
+                draw_text_wrapped(fg.body, i18n_.tr("tile_add_pc"),
+                                  tile.x + 24, tile.y + 248, tile.w - 48, 28, kTextPrimary, true);
+            } else {
+                const auto& h = config_.saved_hosts[static_cast<size_t>(i - 1)];
+                const bool is_sel = (h.ip == config_.selected_host_ip);
+                const float isz = foc ? 148.0f : 134.0f;
+                draw_icon("icons", "desktop", tile.x + (tile.w - isz) * 0.5f, tile.y + 52.0f, isz, isz);
+                draw_text_wrapped(fg.body, h.hostname.empty() ? h.ip : h.hostname,
+                                  tile.x + 22, tile.y + 224, tile.w - 44, 28, kTextPrimary, true);
+                draw_text(fg.small, h.ip, tile.x + tile.w / 2, tile.y + tile.h - 40, kTextMuted, true, true);
+                if (is_sel) {
+                    draw_icon("icons", "check", tile.x + tile.w - 52.0f, tile.y + 16.0f, 36.0f, 36.0f);
+                }
+            }
+        }
+    }
+
+    // 3. Bottom 10% Footer: solid black fill, left actions, center active preset summary, right globals
+    deko_.draw_rect(0.0f, 652.0f, 1280.0f, 68.0f, 6, 8, 14, 248);
+    deko_.draw_rect(0.0f, 652.0f, 1280.0f, 1.0f, 64, 92, 138, 150);
+
+    const std::string act_a = (main_tab_ == 0 && tile_focus_ > 0) ? i18n_.tr("act_launch") : i18n_.tr("act_select");
+    int lx = 28;
+    lx += draw_button_hint("a", act_a, lx, 686, false);
+    draw_button_hint("x", "IP", lx, 686, false);
+
+    const std::string preset_summary =
+        preset_display_name(prof.preset) + ", " +
+        AppConfig::resolution_to_string(prof.resolution) + ", " +
+        bitrate_display_name(prof.bitrate_kbps) + ", " +
+        AppConfig::codec_to_string(config_.codec);
+    draw_text(fg.small, preset_summary, 610, 686, SDL_Color{188, 208, 236, 235}, true, true);
+
+    int rx = 1252;
+    rx -= draw_button_hint("plus", i18n_.tr("btn_settings"), rx, 686, true);
+    rx -= draw_button_hint("minus", "HOME", rx, 686, true);
+    draw_button_hint("y", i18n_.tr("act_rescan"), rx, 686, true);
+}
+
+void AppUI::render_host_picker() {
+    const auto& fg = active_fonts();
+    draw_text(fg.title, i18n_.tr("picker_title"), kLogicalW / 2, 44, kTextPrimary, true, false);
+    draw_text(fg.small, i18n_.tr("picker_scanning"), kLogicalW / 2, 98, kGoodGreen, true, false);
+
+    const int n = std::min<int>(5, static_cast<int>(config_.saved_hosts.size()));
+    if (n == 0) {
+        SDL_Rect box{180, 200, 920, 200};
+        draw_rounded_card(box, kPanelColor, kBorderNormal, 14, 2);
+        draw_icon("icons", "network-check", kLogicalW / 2 - 32.0f, 232.0f, 64.0f, 64.0f);
+        draw_text(fg.body, i18n_.tr("status_searching"), kLogicalW / 2, 336, kTextMuted, true, true);
+    } else {
+        picker_focus_ = std::clamp(picker_focus_, 0, n - 1);
+        for (int i = 0; i < n; ++i) {
+            const auto& h = config_.saved_hosts[static_cast<size_t>(i)];
+            const bool foc = (picker_focus_ == i);
+            SDL_Rect r{180, 146 + i * 84, 920, 72};
+            draw_rounded_card(r, foc ? kCardFocus : kCardColor,
+                              foc ? kBorderFocus : kBorderNormal, 12, foc ? 3 : 1);
+            draw_icon("icons", h.paired ? "wifi-4-bar" : "wifi-2-bar", r.x + 20.0f, r.y + 16.0f, 40.0f, 40.0f);
+            const std::string title = h.hostname.empty() ? h.ip : h.hostname;
+            draw_text(fg.body, title, r.x + 76, r.y + 36, kTextPrimary, false, true);
+            draw_text(fg.body, h.ip, r.x + r.w - 240, r.y + 36, foc ? kGoodGreen : kTextMuted, false, true);
+        }
+    }
+
+    draw_footer(
+        {{"a", i18n_.tr("act_select")}, {"b", i18n_.tr("act_back")}},
+        {{"y", i18n_.tr("act_rescan")}, {"x", i18n_.tr("btn_enter_ip")}}
+    );
+}
+
+void AppUI::render_settings() {
+    const auto& fg = active_fonts();
+
+    draw_vgradient(0.0f, 0.0f, 1280.0f, 92.0f, 0, 0, 0, 220, 0, 18);
+    draw_icon("buttons", "l", 98.0f, 24.0f, 32.0f, 32.0f, 220);
+
+    const std::string tab_names[4] = {
+        i18n_.tr("tab_handheld"),
+        i18n_.tr("tab_docked"),
+        i18n_.tr("tab_network"),
+        i18n_.tr("tab_app")
+    };
+    for (int t = 0; t < 4; ++t) {
+        const bool active = (static_cast<int>(settings_tab_) == t);
+        const int cx = 270 + t * 246;
+        draw_text(fg.body, tab_names[t], cx, 40,
+                  active ? kTextPrimary : SDL_Color{160, 178, 206, 175}, true, true);
+        if (active) {
+            int tw = 120, th = 24;
+            if (fg.body) TTF_SizeUTF8(fg.body, tab_names[t].c_str(), &tw, &th);
+            deko_.draw_rect(static_cast<float>(cx - tw / 2 - 8), 64.0f, static_cast<float>(tw + 16), 3.0f, 120, 202, 255, 245);
+        }
+    }
+    draw_icon("buttons", "r", 1150.0f, 24.0f, 32.0f, 32.0f, 220);
+
+    struct SettingRowInfo {
+        std::string label;
+        std::string value;
+        const char* icon_cat;
+        const char* icon_name;
+        const char* desc_key;
+    };
+    std::vector<SettingRowInfo> rows;
+
+    if (settings_tab_ == SettingsTab::Handheld || settings_tab_ == SettingsTab::Docked) {
+        const bool is_dock = (settings_tab_ == SettingsTab::Docked);
+        const StreamProfile& prof = is_dock ? config_.docked : config_.handheld;
+        const std::string res_str = AppConfig::resolution_to_string(prof.resolution) +
+            " (" + std::to_string(prof.width()) + "x" + std::to_string(prof.height()) + ")";
+        const char* res_ico = (prof.resolution == StreamResolution::Res1440p) ? "high-quality"
+                            : ((prof.resolution == StreamResolution::Res1080p) ? "full-hd" : "hd");
+        const char* fps_ico = (prof.fps >= 60) ? "60fps" : "30fps";
+        const char* br_ico  = (prof.bitrate_kbps <= 0) ? "auto" : "network-check";
+        rows = {
+            {i18n_.tr("row_preset"),     preset_display_name(prof.preset),     "icons", "display-settings", "desc_preset"},
+            {i18n_.tr("row_resolution"), res_str,                              "icons", res_ico,            "desc_resolution"},
+            {i18n_.tr("row_fps"),        std::to_string(prof.fps) + " FPS",    "icons", fps_ico,            "desc_fps"},
+            {i18n_.tr("row_bitrate"),    bitrate_display_name(prof.bitrate_kbps), "icons", br_ico,          "desc_bitrate"},
+            {i18n_.tr("row_quality"),    quality_display_name(prof.host_quality), "icons", "stars",         "desc_quality"},
+            {i18n_.tr("row_filter"),     filter_display_name(prof.filter),     "icons", "panorama",         "desc_filter"}
+        };
+    } else if (settings_tab_ == SettingsTab::Network) {
+        const char* codec_ico = (config_.codec == CodecPreference::Auto) ? "auto" : "hevc";
+        rows = {
+            {i18n_.tr("row_codec"),       AppConfig::codec_to_string(config_.codec), "icons", codec_ico, "desc_codec"},
+            {i18n_.tr("row_launch_mode"), config_.launch_mode == StreamLaunchMode::Desktop ? i18n_.tr("val_desktop") : i18n_.tr("val_big_picture"), "icons", "desktop", "desc_launch_mode"},
+            {i18n_.tr("row_fec"),         config_.fec_enabled ? i18n_.tr("val_on") : i18n_.tr("val_off"), "icons", "fix", "desc_fec"},
+            {i18n_.tr("row_net_test"),    i18n_.tr("act_select"), "icons", "network-check", "desc_net_test"}
+        };
+    } else {
+        const char* vol_ico = (config_.ui_sound_volume == 0) ? "off" : "sound";
+        rows = {
+            {i18n_.tr("row_language"),    I18n::language_native_name(config_.language_index), "flags", flag_code_for_lang(config_.language_index), "desc_language"},
+            {i18n_.tr("row_ui_volume"),   config_.ui_sound_volume == 0 ? i18n_.tr("val_off") : (std::to_string(config_.ui_sound_volume) + "%"), "icons", vol_ico, "desc_ui_volume"},
+            {i18n_.tr("row_overlay"),     config_.overlay_enabled ? i18n_.tr("val_on") : i18n_.tr("val_off"), "icons", "overlay", "desc_overlay"},
+            {i18n_.tr("row_low_lat_vid"), config_.low_latency_video ? i18n_.tr("val_low_lat") : i18n_.tr("val_standard"), "icons", "flash", "desc_low_lat_vid"},
+            {i18n_.tr("row_low_lat_aud"), config_.low_latency_audio ? i18n_.tr("val_minimal") : i18n_.tr("val_standard"), "icons", "sound", "desc_low_lat_aud"},
+            {i18n_.tr("row_fast_input"),  config_.fast_vsync_input ? i18n_.tr("val_fast_125") : i18n_.tr("val_standard"), "icons", "flash", "desc_fast_input"},
+            {i18n_.tr("row_touch_input"), config_.touch_input_enabled ? i18n_.tr("val_on") : i18n_.tr("val_off"), "icons", "touch", "desc_touch_input"},
+            {i18n_.tr("row_clear_log"),   log_clear_status_.empty() ? i18n_.tr("act_select") : log_clear_status_, "icons", "delete", "desc_clear_log"}
+        };
+    }
+
+    const int n = static_cast<int>(rows.size());
+    settings_focus_ = std::clamp(settings_focus_, 0, std::max(0, n - 1));
+    const int step_y = (n > 6) ? 56 : 64;
+    const int row_h  = (n > 6) ? 48 : 54;
+    const int base_y = (n > 6) ? 100 : 102;
+
+    for (int i = 0; i < n; ++i) {
+        const bool focused = (settings_focus_ == i);
+        SDL_Rect r{56, base_y + i * step_y, 720, row_h};
+        draw_rounded_card(r, focused ? SDL_Color{34, 56, 94, 245} : SDL_Color{18, 26, 42, 220},
+                          focused ? kBorderFocus : SDL_Color{50, 70, 102, 160}, 10, focused ? 2 : 1);
+        if (focused) {
+            deko_.draw_rect(static_cast<float>(r.x), static_cast<float>(r.y + 6), 4.0f, static_cast<float>(r.h - 12), 110, 198, 255, 255);
+        }
+        draw_icon(rows[i].icon_cat, rows[i].icon_name, r.x + 16.0f, r.y + (r.h - 28.0f) * 0.5f, 28.0f, 28.0f);
+        draw_text(fg.body, rows[i].label, r.x + 56, r.y + r.h / 2, kTextPrimary, false, true);
+
+        SDL_Rect pill{r.x + r.w - 268, r.y + 7, 254, r.h - 14};
+        draw_rect(pill, focused ? SDL_Color{22, 38, 66, 250} : SDL_Color{12, 18, 30, 210},
+                  focused ? kAccentHover : SDL_Color{52, 72, 104, 150}, 1);
+        draw_text(fg.small, rows[i].value, pill.x + pill.w / 2, pill.y + pill.h / 2,
+                  focused ? kGoodGreen : kTextMuted, true, true);
+    }
+
+    // Right Column: Inspector Card showing the focused setting's dedicated icon & description
+    SDL_Rect insp{800, 102, 424, 520};
+    draw_rounded_card(insp, SDL_Color{16, 24, 40, 236}, kBorderNormal, 14, 2);
+    const auto& cur = rows[static_cast<size_t>(settings_focus_)];
+    deko_.draw_rect(static_cast<float>(insp.x + insp.w / 2 - 52), static_cast<float>(insp.y + 24), 104.0f, 104.0f, 70, 150, 255, 22);
+    draw_icon(cur.icon_cat, cur.icon_name, insp.x + (insp.w - 84.0f) * 0.5f, insp.y + 34.0f, 84.0f, 84.0f);
+
+    draw_text_wrapped(fg.body, cur.label, insp.x + 24, insp.y + 136, insp.w - 48, 26, kTextPrimary, true);
+    draw_text(fg.small, cur.value, insp.x + insp.w / 2, insp.y + 188, kGoodGreen, true, true);
+
+    deko_.draw_rect(static_cast<float>(insp.x + 28), static_cast<float>(insp.y + 214),
+                    static_cast<float>(insp.w - 56), 1.0f, 70, 100, 148, 140);
+
+    draw_text_wrapped(fg.small, i18n_.tr(cur.desc_key),
+                      insp.x + 26, insp.y + 234, insp.w - 52, 26, SDL_Color{198, 214, 240, 245}, false);
+
+    const StreamProfile& act_p = config_.active_profile();
+    SDL_Rect sum_box{insp.x + 20, insp.y + insp.h - 112, insp.w - 40, 92};
+    draw_rect(sum_box, SDL_Color{10, 16, 28, 230}, SDL_Color{58, 84, 124, 170}, 1);
+    draw_icon("icons", act_p.height() >= 1080 ? "full-hd" : "hd", sum_box.x + 16.0f, sum_box.y + 14.0f, 32.0f, 32.0f);
+    draw_text(fg.small, std::to_string(act_p.width()) + "x" + std::to_string(act_p.height()) + " @ " + std::to_string(act_p.fps) + " FPS",
+              sum_box.x + 58, sum_box.y + 30, kTextPrimary, false, true);
+    draw_icon("icons", "hevc", sum_box.x + 16.0f, sum_box.y + 50.0f, 28.0f, 28.0f);
+    draw_text(fg.small, bitrate_display_name(act_p.bitrate_kbps) + " · " + filter_display_name(act_p.filter),
+              sum_box.x + 58, sum_box.y + 64, kGoodGreen, false, true);
+
+    draw_footer(
+        {{"a", i18n_.tr("act_select")}, {"dpad_left", ""}, {"dpad_right", i18n_.tr("act_change")}},
+        {{"b", i18n_.tr("act_back")}}
+    );
+}
+
+void AppUI::render_network_test() {
+    const auto& fg = active_fonts();
+    const NetTestStats nt = telemetry_.net_test_snapshot();
+
+    draw_vgradient(0.0f, 0.0f, 1280.0f, 88.0f, 0, 0, 0, 220, 0, 16);
+    draw_text(fg.title, nt.finished ? i18n_.tr("net_title_done") : i18n_.tr("net_title_running"),
+              56, 36, kTextPrimary, false, true);
+
+    const double ratio = std::clamp(nt.elapsed_sec / std::max(1.0, nt.duration_sec), 0.0, 1.0);
+    {
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(1) << nt.elapsed_sec << " / " << nt.duration_sec << " s  ("
+            << static_cast<int>(ratio * 100.0 + 0.5) << "%)";
+        const std::string tstr = oss.str();
+        int tw = 0, th = 0;
+        if (fg.body) TTF_SizeUTF8(fg.body, tstr.c_str(), &tw, &th);
+        draw_text(fg.body, tstr, 1224 - tw, 36, nt.finished ? kGoodGreen : kBorderFocus, false, true);
+    }
+    deko_.draw_rect(56.0f, 68.0f, 1168.0f, 6.0f, 24, 36, 58, 230);
+    const float fill_w = static_cast<float>(1168.0 * ratio);
+    if (fill_w > 1.0f) {
+        deko_.draw_rect(56.0f, 68.0f, fill_w, 6.0f,
+                        nt.finished ? kGoodGreen.r : 76,
+                        nt.finished ? kGoodGreen.g : 175,
+                        nt.finished ? kGoodGreen.b : 255, 255);
+    }
+
+    // Top Left: Wider Hero Speed & Metrics Card (width 520px)
+    SDL_Rect hero{56, 92, 520, 268};
+    draw_rounded_card(hero, SDL_Color{18, 28, 46, 238}, kBorderFocus, 14, 2);
+    draw_icon("icons", nt.sustained_mbps >= 22.0 ? "wifi-4-bar" : "network-check",
+              hero.x + 22.0f, hero.y + 18.0f, 52.0f, 52.0f);
+    draw_text(fg.small, i18n_.tr("net_sustained_bw"), hero.x + 86, hero.y + 28, kTextMuted, false, true);
+    {
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(1) << nt.sustained_mbps << " " << i18n_.tr("unit_mbps");
+        draw_text(fg.title, oss.str(), hero.x + 86, hero.y + 62, kGoodGreen, false, true);
+    }
+
+    auto draw_pill_metric_r = [&](int row, const std::string& lbl, const std::string& val, SDL_Color vc) {
+        SDL_Rect pr{hero.x + 18, hero.y + 98 + row * 52, hero.w - 36, 44};
+        draw_rect(pr, SDL_Color{11, 17, 29, 225}, SDL_Color{50, 72, 108, 160}, 1);
+        draw_text(fg.small, lbl, pr.x + 14, pr.y + pr.h / 2, kTextMuted, false, true);
+        int tw = 0, th = 0;
+        if (fg.small) TTF_SizeUTF8(fg.small, val.c_str(), &tw, &th);
+        draw_text(fg.small, val, pr.x + pr.w - 14 - tw, pr.y + pr.h / 2, vc, false, true);
+    };
+    {
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(1) << nt.avg_mbps << " / " << nt.peak_mbps << " " << i18n_.tr("unit_mbps");
+        draw_pill_metric_r(0, i18n_.tr("net_avg_peak_bw"), oss.str(), kTextPrimary);
+    }
+    {
+        std::ostringstream oss;
+        if (nt.ping_avg_ms > 0.0)
+            oss << std::fixed << std::setprecision(1) << nt.ping_avg_ms << " " << i18n_.tr("unit_ms");
+        else oss << "—";
+        draw_pill_metric_r(1, i18n_.tr("net_rtt_ping"), oss.str(), kTextPrimary);
+    }
+    {
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(1) << nt.jitter_ms << " " << i18n_.tr("unit_ms") << " · " << nt.loss_pct << "%";
+        draw_pill_metric_r(2, i18n_.tr("net_jitter_loss"), oss.str(),
+                           (nt.jitter_ms < 12.0 && nt.loss_pct < 1.0) ? kGoodGreen : kWarnYellow);
+    }
+
+    // Top Right: Narrower Histogram Card (x=596, width=628px)
+    SDL_Rect chart{596, 92, 628, 268};
+    draw_rounded_card(chart, SDL_Color{14, 22, 36, 238}, kBorderNormal, 14, 2);
+    for (int g = 1; g <= 3; ++g) {
+        const float gy = static_cast<float>(chart.y + chart.h - 24 - g * 58);
+        deko_.draw_rect(static_cast<float>(chart.x + 18), gy, static_cast<float>(chart.w - 36), 1.0f, 55, 80, 120, 75);
+    }
+
+    const double scale_max = std::max(50.0, nt.peak_mbps * 1.15);
+    const int total_slots = (nt.finished && nt.buckets_filled > 0) ? nt.buckets_filled : NetTestStats::kBucketCount;
+    const int bar_step = (chart.w - 36) / std::max(1, total_slots);
+    const int bar_w = std::max(8, bar_step - 6);
+    for (int i = 0; i < total_slots; ++i) {
+        const int bx = chart.x + 20 + i * bar_step;
+        if (i < nt.buckets_filled) {
+            const double val = nt.buckets_mbps[i];
+            const int bh = std::clamp(static_cast<int>((val / scale_max) * (chart.h - 44)), 6, chart.h - 40);
+            const int by = chart.y + chart.h - 18 - bh;
+            const bool dip = (i > 0 && nt.buckets_mbps[i - 1] > 15.0 && val < nt.buckets_mbps[i - 1] * 0.78);
+            const SDL_Color bcol = dip ? kWarnYellow : ((val >= 25.0) ? SDL_Color{56, 198, 126, 225} : kAccentColor);
+            deko_.draw_rect(static_cast<float>(bx), static_cast<float>(by), static_cast<float>(bar_w), static_cast<float>(bh),
+                            bcol.r, bcol.g, bcol.b, bcol.a);
+            deko_.draw_rect(static_cast<float>(bx), static_cast<float>(by), static_cast<float>(bar_w), 4.0f, 200, 245, 255, 250);
+        } else {
+            deko_.draw_rect(static_cast<float>(bx), static_cast<float>(chart.y + chart.h - 22), static_cast<float>(bar_w), 4.0f, 34, 50, 78, 180);
+        }
+    }
+    if (nt.buckets_filled == 0 && !nt.finished) {
+        const std::string live_status = telemetry_.snapshot().status_text;
+        SDL_Rect pin_banner{chart.x + 28, chart.y + 76, chart.w - 56, 110};
+        draw_rounded_card(pin_banner, SDL_Color{24, 38, 64, 248}, kWarnYellow, 12, 2);
+        draw_text_wrapped(fg.body, live_status, pin_banner.x + 20, pin_banner.y + 38, pin_banner.w - 40, 28, kWarnYellow, true);
+    }
+
+    auto draw_rec_card = [&](int x, const std::string& title, ProfilePreset pres, StreamResolution res, int fps, int kbps, const char* res_ico) {
+        SDL_Rect rc{x, 376, 572, 188};
+        draw_rounded_card(rc, SDL_Color{18, 28, 46, 236}, nt.finished ? kBorderFocus : kBorderNormal, 14, 2);
+        draw_icon("icons", res_ico, rc.x + 22.0f, rc.y + 22.0f, 48.0f, 48.0f);
+        draw_text(fg.small, title, rc.x + 84, rc.y + 32, kTextMuted, false, true);
+        if (nt.finished) {
+            draw_text(fg.title, preset_display_name(pres), rc.x + 84, rc.y + 66, kGoodGreen, false, true);
+            SDL_Rect b1{rc.x + 22, rc.y + 114, 252, 52};
+            SDL_Rect b2{rc.x + 294, rc.y + 114, 256, 52};
+            draw_rect(b1, SDL_Color{11, 18, 32, 230}, SDL_Color{56, 84, 126, 170}, 1);
+            draw_rect(b2, SDL_Color{11, 18, 32, 230}, SDL_Color{56, 84, 126, 170}, 1);
+            draw_icon("icons", fps == 60 ? "60fps" : "30fps", b1.x + 14.0f, b1.y + 10.0f, 32.0f, 32.0f);
+            draw_text(fg.body, AppConfig::resolution_to_string(res) + " · " + std::to_string(fps) + " FPS",
+                      b1.x + 56, b1.y + b1.h / 2, kTextPrimary, false, true);
+            draw_icon("icons", "hevc", b2.x + 14.0f, b2.y + 10.0f, 32.0f, 32.0f);
+            draw_text(fg.body, std::to_string(std::min(50, kbps / 1000)) + " " + i18n_.tr("unit_mbps"),
+                      b2.x + 56, b2.y + b2.h / 2, kGoodGreen, false, true);
+        } else {
+            draw_text(fg.body, "...", rc.x + 84, rc.y + 72, kTextMuted, false, true);
+        }
+    };
+
+    draw_rec_card(56,  i18n_.tr("net_rec_handheld"), nt.rec_handheld_preset, nt.rec_handheld_res, nt.rec_handheld_fps, nt.rec_handheld_bitrate_kbps, "hd");
+    draw_rec_card(652, i18n_.tr("net_rec_docked"),   nt.rec_docked_preset,   nt.rec_docked_res,   nt.rec_docked_fps,   nt.rec_docked_bitrate_kbps,   "full-hd");
+
+    if (nt.finished) {
+        const std::string lbl[3] = {
+            net_rec_applied_ ? i18n_.tr("btn_applied") : i18n_.tr("btn_apply_rec"),
+            i18n_.tr("btn_connect_pc"),
+            i18n_.tr("btn_retest")
+        };
+        const char* b_ico[3] = {"a", "x", "y"};
+        for (int b = 0; b < 3; ++b) {
+            const bool foc = (net_result_focus_ == b);
+            SDL_Rect br{56 + b * 400, 580, 368, 52};
+            const SDL_Color fill = (b == 1 && foc) ? kGoodGreen : (foc ? kAccentColor : kPanelColor);
+            draw_rounded_card(br, fill, foc ? kBorderFocus : kBorderNormal, 10, foc ? 3 : 1);
+            draw_icon("buttons", b_ico[b], br.x + 20.0f, br.y + 12.0f, 28.0f, 28.0f);
+            draw_text(fg.body, lbl[b], br.x + br.w / 2 + 14, br.y + br.h / 2,
+                      (b == 1 && foc) ? SDL_Color{12, 22, 16, 255} : kTextPrimary, true, true);
+        }
+    }
+    draw_footer({{"b", i18n_.tr("act_back")}}, {});
+}
+
+bool AppUI::poll_stream_sdl_events() {
+    SDL_Event ev;
+    while (SDL_PollEvent(&ev)) {
+        if (ev.type == SDL_QUIT) return false;
+        if (ev.type == SDL_CONTROLLERDEVICEADDED && !controller_ && SDL_IsGameController(ev.cdevice.which)) {
+            controller_ = SDL_GameControllerOpen(ev.cdevice.which);
+        } else if (ev.type == SDL_CONTROLLERDEVICEREMOVED && controller_ && ev.cdevice.which == controller_instance_id()) {
+            SDL_GameControllerClose(controller_);
+            controller_ = nullptr;
+        }
+        const bool lr_held = controller_ &&
+            SDL_GameControllerGetButton(controller_, SDL_CONTROLLER_BUTTON_LEFTSHOULDER) &&
+            SDL_GameControllerGetButton(controller_, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
+        if (ev.type == SDL_CONTROLLERBUTTONDOWN) {
+            if (lr_held && ev.cbutton.button == SDL_CONTROLLER_BUTTON_START) {
+                side_menu_open_ = !side_menu_open_;
+                sounds_.play(side_menu_open_ ? UiSfx::Notify : UiSfx::Back);
+                if (side_menu_open_) { side_menu_focus_ = 0; if (on_focus_lost_) on_focus_lost_(); }
+                else config_.save(Platform::config_path());
+                continue;
+            }
+            if (side_menu_open_) { handle_side_menu_action(ev.cbutton.button); continue; }
+            if (lr_held && ev.cbutton.button == SDL_CONTROLLER_BUTTON_BACK) {
+                if (on_guide_pulse_) on_guide_pulse_();
+                continue;
+            }
+            if (!telemetry_.snapshot().streaming && ev.cbutton.button == SDL_CONTROLLER_BUTTON_B) {
+                handle_action_back();
+                continue;
+            }
+        }
+        if (!side_menu_open_ && on_sdl_event_) {
+            if (lr_held && (ev.type == SDL_CONTROLLERBUTTONDOWN || ev.type == SDL_CONTROLLERBUTTONUP) &&
+                (ev.cbutton.button == SDL_CONTROLLER_BUTTON_BACK || ev.cbutton.button == SDL_CONTROLLER_BUTTON_START)) {
+                continue;
+            }
+            on_sdl_event_(ev);
+        }
+    }
+    return true;
+}
+
+void AppUI::render_streaming() {
+    late_latch_wait_ms_ = 0.0;
+    if (!side_menu_open_ && has_video_frame_ && on_wait_frame_) {
+        const uint64_t ll_t0 = armGetSystemTick();
+        while (true) {
+            if (on_wait_frame_(3)) break;
+            if (config_.fast_vsync_input && was_in_focus_) {
+                poll_stream_sdl_events();
+                if (on_fast_input_) on_fast_input_();
+            }
+            const double waited = static_cast<double>(armTicksToNs(armGetSystemTick() - ll_t0)) / 1000000.0;
+            if (waited >= 10.0) break;
+        }
+        late_latch_wait_ms_ = static_cast<double>(armTicksToNs(armGetSystemTick() - ll_t0)) / 1000000.0;
+    }
+    if (on_consume_frame_) {
+        DecodedFrameNV12 fresh;
+        if (on_consume_frame_(fresh)) {
+            upload_video_frame(fresh);
+            fresh.release_hw_frame();
+        }
+    }
+    const int filter_mode = static_cast<int>(config_.active_filter());
+    if ((has_video_frame_ && current_video_frame_.hw_frame) ||
+        (has_side_frame_ && side_video_frame_.hw_frame)) {
+        if (has_video_frame_ && current_video_frame_.hw_frame) {
+            deko_.draw_video(current_video_frame_, filter_mode, false);
+        }
+        if (has_side_frame_ && side_video_frame_.hw_frame) {
+            deko_.draw_rect(0.0f, 0.0f, 1280.0f, 720.0f, 0, 0, 0, 110);
+            deko_.draw_video(side_video_frame_, filter_mode, true);
+        }
+    } else {
+        update_and_draw_background(0.016f);
+        const auto& fg = active_fonts();
+        const auto stats = telemetry_.snapshot();
+        draw_text(fg.body, stats.status_text, kLogicalW / 2, kLogicalH / 2 - 20, kTextPrimary, true, true);
+        draw_footer({{"b", i18n_.tr("act_back")}}, {});
+    }
+
+    if (config_.overlay_enabled) {
+        render_overlay(telemetry_.snapshot());
+    }
+    if (side_menu_open_) {
+        render_side_menu();
+    }
+}
+
+void AppUI::render_overlay(const StreamStats& stats) {
+    static uint64_t last_frame_tick = 0;
+    static double smooth_c0_pct = 8.0;
+    static uint64_t last_ui_stat_tick = 0;
+    static double disp_gpu_ms = 0.0;
+    static double disp_c0_pct = 8.0;
+    static uint32_t disp_vram_mb = 0;
+
+    const uint64_t now_tick = armGetSystemTick();
+    if (last_frame_tick != 0) {
+        const double frame_ms = static_cast<double>(armTicksToNs(now_tick - last_frame_tick)) / 1000000.0;
+        if (frame_ms > 1.0 && frame_ms < 100.0) {
+            const double busy_ms = std::max(0.1, frame_ms - deko_.last_vsync_wait_ms() - late_latch_wait_ms_);
+            smooth_c0_pct = smooth_c0_pct * 0.85 + std::min(100.0, (busy_ms / frame_ms) * 100.0) * 0.15;
+        }
+    }
+    last_frame_tick = now_tick;
+
+    if (last_ui_stat_tick == 0 || armTicksToNs(now_tick - last_ui_stat_tick) >= 500000000ULL) {
+        last_ui_stat_tick = now_tick;
+        disp_gpu_ms = deko_.last_gpu_ms();
+        disp_c0_pct = smooth_c0_pct;
+        disp_vram_mb = deko_.vram_used_mb();
+    }
+
+    const auto& fg = active_fonts();
+    constexpr int kLineStep = 24;
+    constexpr int kLineCount = 12;
+    SDL_Rect box{18, 18, 480, 16 + kLineCount * kLineStep};
+    draw_rounded_card(box, SDL_Color{10, 14, 24, 210}, SDL_Color{90, 130, 200, 200}, 10, 2);
+
+    const SDL_Color wire_color = (stats.wire_codec == WireCodec::HEVC) ? kGoodGreen : kWarnYellow;
+    const int x = box.x + 14;
+    int y = box.y + 8;
+
+    draw_text(fg.small, "SwitchLink deko3d (" + filter_display_name(config_.active_filter()) + ")", x, y, kTextPrimary); y += kLineStep;
+    draw_text(fg.small, i18n_.tr("ov_stream") + NalInspector::wire_codec_name(stats.wire_codec) + " (" + AppConfig::codec_to_string(stats.requested_codec) + ")", x, y, wire_color); y += kLineStep;
+    { std::ostringstream oss; oss << i18n_.tr("ov_video") << stats.width << "x" << stats.height << " @ " << std::fixed << std::setprecision(1) << stats.fps << " FPS"; draw_text(fg.small, oss.str(), x, y, kTextPrimary); } y += kLineStep;
+    { std::ostringstream oss; oss << i18n_.tr("ov_bitrate") << std::fixed << std::setprecision(1) << stats.bitrate_mbps << " " << i18n_.tr("unit_mbps"); draw_text(fg.small, oss.str(), x, y, kTextPrimary); } y += kLineStep;
+    { const int pct = std::min(100, static_cast<int>((stats.decode_ms / 16.667) * 100.0 + 0.5)); std::ostringstream oss; oss << i18n_.tr("ov_nvdec") << std::fixed << std::setprecision(2) << stats.decode_ms << " " << i18n_.tr("unit_ms") << " (" << pct << "%)"; draw_text(fg.small, oss.str(), x, y, kTextPrimary); } y += kLineStep;
+    { const int pct = std::min(100, static_cast<int>((disp_gpu_ms / 16.667) * 100.0 + 0.5)); std::ostringstream oss; oss << i18n_.tr("ov_gpu") << std::fixed << std::setprecision(2) << disp_gpu_ms << " " << i18n_.tr("unit_ms") << " (" << pct << "%)"; draw_text(fg.small, oss.str(), x, y, kTextPrimary); } y += kLineStep;
+    { std::ostringstream oss; oss << i18n_.tr("ov_core0") << static_cast<int>(disp_c0_pct + 0.5) << "%"; draw_text(fg.small, oss.str(), x, y, kTextPrimary); } y += kLineStep;
+    { std::ostringstream oss; oss << i18n_.tr("ov_core1") << static_cast<int>(stats.cpu_core1_pct + 0.5) << "%"; draw_text(fg.small, oss.str(), x, y, kTextPrimary); } y += kLineStep;
+    { std::ostringstream oss; oss << i18n_.tr("ov_core2") << static_cast<int>(stats.cpu_core2_pct + 0.5) << "%"; draw_text(fg.small, oss.str(), x, y, kTextPrimary); } y += kLineStep;
+    { std::ostringstream oss; oss << i18n_.tr("ov_ram") << stats.ram_used_mb << " / " << stats.ram_total_mb << " " << i18n_.tr("unit_mb"); draw_text(fg.small, oss.str(), x, y, kTextMuted); } y += kLineStep;
+    { std::ostringstream oss; oss << i18n_.tr("ov_vram") << disp_vram_mb << " " << i18n_.tr("unit_mb"); draw_text(fg.small, oss.str(), x, y, kTextMuted); } y += kLineStep;
+    { std::ostringstream oss; oss << i18n_.tr("ov_queue") << stats.decode_queue_depth << "/8 | " << i18n_.tr("ov_audio") << stats.audio_buffer_ms << " " << i18n_.tr("unit_ms") << " | " << i18n_.tr("ov_drops") << stats.frames_dropped; draw_text(fg.small, oss.str(), x, y, kTextMuted); }
+}
+
+void AppUI::handle_side_menu_action(int btn) {
+    if (btn == SDL_CONTROLLER_BUTTON_B) {
+        sounds_.play(UiSfx::Back);
+        side_menu_open_ = false;
+        config_.save(Platform::config_path());
+        return;
+    }
+    if (btn == SDL_CONTROLLER_BUTTON_DPAD_UP) {
+        side_menu_focus_ = (side_menu_focus_ + 7) % 8;
+        sounds_.play(UiSfx::Move);
+        return;
+    }
+    if (btn == SDL_CONTROLLER_BUTTON_DPAD_DOWN) {
+        side_menu_focus_ = (side_menu_focus_ + 1) % 8;
+        sounds_.play(UiSfx::Move);
+        return;
+    }
+    const int dir = (btn == SDL_CONTROLLER_BUTTON_DPAD_LEFT) ? -1 : 1;
+    if (btn == SDL_CONTROLLER_BUTTON_A || btn == SDL_CONTROLLER_BUTTON_DPAD_LEFT || btn == SDL_CONTROLLER_BUTTON_DPAD_RIGHT) {
+        sounds_.play(UiSfx::Confirm);
+        switch (side_menu_focus_) {
+            case 0:
+                if (btn == SDL_CONTROLLER_BUTTON_A) {
+                    side_menu_open_ = false;
+                    config_.save(Platform::config_path());
+                }
+                break;
+            case 1: config_.overlay_enabled = !config_.overlay_enabled; break;
+            case 2: {
+                StreamProfile& prof = config_.active_profile();
+                int f = (static_cast<int>(prof.filter) + dir + 3) % 3;
+                prof.set_filter_manual(static_cast<VideoFilter>(f));
+                config_.sync_legacy_from_active();
+                break;
+            }
+            case 3: config_.low_latency_audio = !config_.low_latency_audio; break;
+            case 4: config_.fast_vsync_input = !config_.fast_vsync_input; break;
+            case 5: config_.touch_input_enabled = !config_.touch_input_enabled; break;
+            case 6:
+                if (btn == SDL_CONTROLLER_BUTTON_A) {
+                    side_menu_open_ = false;
+                    clear_video_frame();
+                    if (on_quit_game_) on_quit_game_();
+                    sounds_.resume();
+                    screen_ = UiScreen::MainMenu;
+                }
+                break;
+            case 7:
+                if (btn == SDL_CONTROLLER_BUTTON_A) {
+                    side_menu_open_ = false;
+                    handle_action_back();
+                }
+                break;
+            default: break;
+        }
+    }
+}
+
+void AppUI::render_side_menu() {
+    const auto& fg = active_fonts();
+    deko_.draw_rect(0.0f, 0.0f, 1280.0f, 720.0f, 0, 0, 0, 135);
+    SDL_Rect panel{840, 0, 440, 720};
+    draw_rect(panel, SDL_Color{16, 24, 40, 248}, kBorderFocus, 2);
+    draw_text(fg.body, i18n_.tr("side_title"), 1060, 44, kTextPrimary, true, true);
+
+    const StreamProfile& prof = config_.active_profile();
+    const std::pair<std::string, std::string> items[8] = {
+        {i18n_.tr("side_resume"), ""},
+        {i18n_.tr("row_overlay"), config_.overlay_enabled ? i18n_.tr("val_on") : i18n_.tr("val_off")},
+        {i18n_.tr("row_filter"), filter_display_name(prof.filter)},
+        {i18n_.tr("row_low_lat_aud"), config_.low_latency_audio ? i18n_.tr("val_minimal") : i18n_.tr("val_standard")},
+        {i18n_.tr("row_fast_input"), config_.fast_vsync_input ? i18n_.tr("val_fast_125") : i18n_.tr("val_standard")},
+        {i18n_.tr("row_touch_input"), config_.touch_input_enabled ? i18n_.tr("val_on") : i18n_.tr("val_off")},
+        {i18n_.tr("side_end_game"), ""},
+        {i18n_.tr("side_disconnect"), ""}
+    };
+    for (int i = 0; i < 8; ++i) {
+        const bool foc = (side_menu_focus_ == i);
+        SDL_Rect r{864, 92 + i * 68, 392, 58};
+        const SDL_Color fill = ((i >= 6) && foc) ? SDL_Color{165, 45, 58, 255}
+                             : (foc ? kAccentColor : kPanelColor);
+        draw_rounded_card(r, fill, foc ? kBorderFocus : kBorderNormal, 8, foc ? 3 : 1);
+        if (items[i].second.empty()) {
+            draw_text(fg.body, items[i].first, r.x + r.w / 2, r.y + r.h / 2, kTextPrimary, true, true);
+        } else {
+            draw_text(fg.small, items[i].first, r.x + 16, r.y + 18, kTextMuted, false, true);
+            draw_text(fg.body, items[i].second, r.x + 16, r.y + 42, foc ? kTextPrimary : kGoodGreen, false, true);
+        }
+    }
+    draw_button_hint("a", i18n_.tr("act_select"), 900, 672, false);
+    draw_button_hint("b", i18n_.tr("act_back"), 1090, 672, false);
+}
+
+void AppUI::draw_vgradient(float x, float y, float w, float h, uint8_t r, uint8_t g, uint8_t b, uint8_t a_top, uint8_t a_bot, int steps) {
+    const float sh = h / static_cast<float>(steps);
+    for (int i = 0; i < steps; ++i) {
+        const float t = (static_cast<float>(i) + 0.5f) / static_cast<float>(steps);
+        const uint8_t a = static_cast<uint8_t>(a_top + (a_bot - a_top) * t);
+        if (a > 0) deko_.draw_rect(x, y + i * sh, w, sh + 0.5f, r, g, b, a);
+    }
+}
+
+void AppUI::draw_rect(const SDL_Rect& r, SDL_Color fill, SDL_Color border, int border_w) {
+    deko_.draw_rect(static_cast<float>(r.x), static_cast<float>(r.y),
+                    static_cast<float>(r.w), static_cast<float>(r.h),
+                    fill.r, fill.g, fill.b, fill.a);
+    if (border_w > 0 && border.a > 0) {
+        const float bw = static_cast<float>(border_w);
+        const float x = static_cast<float>(r.x), y = static_cast<float>(r.y);
+        const float w = static_cast<float>(r.w), h = static_cast<float>(r.h);
+        deko_.draw_rect(x, y, w, bw, border.r, border.g, border.b, border.a);
+        deko_.draw_rect(x, y + h - bw, w, bw, border.r, border.g, border.b, border.a);
+        deko_.draw_rect(x, y + bw, bw, h - 2.0f * bw, border.r, border.g, border.b, border.a);
+        deko_.draw_rect(x + w - bw, y + bw, bw, h - 2.0f * bw, border.r, border.g, border.b, border.a);
+    }
+}
+
+void AppUI::draw_rounded_card(const SDL_Rect& r, SDL_Color fill, SDL_Color border, int radius, int border_w) {
+    (void)radius;
+    // Soft drop shadow + subtle inner highlight for modern card aesthetic
+    deko_.draw_rect(static_cast<float>(r.x + 4), static_cast<float>(r.y + 6),
+                    static_cast<float>(r.w), static_cast<float>(r.h), 0, 0, 0, 90);
+    draw_rect(r, fill, border, border_w);
+    deko_.draw_rect(static_cast<float>(r.x + border_w), static_cast<float>(r.y + border_w),
+                    static_cast<float>(r.w - 2 * border_w), 2.0f, 255, 255, 255, 22);
+}
+
+void AppUI::draw_icon(const std::string& category, const std::string& name, float x, float y, float w, float h, uint8_t alpha) {
+    auto it = romfs_icons_.find(category + "/" + name);
+    if (it != romfs_icons_.end() && it->second) {
+        deko_.draw_texture(it->second, x, y, w, h, alpha);
+    }
+}
+
+int AppUI::draw_button_hint(const std::string& btn_icon, const std::string& label, int x, int y, bool align_right) {
+    const auto& fg = active_fonts();
+    int tw = 0, th = 0;
+    if (!label.empty() && fg.small) TTF_SizeUTF8(fg.small, label.c_str(), &tw, &th);
+    const int total_w = 28 + (label.empty() ? 0 : (8 + tw));
+    const int draw_x = align_right ? (x - total_w) : x;
+    draw_icon("buttons", btn_icon, static_cast<float>(draw_x), static_cast<float>(y - 14), 28.0f, 28.0f);
+    if (!label.empty()) {
+        draw_text(fg.small, label, draw_x + 36, y, kTextPrimary, false, true);
+    }
+    return total_w + (label.empty() ? 6 : 22);
+}
+
+void AppUI::draw_footer(const std::vector<std::pair<std::string, std::string>>& left_actions,
+                        const std::vector<std::pair<std::string, std::string>>& right_globals) {
+    SDL_Rect bar{0, 654, 1280, 66};
+    deko_.draw_rect(0.0f, 652.0f, 1280.0f, 68.0f, 6, 8, 14, 248);
+    deko_.draw_rect(0.0f, 652.0f, 1280.0f, 1.0f, 64, 92, 138, 150);
+
+    int lx = 36;
+    for (const auto& item : left_actions) {
+        lx += draw_button_hint(item.first, item.second, lx, 687, false);
+    }
+    int rx = 1244;
+    for (int i = static_cast<int>(right_globals.size()) - 1; i >= 0; --i) {
+        rx -= draw_button_hint(right_globals[static_cast<size_t>(i)].first,
+                               right_globals[static_cast<size_t>(i)].second, rx, 687, true);
+    }
+    (void)bar;
+}
+
+void AppUI::draw_text(TTF_Font* font, const std::string& text, int x, int y, SDL_Color color, bool center_x, bool center_y) {
+    if (!font || text.empty()) return;
+    ++g_text_cache_tick;
+    for (auto& e : g_text_cache) {
+        if (e.owner == &deko_ && e.font == font && e.text == text &&
+            e.color.r == color.r && e.color.g == color.g && e.color.b == color.b && e.color.a == color.a) {
+            e.last_use = g_text_cache_tick;
+            float dx = static_cast<float>(x), dy = static_cast<float>(y);
+            if (center_x) dx -= e.w * 0.5f;
+            if (center_y) dy -= e.h * 0.5f;
+            deko_.draw_texture(e.tex, dx, dy, static_cast<float>(e.w), static_cast<float>(e.h));
+            return;
+        }
+    }
+
+    SDL_Surface* surf = TTF_RenderUTF8_Blended(font, text.c_str(), color);
+    if (!surf) return;
+    SDL_Surface* rgba = SDL_ConvertSurfaceFormat(surf, SDL_PIXELFORMAT_ABGR8888, 0);
+    SDL_FreeSurface(surf);
+    if (!rgba) return;
+
+    const int w = rgba->w, h = rgba->h;
+    DekoTexture* tex = nullptr;
+    if (g_text_cache.size() >= 64) {
+        size_t lru = 0;
+        for (size_t i = 1; i < g_text_cache.size(); ++i)
+            if (g_text_cache[i].last_use < g_text_cache[lru].last_use) lru = i;
+        CachedTextEntry& slot = g_text_cache[lru];
+        if (slot.tex && slot.owner == &deko_ &&
+            deko_.update_rgba_texture(slot.tex, rgba->pixels, w, h, rgba->pitch)) {
+            SDL_FreeSurface(rgba);
+            slot.font = font; slot.text = text; slot.color = color;
+            slot.w = w; slot.h = h; slot.last_use = g_text_cache_tick;
+            tex = slot.tex;
+        } else {
+            if (slot.tex && slot.owner) slot.owner->destroy_texture(slot.tex);
+            g_text_cache.erase(g_text_cache.begin() + static_cast<long>(lru));
+        }
+    }
+    if (!tex) {
+        tex = deko_.create_rgba_texture(rgba->pixels, w, h, rgba->pitch);
+        SDL_FreeSurface(rgba);
+        if (!tex) return;
+        g_text_cache.push_back(CachedTextEntry{&deko_, font, text, color, tex, w, h, g_text_cache_tick});
+    }
+    float dx = static_cast<float>(x), dy = static_cast<float>(y);
+    if (center_x) dx -= w * 0.5f;
+    if (center_y) dy -= h * 0.5f;
+    deko_.draw_texture(tex, dx, dy, static_cast<float>(w), static_cast<float>(h));
+}
+
+// Bug 4 fix: true pixel-measured word wrap using TTF_SizeUTF8
+void AppUI::draw_text_wrapped(TTF_Font* font, const std::string& text, int x, int y, int max_w, int line_step, SDL_Color color, bool center_x) {
+    if (!font || text.empty() || max_w <= 10) return;
+    std::vector<std::string> lines;
+    std::istringstream iss(text);
+    std::string word, current;
+    while (iss >> word) {
+        std::string cand = current.empty() ? word : (current + " " + word);
+        int w = 0, h = 0;
+        TTF_SizeUTF8(font, cand.c_str(), &w, &h);
+        if (w <= max_w || current.empty()) {
+            current = std::move(cand);
+        } else {
+            lines.push_back(std::move(current));
+            current = word;
+        }
+    }
+    if (!current.empty()) lines.push_back(std::move(current));
+
+    for (size_t i = 0; i < lines.size() && i < 3; ++i) {
+        const int draw_x = center_x ? (x + max_w / 2) : x;
+        draw_text(font, lines[i], draw_x, y + static_cast<int>(i) * line_step, color, center_x, false);
+    }
+}
+
+} // namespace switchlink

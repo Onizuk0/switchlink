@@ -1,0 +1,158 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace switchlink {
+
+enum class CodecPreference {
+    Auto,
+    H264,
+    HEVC
+};
+
+enum class ProfilePreset {
+    Low = 0,
+    Medium = 1,
+    High = 2,
+    VeryHigh = 3,
+    Custom = 4
+};
+
+enum class StreamResolution {
+    Res720p = 0,   // 1280x720 (Handheld only)
+    Res900p = 1,   // 1600x900 (Handheld supersampling)
+    Res1080p = 2,  // 1920x1080 (Handheld supersampling / Docked native)
+    Res1440p = 3   // 2560x1440 (Docked supersampling)
+};
+
+enum class StreamLaunchMode {
+    BigPicture = 0,
+    Desktop = 1
+};
+
+// Kept for backward compatibility during transition
+enum class QualityPreset {
+    Fast = 1,
+    Balanced = 2,
+    Beautiful = 3
+};
+
+enum class VideoFilter {
+    Bilinear = 0,
+    Lanczos2 = 1,
+    Lanczos2Sharp = 2
+};
+
+struct StreamProfile {
+    ProfilePreset preset = ProfilePreset::High;
+    StreamResolution resolution = StreamResolution::Res720p;
+    int fps = 60;
+    int bitrate_kbps = 15000; // -1: Auto, 0: Unlimited (100M), 2000..100000
+    bool lanczos = true;
+    VideoFilter filter = VideoFilter::Lanczos2;
+    QualityPreset host_quality = QualityPreset::Balanced;
+
+    int width() const;
+    int height() const;
+
+    void apply_preset(ProfilePreset p, bool is_docked);
+    void clamp(bool is_docked);
+
+    void set_resolution_manual(StreamResolution r, bool is_docked);
+    void set_fps_manual(int f);
+    void set_bitrate_manual(int kbps, bool is_docked);
+    void set_lanczos_manual(bool enable);
+    void set_filter_manual(VideoFilter f);
+    void set_host_quality_manual(QualityPreset q);
+};
+
+struct RecentGame {
+    uint64_t game_id = 0;
+    uint64_t host_client_id = 0;
+    std::string title;
+};
+
+struct SavedHost {
+    std::string hostname;
+    std::string ip;
+    uint64_t client_id = 0;
+    bool paired = false;
+    bool connected_once = false;
+};
+
+struct AppConfig {
+    StreamProfile handheld;
+    StreamProfile docked;
+
+    CodecPreference codec = CodecPreference::HEVC;
+    StreamLaunchMode launch_mode = StreamLaunchMode::BigPicture;
+    bool overlay_enabled = false;
+    bool fec_enabled = false;
+    bool low_latency_video = false;
+    bool low_latency_audio = false;
+    bool fast_vsync_input = false;
+    bool touch_input_enabled = true;
+    int ui_sound_volume = 80;
+
+    int language_index = 1; // 0: EN, 1: RU, ... 9: KO
+    bool first_run = true;
+    bool hotkeys_tutorial_shown = false;
+
+    std::string selected_host_ip;
+    std::string last_host_ip;
+    std::vector<SavedHost> saved_hosts;
+    std::vector<RecentGame> recent_games;
+
+    // Legacy mirror fields synced with active_profile()
+    int bitrate_kbps = 15000;
+    QualityPreset quality = QualityPreset::Balanced;
+    bool lanczos_filter = true;
+
+    static constexpr int kMinBitrateKbps = 2000;
+    static constexpr int kMaxBitrateKbps = 50000;
+    static constexpr int kLanguageCount = 8;
+
+    AppConfig();
+
+    static bool is_docked_now();
+    const StreamProfile& active_profile() const;
+    StreamProfile& active_profile();
+
+    void clamp();
+    void sync_legacy_from_active();
+
+    int target_width() const;
+    int target_height() const;
+    int target_fps() const;
+    int active_bitrate_kbps() const;
+    bool active_lanczos() const;
+    VideoFilter active_filter() const;
+
+    void upsert_saved_host(const SavedHost& host);
+    void upsert_recent_game(uint64_t game_id, const std::string& title, uint64_t host_client_id = 0);
+    std::vector<RecentGame> recent_games_for_selected() const;
+    const SavedHost* find_saved_host(const std::string& ip) const;
+    bool mark_host_connected_once(const std::string& ip);
+
+    bool save(const std::string& path) const;
+    bool load(const std::string& path);
+
+    static std::string codec_to_string(CodecPreference c);
+    static CodecPreference codec_from_string(const std::string& s);
+
+    static std::string preset_to_string(ProfilePreset p);
+    static ProfilePreset preset_from_string(const std::string& s);
+
+    static std::string resolution_to_string(StreamResolution r);
+    static StreamResolution resolution_from_string(const std::string& s, bool is_docked);
+
+    static std::string launch_mode_to_string(StreamLaunchMode m);
+    static StreamLaunchMode launch_mode_from_string(const std::string& s);
+
+    static std::string quality_to_string(QualityPreset q);
+    static QualityPreset quality_from_string(const std::string& s);
+};
+
+} // namespace switchlink
