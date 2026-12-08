@@ -1,9 +1,30 @@
+<p align="center">
+  <img src="assets/ico_512x512.png" alt="SwitchLink Logo" width="120" height="120">
+</p>
+
+<h1 align="center">SwitchLink</h1>
+
+<p align="center">
+  <b>English</b> ·
+  <a href="README.ru.md">Русский</a> ·
+  <a href="README.es.md">Español</a> ·
+  <a href="README.de.md">Deutsch</a> ·
+  <a href="README.pt.md">Português</a> ·
+  <a href="README.cn.md">中文 (简体)</a> ·
+  <a href="README.jp.md">日本語</a> ·
+  <a href="README.kr.md">한국어</a>
+</p>
+
 # SwitchLink
 
 **SwitchLink** is a high-performance, native Nintendo Switch homebrew client (`.nro`) for **Steam Remote Play (In-Home Streaming)** built from the ground up around hardware-accelerated **HEVC (H.265)** decoding, direct **zero-copy `deko3d`** GPU rendering, **Late Latching**, **16-tap Lanczos2 + AMD FidelityFX CAS** upscaling, **Cauchy Reed-Solomon FEC**, and a modern console-grade dashboard UI.
 
 > **Note on Development (AI / Vibe-Coded Project):**
 > SwitchLink is a vibe-coded project engineered iteratively with the assistance of AI, paired with real-hardware profiling on the Nintendo Switch (Tegra X1) and guarded by an automated host test suite of **200 strict unit and binary-contract tests** executed on every build.
+
+<p align="center">
+  <img src="docs/images/main_menu.jpg" alt="SwitchLink Main Menu" width="860">
+</p>
 
 ---
 
@@ -43,6 +64,10 @@ Measured on retail Nintendo Switch hardware (Horizon OS, Tegra X1 + BCM4356 5 GH
    - Automatically suspends the UI audio device before entering a stream and resumes it on exit, avoiding Horizon OS `audout` single-stream conflicts with 20 ms (960-sample) Opus game audio.
 7. **1-Click Switch HOME Menu Forwarder Installer:**
    - Pressing `[-]` on the main screen materializes an `NSLFWD01` 3-NCA package (`0x010053574c4b2000`), seals NCA headers on-device using console keys via `splCrypto`, and registers the shortcut directly into the Nintendo Switch HOME Menu via `ncm` and `ns`.
+
+<p align="center">
+  <img src="docs/images/settings_handled_page.jpg" alt="SwitchLink Handheld Settings" width="860">
+</p>
 
 ---
 
@@ -87,57 +112,9 @@ While SwitchLink was written from scratch with a new C++20/deko3d architecture, 
 
 ## Installation Guide
 
-### Method 1: 1-Click Portable PC GUI Installer (Recommended)
-
-Download the portable installer for your operating system from the [**Releases**](../../releases) page:
-- **Linux:** `SwitchLink-Installer-Linux-x86_64.AppImage`
-- **Windows:** `SwitchLink-Installer-Windows-x64.exe`
-- **macOS:** `SwitchLink-Installer-macOS.app`
-
-**Steps:**
-1. **Grant execution permissions / run:**
-   - **Linux:** Run `chmod +x SwitchLink-Installer-Linux-x86_64.AppImage` and launch it.
-   - **Windows:** Right-click `SwitchLink-Installer-Windows-x64.exe` -> **Run as administrator** (or double-click).
-   - **macOS:** Right-click `SwitchLink-Installer-macOS.app` -> **Open** (or run `xattr -cr SwitchLink-Installer-macOS.app`).
-2. Select your preferred language in the installer window and click **Next**.
-3. Connect your Nintendo Switch to your PC via USB cable, open **hbmenu** on the Switch (even Album / Applet mode works), launch **DBI**, and select **`Run MTP responder`** (or mount your SD card via Hekate USB Mass Storage / SD card reader).
-4. Once the green indicator confirms **Nintendo Switch detected!**, click **Install** — the installer automatically creates `SD:/switch/switchlink/switchlink.nro`.
-5. Launch **SwitchLink** on your console and press **`[-]`** on the main screen to add the **SwitchLink** icon directly to your Nintendo Switch HOME Menu!
-
----
-
-### Method 2: Manual `.nro` Installation
-
-1. Download `switchlink.nro` from the [**Releases**](../../releases) page.
-2. Copy `switchlink.nro` to your Nintendo Switch SD card at:
-   ```text
-   sdmc:/switch/switchlink/switchlink.nro
-   cd /home/ixenet/Projects/switchlink && cat << 'EOF' >> README.md
-
----
-
-## Credits & What Was Taken From Other Projects
-
-SwitchLink stands on the shoulders of the Nintendo Switch homebrew community and open-source reverse-engineering efforts:
-
-### What Was Taken & Adapted from [`nsteamlink`](https://github.com/kxn/nsteamlink)
-While SwitchLink was written from scratch with a new C++20/deko3d architecture, HEVC pipeline, custom shaders, and UI, several critical protocol and system-integration solutions were studied and adapted directly from **`nsteamlink`** and its protocol reverse-engineering documentation (`STEAMLINK_PROTOCOL_RE.md`):
-1. **Native Steam `NetworkTest` Protocol Specification:** Handshake with `network_test = true`, `AuthenticationRequest` without `steamid`, $3\times$ `KeepAlive` + `Heartbeat` startup, `StartNetworkTest` (`frames=1200, framerate=60, bitrate_kbps=15000, bandwidth_test=true`), handling `SetTargetBitrate` ramp-up, receiving test packets on channel 3, and reporting `CFrameStatsListMsg` on channel 2.
-2. **`UnreliableFEC` (`type = 11`) Wire Format & Cauchy RS Math:** The 8-byte FEC header layout (`L`, `S`, `m`) and Cauchy matrix inversion `inv[(m + j) ^ i]` over `GF(256)` with primitive polynomial `0x11d`.
-3. **1 Hz `CFrameStatsListMsg` Telemetry:** Reporting video frame stages to drive Steam's host-side automatic bitrate adaptation.
-4. **200 Hz HD Rumble Architecture:** Using an isolated `"hid"` service session with IPC command `206`, dropping stale vibration frames older than `250 ms`, splitting low/high frequencies across paired Joy-Cons, and parsing 47-byte Sony DualSense rumble reports.
-5. **On-Device HOME Menu Shortcut Installer:** The `NSLFWD01` plaintext 3-NCA template structure (built around `nx-hbloader`), runtime AES-XTS header sealing via `splCrypto`, and registration via `ncm` and `ns` (IPC `16`).
-6. **Applet Focus Lifecycle & Multi-Touch:** Resetting controller buttons, sticks, rumble motors, and active touch points when losing focus (`AppletFocusState`) on pressing the Switch `HOME` button.
-
-### Other Core Libraries & Tools
-- **[`ihslib`](https://github.com/mariotaku/ihslib) by Mariotaku:** Foundational C library for Steam In-Home Streaming (heavily extended in SwitchLink with FEC `type = 11`, `NetworkTest`, direct IP discovery ping, `CQuitRequest`, and Switch 6-axis IMU/HD Rumble).
-- **[`deko3d`](https://github.com/devkitPro/deko3d) by fincs:** Low-level Maxwell GPU graphics API for Nintendo Switch.
-- **[`libnx`](https://github.com/switchbrew/libnx) & `switch-ffmpeg` (`NVTEGRA`) by devkitPro & averne:** Horizon OS system libraries and hardware-accelerated NVDEC decoding.
-- **[`protobuf-c`](https://github.com/protobuf-c/protobuf-c) & [`nx-hbloader`](https://github.com/switchbrew/nx-hbloader).**
-
----
-
-## Installation Guide
+<p align="center">
+  <img src="docs/images/connecting_to_pc.jpg" alt="Connecting to PC" width="860">
+</p>
 
 ### Method 1: 1-Click Portable PC GUI Installer (Recommended)
 
@@ -204,10 +181,16 @@ During `cmake --build build-switch`, CMake automatically:
 
 ## Known Issues & Workarounds
 
-1. **Desktop Launch Mode & Steam Quick-Access Side Overlay (`[L] + [R] + [-]`) on Linux X11 Hosts:**
-   - **Symptom:** When streaming from a Linux host running an X11 session (or when Steam is launched without PipeWire capture support), connecting in **Desktop** launch mode may fail to start the video stream (`WARNING: Desktop capture unavailable, try running Steam with -pipewire` in Steam's `streaming_log.txt`), or pressing `[L] + [R] + [-]` inside a game may not display the composited Steam Big Picture side overlay.
-   - **Workaround:** Run your Linux desktop session under **Wayland** and launch Steam with the `-pipewire` flag (`steam -pipewire`), or keep SwitchLink's **Launch Mode** set to **Steam Big Picture** in **Settings -> Network**.
+1. **Third-Party Game Launchers (e.g., GTA V / Rockstar Launcher), Steam Side Overlay (`[L] + [R] + [-]`), and Desktop Mode on Linux Hosts:**
+   - **Symptom:** On Linux hosts, games launched through external launchers (such as *GTA V Enhanced Edition* via Rockstar Games Launcher, EA App, or Ubisoft Connect) may not display video on the Switch even after the game window opens (`Unable to capture video: k_ECaptureFailedReasonPipewireRequired` in Steam's `streaming_log.txt`). Similarly, pressing `[L] + [R] + [-]` may not show the Steam Big Picture quick-access side menu, and connecting in **Desktop** launch mode may fail to start the video stream.
+   - **Cause:** Direct Steam games use Vulkan/OpenGL game-overlay hooks (`GameOverlay_MovieStream`), which work without desktop capture. However, games spawned as child processes of third-party launchers, the composited Steam side overlay, and Desktop mode all rely on Steam's desktop/window capture pipeline (`Desktop_MovieStream`), which requires PipeWire on modern Linux / Wayland sessions.
+   - **Solution:** Launch Steam on your Linux PC with the `-pipewire` flag:
+     ```bash
+     steam -pipewire
+     ```
+     Select your monitor in the system screen-cast portal dialog, check **Remember / Restore on future sessions**, and click **Share**. This immediately fixes third-party launcher games, the `[L] + [R] + [-]` Steam side overlay, and Desktop mode.
+
 2. **Gyroscope (6-Axis IMU) Not Responding in PC Games by Default:**
-   - **Symptom:** Even though SwitchLink streams full 6-axis gyroscope and accelerometer reports as a native **Nintendo Switch Pro Controller (`0x057e:0x2009`)**, most PC games do not react to tilting the console out of the box.
+   - **Symptom:** Although SwitchLink streams full 6-axis gyroscope and accelerometer data as a native **Nintendo Switch Pro Controller (`0x057e:0x2009`)**, most PC games do not react to tilting the console out of the box.
    - **Cause:** By default, **Steam Input** on the host PC emulates a standard **Xbox 360 Controller (XInput)** for PC games. Because the Xbox 360 controller specification has no gyroscope axes, Steam leaves the sensor disabled (`COMMAND_SET_SENSOR_ENABLED=0`) unless gyro mapping is enabled in the game's Steam Input profile.
-   - **Workaround:** In Steam on your PC, open **Controller Settings** for the game -> **Gyro / Gyro Behavior**, and set the gyroscope to **As Mouse (Gyro to Mouse)** or **As Joystick**. Once mapped to Mouse or Joystick in Steam Input, Steam immediately enables the sensor stream and translates console motion into smooth aiming.
+   - **Solution:** In Steam on your PC, open **Controller Settings** for the game -> **Gyro / Gyro Behavior**, and set the gyroscope to **As Mouse (Gyro to Mouse)** or **As Joystick**. Once mapped to Mouse or Joystick in Steam Input, Steam immediately enables the sensor stream (`COMMAND_SET_SENSOR_ENABLED=1`) and translates console motion into smooth aiming.
