@@ -116,18 +116,21 @@ SwitchLink 建立在 Nintendo Switch 自制程序社区与开源逆向工程工�
   <img src="docs/images/connecting_to_pc.jpg" alt="Connecting to PC" width="860">
 </p>
 
-### 方法 1：一键便携式 PC 图形安装器（推荐）
+### 方法 1：一键便携式 PC 图形安装器（推荐用于 Linux 与 Windows）
 
 从 [**Releases**](../../releases) 页面下载适用于你的操作系统的便携式安装器：
-- **Linux：** `SwitchLink-Installer-Linux-x86_64.AppImage`
-- **Windows：** `SwitchLink-Installer-Windows-x64.exe`
-- **macOS：** `SwitchLink-Installer-macOS.app`
+- **Linux：** `SwitchLink-Installer-Linux-x86_64.AppImage`（真正的 Type 2 AppImage，内置 `SDL2` 与 `libmtp` —— 可在 GNOME、KDE、Hyprland、Cosmic、XFCE 等桌面环境中使用，无需额外安装任何软件包）
+- **Windows：** `SwitchLink-Installer-Windows-x64.exe`（原生独立的 Win32/WPD 二进制文件 —— 无需 PowerShell、无需 `.NET`、无需管理员权限）
+- **macOS：** `SwitchLink-Installer-macOS.app` *（通用二进制；**注意：** 此安装器尚未在真实 macOS 硬件上测试，且 macOS 不原生支持 MTP —— 在 macOS 上强烈建议使用 **方法 2（手动安装 `.nro`）**）*
+
+> **已测试并验证的安装器平台：**
+> Windows 10 22H2 · Windows 11 26H2 · Debian 13 · CachyOS 261122 · Fedora 45
 
 **步骤：**
-1. **授予执行权限 / 运行：**
-   - **Linux：** 运行 `chmod +x SwitchLink-Installer-Linux-x86_64.AppImage` 并启动它。
-   - **Windows：** 右键点击 `SwitchLink-Installer-Windows-x64.exe` -> **以管理员身份运行**（或双击）。
-   - **macOS：** 右键点击 `SwitchLink-Installer-macOS.app` -> **打开**（或运行 `xattr -cr SwitchLink-Installer-macOS.app`）。
+1. **启动安装器：**
+   - **Linux：** 运行 `chmod +x SwitchLink-Installer-Linux-x86_64.AppImage`（使用小写 `+x`，**不要使用 `sudo`**），然后双击启动，或通过 `./SwitchLink-Installer-Linux-x86_64.AppImage` 启动。
+   - **Windows：** 直接双击 `SwitchLink-Installer-Windows-x64.exe`（无需管理员权限）。
+   - **macOS：** 建议改用手动安装（**方法 2**）。如果仍想尝试 `.app`，请右键点击 -> **打开**（或运行 `xattr -cr SwitchLink-Installer-macOS.app`），并通过 Hekate USB 大容量存储或 SD 卡读卡器挂载你的 Switch SD 卡。
 2. 在安装器窗口中选择所需语言，然后点击 **Next**。
 3. 用 USB 线将 Nintendo Switch 连接到 PC，在 Switch 上打开 **hbmenu**（相册 / Applet 模式亦可），启动 **DBI**，并选择 **`Run MTP responder`**（也可通过 Hekate USB 大容量存储或 SD 卡读卡器挂载 SD 卡）。
 4. 当绿色指示灯确认 **Nintendo Switch detected!** 后，点击 **Install** —— 安装器会自动创建 `SD:/switch/switchlink/switchlink.nro`。
@@ -150,7 +153,7 @@ SwitchLink 建立在 Nintendo Switch 自制程序社区与开源逆向工程工�
 ### 方法 3：从源码构建
 
 #### 前置要求
-安装 **devkitPro**（`devkitA64`）及以下 Switch 软件包，并准备主机端构建工具（`cmake`、`ninja`、`gcc`、`g++`、`go`、`imagemagick`、`libsdl2-dev`、`libsdl2-ttf-dev`）：
+安装 **devkitPro**（`devkitA64`）及以下 Switch 软件包，并准备主机端构建工具（`cmake`、`ninja`、`gcc`、`g++`、`go`、`imagemagick`、`squashfs-tools`、`libsdl2-dev`、`libsdl2-ttf-dev`、`libmtp-dev`、`g++-mingw-w64-x86-64`）：
 ```bash
 sudo dkp-pacman -S switch-dev switch-deko3d switch-ffmpeg switch-sdl2 switch-sdl2_ttf switch-curl switch-libjpeg-turbo switch-mbedtls switch-libopus switch-zlib
 ```

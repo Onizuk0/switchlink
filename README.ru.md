@@ -116,18 +116,21 @@ SwitchLink стоит на плечах сообщества homebrew для Nin
   <img src="docs/images/connecting_to_pc.jpg" alt="Connecting to PC" width="860">
 </p>
 
-### Способ 1: Портативный GUI-установщик для ПК в один клик (рекомендуется)
+### Способ 1: Портативный GUI-установщик для ПК в один клик (рекомендуется для Linux и Windows)
 
 Скачайте портативный установщик для своей операционной системы со страницы [**Releases**](../../releases):
-- **Linux:** `SwitchLink-Installer-Linux-x86_64.AppImage`
-- **Windows:** `SwitchLink-Installer-Windows-x64.exe`
-- **macOS:** `SwitchLink-Installer-macOS.app`
+- **Linux:** `SwitchLink-Installer-Linux-x86_64.AppImage` (настоящий AppImage Type 2 со встроенными `SDL2` и `libmtp` — работает в GNOME, KDE, Hyprland, Cosmic, XFCE и т. д. без установки дополнительных пакетов)
+- **Windows:** `SwitchLink-Installer-Windows-x64.exe` (нативный автономный бинарник Win32/WPD — без PowerShell, без `.NET`, без прав администратора)
+- **macOS:** `SwitchLink-Installer-macOS.app` *(Universal Binary; **примечание:** этот установщик не тестировался на реальном железе macOS, а в macOS нет нативной поддержки MTP — на macOS настоятельно предпочтителен **Способ 2 (ручная установка `.nro`)**)*
+
+> **Проверенные платформы установщика:**
+> Windows 10 22H2 · Windows 11 26H2 · Debian 13 · CachyOS 261122 · Fedora 45
 
 **Шаги:**
-1. **Выдать права на выполнение / запустить:**
-   - **Linux:** выполните `chmod +x SwitchLink-Installer-Linux-x86_64.AppImage` и запустите файл.
-   - **Windows:** щёлкните правой кнопкой мыши по `SwitchLink-Installer-Windows-x64.exe` -> **Запуск от имени администратора** (или дважды щёлкните).
-   - **macOS:** щёлкните правой кнопкой мыши по `SwitchLink-Installer-macOS.app` -> **Открыть** (или выполните `xattr -cr SwitchLink-Installer-macOS.app`).
+1. **Запустите установщик:**
+   - **Linux:** выполните `chmod +x SwitchLink-Installer-Linux-x86_64.AppImage` (со строчной `+x`, **без `sudo`**) и запустите файл двойным щелчком или командой `./SwitchLink-Installer-Linux-x86_64.AppImage`.
+   - **Windows:** просто дважды щёлкните по `SwitchLink-Installer-Windows-x64.exe` (права администратора не требуются).
+   - **macOS:** вместо этого рекомендуется ручная установка (**Способ 2**). Если вы всё же хотите попробовать `.app`, щёлкните правой кнопкой мыши -> **Открыть** (или выполните `xattr -cr SwitchLink-Installer-macOS.app`) и смонтируйте SD-карту Switch через Hekate USB Mass Storage или кардридер.
 2. Выберите нужный язык в окне установщика и нажмите **Next**.
 3. Подключите Nintendo Switch к ПК по USB-кабелю, откройте **hbmenu** на консоли (подойдёт даже режим Album / Applet), запустите **DBI** и выберите **`Run MTP responder`** (либо смонтируйте SD-карту через Hekate USB Mass Storage / кардридер).
 4. Когда зелёный индикатор подтвердит **Nintendo Switch detected!**, нажмите **Install** — установщик автоматически создаст `SD:/switch/switchlink/switchlink.nro`.
@@ -150,7 +153,7 @@ SwitchLink стоит на плечах сообщества homebrew для Nin
 ### Способ 3: Сборка из исходного кода
 
 #### Предварительные требования
-Установите **devkitPro** (`devkitA64`) со следующими пакетами для Switch, а также хост-инструменты сборки (`cmake`, `ninja`, `gcc`, `g++`, `go`, `imagemagick`, `libsdl2-dev`, `libsdl2-ttf-dev`):
+Установите **devkitPro** (`devkitA64`) со следующими пакетами для Switch, а также хост-инструменты сборки (`cmake`, `ninja`, `gcc`, `g++`, `go`, `imagemagick`, `squashfs-tools`, `libsdl2-dev`, `libsdl2-ttf-dev`, `libmtp-dev`, `g++-mingw-w64-x86-64`):
 ```bash
 sudo dkp-pacman -S switch-dev switch-deko3d switch-ffmpeg switch-sdl2 switch-sdl2_ttf switch-curl switch-libjpeg-turbo switch-mbedtls switch-libopus switch-zlib
 ```

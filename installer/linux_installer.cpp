@@ -16,6 +16,7 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
+#include "linux_mtp.hpp"
 
 namespace fs = std::filesystem;
 
@@ -103,9 +104,20 @@ static const UiStrings kStr[8] = {
 
 struct DetectedTarget {
     bool found = false;
+    bool use_libmtp = false;
+    int usb_bus = 0;
+    int usb_dev = 0;
     std::string label;
     fs::path sd_root;
 };
+
+static int run_host_cmd(const std::string& cmd) {
+    const char* orig = std::getenv("SL_ORIG_LD_LIBRARY_PATH");
+    std::string full = (orig && *orig)
+        ? (std::string("LD_LIBRARY_PATH=\"$SL_ORIG_LD_LIBRARY_PATH\" ") + cmd)
+        : ("env -u LD_LIBRARY_PATH " + cmd);
+    return std::system(full.c_str());
+}
 
 static std::string read_first_line(const fs::path& p) {
     std::ifstream in(p);
@@ -122,7 +134,28 @@ static bool is_switch_sd_root(const fs::path& p) {
 }
 
 // Find Nintendo Switch USB (057e), release kiod6/kio_mtp lock if needed, and mount via gio
+static bool has_gvfs_mtp_daemon() {
+    std::error_code ec;
+    return fs::exists("/usr/libexec/gvfsd-mtp", ec) ||
+           fs::exists("/usr/lib/gvfsd-mtp", ec) ||
+           fs::exists("/usr/lib/gvfs/gvfsd-mtp", ec);
+}
+
+static bool find_switch_usb(int& out_bus, int& out_dev) {
+    std::error_code ec;
+    fs::path sys_usb("/sys/bus/usb/devices");
+    if (!fs::is_directory(sys_usb, ec)) return false;
+    for (const auto& d : fs::directory_iterator(sys_usb, ec)) {
+        if (read_first_line(d.path() / "idVendor") != "057e") continue;
+        int bus = std::atoi(read_first_line(d.path() / "busnum").c_str());
+        int dev = std::atoi(read_first_line(d.path() / "devnum").c_str());
+        if (bus > 0 && dev > 0) { out_bus = bus; out_dev = dev; return true; }
+    }
+    return false;
+}
+
 static void automount_switch_usb_mtp() {
+    if (!has_gvfs_mtp_daemon()) return;
     std::error_code ec;
     fs::path sys_usb("/sys/bus/usb/devices");
     if (!fs::is_directory(sys_usb, ec)) return;
@@ -145,11 +178,11 @@ static void automount_switch_usb_mtp() {
         }
         if (!has_children) {
             std::string cmd = std::string("gio mount \"") + uri + "\" >/dev/null 2>&1";
-            if (std::system(cmd.c_str()) != 0) {
+            if (run_host_cmd(cmd) != 0) {
                 // Release KDE kiod6 / kio_mtp lock and retry gio mount
-                int r1 = std::system("killall -q kiod6 kiod5 kio_mtp >/dev/null 2>&1"); (void)r1;
+                int r1 = run_host_cmd("killall -q kiod6 kiod5 kio_mtp >/dev/null 2>&1"); (void)r1;
                 usleep(200000);
-                int r2 = std::system(cmd.c_str()); (void)r2;
+                int r2 = run_host_cmd(cmd); (void)r2;
             }
         }
     }
@@ -169,7 +202,7 @@ static DetectedTarget detect_switch() {
                 // Skip DBI's virtual "5: SD Card install" / "6: NAND install" folders
                 if (sname.find("install") != std::string::npos || sname.find("Install") != std::string::npos) continue;
                 if (is_switch_sd_root(sub.path())) {
-                    return {true, "MTP (DBI): " + sname, sub.path()};
+                    return {true, false, 0, 0, "MTP (DBI): " + sname, sub.path()};
                 }
                 if (sname == "1: SD Card" || sname == "SD Card" || sname == "External SD Card" ||
                     sname.find("SD Card") != std::string::npos) {
@@ -178,7 +211,7 @@ static DetectedTarget detect_switch() {
                 }
             }
             if (!fallback_sd.empty()) {
-                return {true, "MTP (DBI): " + fallback_name, fallback_sd};
+                return {true, false, 0, 0, "MTP (DBI): " + fallback_name, fallback_sd};
             }
         }
     }
@@ -192,14 +225,18 @@ static DetectedTarget detect_switch() {
         if (!fs::is_directory(r, ec)) continue;
         for (const auto& d : fs::directory_iterator(r, ec)) {
             if (is_switch_sd_root(d.path())) {
-                return {true, "SD Card: " + d.path().string(), d.path()};
+                return {true, false, 0, 0, "SD Card: " + d.path().string(), d.path()};
             }
         }
     }
     return {};
 }
 
-static bool perform_install(const fs::path& sd_root, bool clean_reinstall, std::string& out_err) {
+static bool perform_install(const DetectedTarget& target, bool clean_reinstall, std::string& out_err) {
+    if (target.use_libmtp) {
+        return sl_mtp::install_nro(target.usb_bus, target.usb_dev, sl_embedded_nro, sl_embedded_nro_size, clean_reinstall, out_err);
+    }
+    const fs::path& sd_root = target.sd_root;
     std::error_code ec;
     if (!fs::exists(sd_root, ec)) {
         out_err = "Switch disconnected / SD root not accessible.";
@@ -212,16 +249,16 @@ static bool perform_install(const fs::path& sd_root, bool clean_reinstall, std::
         fs::remove_all(app_dir, ec);
         if (fs::exists(app_dir, ec)) {
             std::string cmd = "gio remove -rf \"" + app_dir.string() + "\" >/dev/null 2>&1 || rm -rf \"" + app_dir.string() + "\"";
-            int r = std::system(cmd.c_str()); (void)r;
+            int r = run_host_cmd(cmd); (void)r;
         }
     }
     fs::create_directories(app_dir, ec);
     if (!fs::is_directory(app_dir, ec)) {
         std::string cmd = "gio mkdir -p \"" + app_dir.string() + "\" >/dev/null 2>&1";
-        int r = std::system(cmd.c_str()); (void)r;
+        int r = run_host_cmd(cmd); (void)r;
     }
 
-    fs::path tmp_nro = "/tmp/switchlink_install_payload.nro";
+    fs::path tmp_nro = "/tmp/switchlink_payload_" + std::to_string(getpid()) + ".nro";
     {
         std::ofstream tf(tmp_nro, std::ios::binary | std::ios::trunc);
         tf.write(reinterpret_cast<const char*>(sl_embedded_nro), static_cast<std::streamsize>(sl_embedded_nro_size));
@@ -239,7 +276,7 @@ static bool perform_install(const fs::path& sd_root, bool clean_reinstall, std::
     }
     if (!wrote) {
         std::string cmd = "gio copy \"" + tmp_nro.string() + "\" \"" + nro_dst.string() + "\" >/dev/null 2>&1";
-        wrote = (std::system(cmd.c_str()) == 0);
+        wrote = (run_host_cmd(cmd) == 0);
     }
     fs::remove(tmp_nro, ec);
 
@@ -340,10 +377,29 @@ int main() {
     std::atomic<bool> probe_active{false};
     std::atomic<bool> quit_worker{false};
     std::thread worker([&]() {
+        DetectedTarget cached_mtp{};
         while (!quit_worker.load()) {
             if (probe_active.load()) {
                 automount_switch_usb_mtp();
                 DetectedTarget d = detect_switch();
+                if (!d.found) {
+                    int bus = 0, dev = 0;
+                    if (find_switch_usb(bus, dev)) {
+                        if (cached_mtp.found && cached_mtp.usb_bus == bus && cached_mtp.usb_dev == dev) {
+                            d = cached_mtp;
+                        } else {
+                            uint32_t sid = 0; std::string lbl;
+                            if (sl_mtp::probe(bus, dev, sid, lbl)) {
+                                cached_mtp = {true, true, bus, dev, lbl, {}};
+                                d = cached_mtp;
+                            }
+                        }
+                    } else {
+                        cached_mtp = {};
+                    }
+                } else {
+                    cached_mtp = {};
+                }
                 std::lock_guard<std::mutex> lk(tgt_mtx);
                 shared_target = std::move(d);
             }
@@ -384,17 +440,20 @@ int main() {
                     if (in_rect(x, y, btn_left)) screen = Screen::Language;
                     if (target.found && in_rect(x, y, btn_right)) {
                         std::error_code ec;
-                        if (fs::exists(target.sd_root / "switch" / "switchlink", ec)) {
+                        bool exists = target.use_libmtp
+                            ? sl_mtp::exists_install(target.usb_bus, target.usb_dev)
+                            : fs::exists(target.sd_root / "switch" / "switchlink", ec);
+                        if (exists) {
                             screen = Screen::ConfirmReinstall;
                         } else {
-                            if (perform_install(target.sd_root, false, err_msg)) screen = Screen::Success;
+                            if (perform_install(target, false, err_msg)) screen = Screen::Success;
                             else screen = Screen::Error;
                         }
                     }
                 } else if (screen == Screen::ConfirmReinstall) {
                     if (in_rect(x, y, btn_left)) screen = Screen::WaitSwitch;
                     else if (in_rect(x, y, btn_right)) {
-                        if (perform_install(target.sd_root, true, err_msg)) screen = Screen::Success;
+                        if (perform_install(target, true, err_msg)) screen = Screen::Success;
                         else screen = Screen::Error;
                     }
                 } else if (screen == Screen::Error) {
@@ -472,7 +531,7 @@ int main() {
             SDL_Rect box{70, 130, 680, 200};
             fill_card(ren, box, c_card, SDL_Color{252, 202, 82, 255});
             draw_txt_wrapped(ren, fs.body, tr.exists_desc, 100, 180, 620, 26, c_white, true);
-            draw_txt(ren, fs.small, (target.sd_root / "switch" / "switchlink").string(), 410, 275, c_muted, true, true);
+            draw_txt(ren, fs.small, (target.use_libmtp ? std::string("SD:/switch/switchlink") : (target.sd_root / "switch" / "switchlink").string()), 410, 275, c_muted, true, true);
             fill_card(ren, btn_left, in_rect(mx, my, btn_left) ? SDL_Color{40, 58, 88, 255} : c_card, c_bdr);
             draw_txt(ren, fs.body, tr.btn_back, btn_left.x + btn_left.w / 2, 460, c_white, true, true);
             fill_card(ren, btn_right, in_rect(mx, my, btn_right) ? c_blue_h : c_blue, c_bfoc);

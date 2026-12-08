@@ -116,18 +116,21 @@ While SwitchLink was written from scratch with a new C++20/deko3d architecture, 
   <img src="docs/images/connecting_to_pc.jpg" alt="Connecting to PC" width="860">
 </p>
 
-### Method 1: 1-Click Portable PC GUI Installer (Recommended)
+### Method 1: 1-Click Portable PC GUI Installer (Recommended for Linux & Windows)
 
 Download the portable installer for your operating system from the [**Releases**](../../releases) page:
-- **Linux:** `SwitchLink-Installer-Linux-x86_64.AppImage`
-- **Windows:** `SwitchLink-Installer-Windows-x64.exe`
-- **macOS:** `SwitchLink-Installer-macOS.app`
+- **Linux:** `SwitchLink-Installer-Linux-x86_64.AppImage` (true Type 2 AppImage with bundled `SDL2` & `libmtp` — works across GNOME, KDE, Hyprland, Cosmic, XFCE, etc. with no extra packages required)
+- **Windows:** `SwitchLink-Installer-Windows-x64.exe` (native standalone Win32/WPD binary — no PowerShell, no `.NET`, no admin rights required)
+- **macOS:** `SwitchLink-Installer-macOS.app` *(Universal Binary; **note:** this installer has not been tested on real macOS hardware, and macOS lacks native MTP support — **Method 2 (Manual `.nro` Installation)** is strongly preferred on macOS)*
+
+> **Tested & Verified Installer Platforms:**
+> Windows 10 22H2 · Windows 11 26H2 · Debian 13 · CachyOS 261122 · Fedora 45
 
 **Steps:**
-1. **Grant execution permissions / run:**
-   - **Linux:** Run `chmod +x SwitchLink-Installer-Linux-x86_64.AppImage` and launch it.
-   - **Windows:** Right-click `SwitchLink-Installer-Windows-x64.exe` -> **Run as administrator** (or double-click).
-   - **macOS:** Right-click `SwitchLink-Installer-macOS.app` -> **Open** (or run `xattr -cr SwitchLink-Installer-macOS.app`).
+1. **Launch the installer:**
+   - **Linux:** Run `chmod +x SwitchLink-Installer-Linux-x86_64.AppImage` (with lowercase `+x`, **without `sudo`**) and launch it via double-click or `./SwitchLink-Installer-Linux-x86_64.AppImage`.
+   - **Windows:** Simply double-click `SwitchLink-Installer-Windows-x64.exe` (administrator privileges are not required).
+   - **macOS:** Manual installation (**Method 2**) is recommended instead. If you still wish to try the `.app`, right-click -> **Open** (or run `xattr -cr SwitchLink-Installer-macOS.app`) and mount your Switch SD card via Hekate USB Mass Storage or an SD card reader.
 2. Select your preferred language in the installer window and click **Next**.
 3. Connect your Nintendo Switch to your PC via USB cable, open **hbmenu** on the Switch (even Album / Applet mode works), launch **DBI**, and select **`Run MTP responder`** (or mount your SD card via Hekate USB Mass Storage / SD card reader).
 4. Once the green indicator confirms **Nintendo Switch detected!**, click **Install** — the installer automatically creates `SD:/switch/switchlink/switchlink.nro`.
@@ -150,7 +153,7 @@ Download the portable installer for your operating system from the [**Releases**
 ### Method 3: Building from Source
 
 #### Prerequisites
-Install **devkitPro** (`devkitA64`) with the following Switch packages, plus host build tools (`cmake`, `ninja`, `gcc`, `g++`, `go`, `imagemagick`, `libsdl2-dev`, `libsdl2-ttf-dev`):
+Install **devkitPro** (`devkitA64`) with the following Switch packages, plus host build tools (`cmake`, `ninja`, `gcc`, `g++`, `go`, `imagemagick`, `squashfs-tools`, `libsdl2-dev`, `libsdl2-ttf-dev`, `libmtp-dev`, `g++-mingw-w64-x86-64`):
 ```bash
 sudo dkp-pacman -S switch-dev switch-deko3d switch-ffmpeg switch-sdl2 switch-sdl2_ttf switch-curl switch-libjpeg-turbo switch-mbedtls switch-libopus switch-zlib
 ```

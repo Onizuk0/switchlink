@@ -116,18 +116,21 @@ SwitchLink は新しい C++20／deko3d アーキテクチャ、HEVC パイプラ
   <img src="docs/images/connecting_to_pc.jpg" alt="Connecting to PC" width="860">
 </p>
 
-### 方法 1: ワンクリックのポータブル PC GUI インストーラー（推奨）
+### 方法 1: ワンクリックのポータブル PC GUI インストーラー（Linux および Windows で推奨）
 
 お使いの OS 用のポータブルインストーラーを [**Releases**](../../releases) ページからダウンロードしてください：
-- **Linux:** `SwitchLink-Installer-Linux-x86_64.AppImage`
-- **Windows:** `SwitchLink-Installer-Windows-x64.exe`
-- **macOS:** `SwitchLink-Installer-macOS.app`
+- **Linux:** `SwitchLink-Installer-Linux-x86_64.AppImage`（`SDL2` と `libmtp` を同梱した真の Type 2 AppImage — GNOME、KDE、Hyprland、Cosmic、XFCE などで追加パッケージなしに動作します）
+- **Windows:** `SwitchLink-Installer-Windows-x64.exe`（ネイティブなスタンドアロンの Win32／WPD バイナリ — PowerShell 不要、`.NET` 不要、管理者権限も不要）
+- **macOS:** `SwitchLink-Installer-macOS.app` *（Universal Binary。**注:** このインストーラーは実際の macOS ハードウェアではテストされておらず、macOS にはネイティブな MTP サポートがありません — macOS では **方法 2（`.nro` の手動インストール）**を強く推奨します）*
+
+> **テスト済み・検証済みのインストーラー動作環境:**
+> Windows 10 22H2 · Windows 11 26H2 · Debian 13 · CachyOS 261122 · Fedora 45
 
 **手順:**
-1. **実行権限の付与／起動:**
-   - **Linux:** `chmod +x SwitchLink-Installer-Linux-x86_64.AppImage` を実行してから起動します。
-   - **Windows:** `SwitchLink-Installer-Windows-x64.exe` を右クリック -> **管理者として実行**（またはダブルクリック）。
-   - **macOS:** `SwitchLink-Installer-macOS.app` を右クリック -> **開く**（または `xattr -cr SwitchLink-Installer-macOS.app` を実行）。
+1. **インストーラーの起動:**
+   - **Linux:** `chmod +x SwitchLink-Installer-Linux-x86_64.AppImage` を実行し（小文字の `+x` を使用し、**`sudo` は付けないでください**）、ダブルクリックまたは `./SwitchLink-Installer-Linux-x86_64.AppImage` で起動します。
+   - **Windows:** `SwitchLink-Installer-Windows-x64.exe` をダブルクリックするだけです（管理者権限は必要ありません）。
+   - **macOS:** 代わりに手動インストール（**方法 2**）を推奨します。それでも `.app` を試したい場合は、右クリック -> **開く**（または `xattr -cr SwitchLink-Installer-macOS.app` を実行）し、Hekate の USB マスストレージまたは SD カードリーダー経由で Switch の SD カードをマウントしてください。
 2. インストーラーの画面で希望の言語を選択し、**Next** をクリックします。
 3. USB ケーブルで Nintendo Switch を PC に接続し、Switch で **hbmenu** を起動して（アルバム／アプレットモードでも可）、**DBI** を起動し、**`Run MTP responder`** を選択します（または Hekate の USB マスストレージ／SD カードリーダーで SD カードをマウント）。
 4. 緑色のインジケーターが **Nintendo Switch detected!** を示したら、**Install** をクリックします。インストーラーが `SD:/switch/switchlink/switchlink.nro` を自動的に作成します。
@@ -150,7 +153,7 @@ SwitchLink は新しい C++20／deko3d アーキテクチャ、HEVC パイプラ
 ### 方法 3: ソースからのビルド
 
 #### 前提条件
-次の Switch パッケージを含む **devkitPro**（`devkitA64`）と、ホスト側のビルドツール（`cmake`、`ninja`、`gcc`、`g++`、`go`、`imagemagick`、`libsdl2-dev`、`libsdl2-ttf-dev`）をインストールしてください：
+次の Switch パッケージを含む **devkitPro**（`devkitA64`）と、ホスト側のビルドツール（`cmake`、`ninja`、`gcc`、`g++`、`go`、`imagemagick`、`squashfs-tools`、`libsdl2-dev`、`libsdl2-ttf-dev`、`libmtp-dev`、`g++-mingw-w64-x86-64`）をインストールしてください：
 ```bash
 sudo dkp-pacman -S switch-dev switch-deko3d switch-ffmpeg switch-sdl2 switch-sdl2_ttf switch-curl switch-libjpeg-turbo switch-mbedtls switch-libopus switch-zlib
 ```

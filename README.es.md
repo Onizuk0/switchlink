@@ -116,21 +116,24 @@ Aunque SwitchLink se escribió desde cero con una nueva arquitectura C++20/deko3
   <img src="docs/images/connecting_to_pc.jpg" alt="Connecting to PC" width="860">
 </p>
 
-### Método 1: instalador GUI portátil de PC en 1 clic (recomendado)
+### Método 1: instalador GUI portátil de PC en 1 clic (recomendado para Linux y Windows)
 
 Descarga el instalador portátil para tu sistema operativo desde la página de [**Releases**](../../releases):
-- **Linux:** `SwitchLink-Installer-Linux-x86_64.AppImage`
-- **Windows:** `SwitchLink-Installer-Windows-x64.exe`
-- **macOS:** `SwitchLink-Installer-macOS.app`
+- **Linux:** `SwitchLink-Installer-Linux-x86_64.AppImage` (AppImage Type 2 real con `SDL2` y `libmtp` incluidos — funciona en GNOME, KDE, Hyprland, Cosmic, XFCE, etc. sin necesidad de paquetes adicionales)
+- **Windows:** `SwitchLink-Installer-Windows-x64.exe` (binario nativo Win32/WPD independiente — sin PowerShell, sin `.NET`, sin necesidad de derechos de administrador)
+- **macOS:** `SwitchLink-Installer-macOS.app` *(Universal Binary; **nota:** este instalador no se ha probado en hardware macOS real, y macOS carece de soporte MTP nativo — en macOS se recomienda encarecidamente el **Método 2 (instalación manual del `.nro`)**)*
+
+> **Plataformas de instalador probadas y verificadas:**
+> Windows 10 22H2 · Windows 11 26H2 · Debian 13 · CachyOS 261122 · Fedora 45
 
 **Pasos:**
-1. **Conceder permisos de ejecución / ejecutar:**
-   - **Linux:** ejecuta `chmod +x SwitchLink-Installer-Linux-x86_64.AppImage` y lánzalo.
-   - **Windows:** haz clic derecho en `SwitchLink-Installer-Windows-x64.exe` -> **Ejecutar como administrador** (o haz doble clic).
-   - **macOS:** haz clic derecho en `SwitchLink-Installer-macOS.app` -> **Abrir** (o ejecuta `xattr -cr SwitchLink-Installer-macOS.app`).
+1. **Iniciar el instalador:**
+   - **Linux:** ejecuta `chmod +x SwitchLink-Installer-Linux-x86_64.AppImage` (con `+x` en minúsculas, **sin `sudo`**) y lánzalo haciendo doble clic o con `./SwitchLink-Installer-Linux-x86_64.AppImage`.
+   - **Windows:** simplemente haz doble clic en `SwitchLink-Installer-Windows-x64.exe` (no se requieren privilegios de administrador).
+   - **macOS:** se recomienda la instalación manual (**Método 2**). Si aún así quieres probar el `.app`, haz clic derecho -> **Abrir** (o ejecuta `xattr -cr SwitchLink-Installer-macOS.app`) y monta tu tarjeta SD de la Switch mediante Hekate USB Mass Storage o un lector de tarjetas SD.
 2. Selecciona tu idioma preferido en la ventana del instalador y haz clic en **Next**.
 3. Conecta tu Nintendo Switch al PC mediante un cable USB, abre **hbmenu** en la Switch (incluso el modo Álbum / Applet funciona), lanza **DBI** y selecciona **`Run MTP responder`** (o monta tu tarjeta SD mediante Hekate USB Mass Storage o un lector de tarjetas SD).
-4. Cuando el indicador verde confirme **Nintendo Switch detected!**, haz clic en **Install**: el instalador crea automáticamente `SD:/switch/switchlink/switchlink.nro`.
+4. Cuando el indicador verde confirme **Nintendo Switch detected!**, haz clic en **Install** — el instalador crea automáticamente `SD:/switch/switchlink/switchlink.nro`.
 5. Lanza **SwitchLink** en tu consola y pulsa **`[-]`** en la pantalla principal para añadir el icono de **SwitchLink** directamente al menú HOME de tu Nintendo Switch.
 
 ---
@@ -150,7 +153,7 @@ Descarga el instalador portátil para tu sistema operativo desde la página de [
 ### Método 3: compilar desde el código fuente
 
 #### Requisitos previos
-Instala **devkitPro** (`devkitA64`) con los siguientes paquetes de Switch, además de las herramientas de compilación del host (`cmake`, `ninja`, `gcc`, `g++`, `go`, `imagemagick`, `libsdl2-dev`, `libsdl2-ttf-dev`):
+Instala **devkitPro** (`devkitA64`) con los siguientes paquetes de Switch, además de las herramientas de compilación del host (`cmake`, `ninja`, `gcc`, `g++`, `go`, `imagemagick`, `squashfs-tools`, `libsdl2-dev`, `libsdl2-ttf-dev`, `libmtp-dev`, `g++-mingw-w64-x86-64`):
 ```bash
 sudo dkp-pacman -S switch-dev switch-deko3d switch-ffmpeg switch-sdl2 switch-sdl2_ttf switch-curl switch-libjpeg-turbo switch-mbedtls switch-libopus switch-zlib
 ```

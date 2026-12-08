@@ -116,18 +116,21 @@ SwitchLink wurde zwar von Grund auf mit einer neuen C++20/deko3d-Architektur, HE
   <img src="docs/images/connecting_to_pc.jpg" alt="Connecting to PC" width="860">
 </p>
 
-### Methode 1: Portabler 1-Klick-PC-GUI-Installer (empfohlen)
+### Methode 1: Portabler 1-Klick-PC-GUI-Installer (empfohlen für Linux & Windows)
 
 Der portable Installer für das jeweilige Betriebssystem steht auf der [**Releases**](../../releases)-Seite zum Download bereit:
-- **Linux:** `SwitchLink-Installer-Linux-x86_64.AppImage`
-- **Windows:** `SwitchLink-Installer-Windows-x64.exe`
-- **macOS:** `SwitchLink-Installer-macOS.app`
+- **Linux:** `SwitchLink-Installer-Linux-x86_64.AppImage` (echtes Type-2-AppImage mit gebündeltem `SDL2` & `libmtp` — läuft unter GNOME, KDE, Hyprland, Cosmic, XFCE usw. ohne zusätzliche Pakete)
+- **Windows:** `SwitchLink-Installer-Windows-x64.exe` (native eigenständige Win32/WPD-Binary — kein PowerShell, kein `.NET`, keine Administratorrechte erforderlich)
+- **macOS:** `SwitchLink-Installer-macOS.app` *(Universal Binary; **Hinweis:** dieser Installer wurde nicht auf echter macOS-Hardware getestet, und macOS bietet keine native MTP-Unterstützung — **Methode 2 (manuelle `.nro`-Installation)** ist unter macOS dringend zu bevorzugen)*
+
+> **Getestete & verifizierte Installer-Plattformen:**
+> Windows 10 22H2 · Windows 11 26H2 · Debian 13 · CachyOS 261122 · Fedora 45
 
 **Schritte:**
-1. **Ausführungsrechte erteilen / starten:**
-   - **Linux:** `chmod +x SwitchLink-Installer-Linux-x86_64.AppImage` ausführen und den Installer starten.
-   - **Windows:** Rechtsklick auf `SwitchLink-Installer-Windows-x64.exe` -> **Als Administrator ausführen** (oder Doppelklick).
-   - **macOS:** Rechtsklick auf `SwitchLink-Installer-macOS.app` -> **Öffnen** (oder `xattr -cr SwitchLink-Installer-macOS.app` ausführen).
+1. **Installer starten:**
+   - **Linux:** `chmod +x SwitchLink-Installer-Linux-x86_64.AppImage` ausführen (mit kleinem `+x`, **ohne `sudo`**) und per Doppelklick oder `./SwitchLink-Installer-Linux-x86_64.AppImage` starten.
+   - **Windows:** Einfach `SwitchLink-Installer-Windows-x64.exe` doppelklicken (Administratorrechte sind nicht erforderlich).
+   - **macOS:** Stattdessen wird die manuelle Installation (**Methode 2**) empfohlen. Wenn die `.app` dennoch ausprobiert werden soll, Rechtsklick -> **Öffnen** (oder `xattr -cr SwitchLink-Installer-macOS.app` ausführen) und die Switch-SD-Karte über Hekate USB Mass Storage oder einen SD-Kartenleser einbinden.
 2. Im Installer-Fenster die gewünschte Sprache auswählen und auf **Next** klicken.
 3. Die Nintendo Switch über ein USB-Kabel mit dem PC verbinden, auf der Switch **hbmenu** öffnen (auch der Album-/Applet-Modus funktioniert), **DBI** starten und **`Run MTP responder`** auswählen (alternativ die SD-Karte über Hekate USB Mass Storage oder einen SD-Kartenleser einbinden).
 4. Sobald die grüne Anzeige **Nintendo Switch detected!** bestätigt, auf **Install** klicken – der Installer erstellt automatisch `SD:/switch/switchlink/switchlink.nro`.
@@ -150,7 +153,7 @@ Der portable Installer für das jeweilige Betriebssystem steht auf der [**Releas
 ### Methode 3: Aus dem Quellcode bauen
 
 #### Voraussetzungen
-**devkitPro** (`devkitA64`) mit den folgenden Switch-Paketen installieren, dazu die Host-Build-Tools (`cmake`, `ninja`, `gcc`, `g++`, `go`, `imagemagick`, `libsdl2-dev`, `libsdl2-ttf-dev`):
+**devkitPro** (`devkitA64`) mit den folgenden Switch-Paketen installieren, dazu die Host-Build-Tools (`cmake`, `ninja`, `gcc`, `g++`, `go`, `imagemagick`, `squashfs-tools`, `libsdl2-dev`, `libsdl2-ttf-dev`, `libmtp-dev`, `g++-mingw-w64-x86-64`):
 ```bash
 sudo dkp-pacman -S switch-dev switch-deko3d switch-ffmpeg switch-sdl2 switch-sdl2_ttf switch-curl switch-libjpeg-turbo switch-mbedtls switch-libopus switch-zlib
 ```
