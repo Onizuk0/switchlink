@@ -109,7 +109,7 @@ execute_process(COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/cmake/prepare_asset
 nx_generate_nacp(switchlink.nacp
     NAME "SwitchLink"
     AUTHOR "ixenet"
-    VERSION "1.0.0"
+    VERSION "1.0.2"
 )
 nx_create_nro(switchlink
     NACP switchlink.nacp

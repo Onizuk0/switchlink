@@ -838,9 +838,7 @@ bool AppUI::poll_and_render() {
         }
         deko_.end_frame();
     }
-    // Bug 2 fix: mid-frame 125 Hz poll ONLY samples 6-axis IMU without draining SDL button queue!
-    if (screen_ == UiScreen::Streaming && !side_menu_open_ && config_.fast_vsync_input && in_focus && late_latch_wait_ms_ < 3.0) {
-        svcSleepThread(6000000ULL);
+    if (screen_ == UiScreen::Streaming && !side_menu_open_ && config_.fast_vsync_input && in_focus) {
         if (!poll_stream_sdl_events()) return false;
         if (on_fast_input_) on_fast_input_();
     }
@@ -1883,26 +1881,35 @@ bool AppUI::poll_stream_sdl_events() {
 
 void AppUI::render_streaming() {
     late_latch_wait_ms_ = 0.0;
+    auto pull_fresh = [&]() -> bool {
+        if (!on_consume_frame_) return false;
+        DecodedFrameNV12 fresh;
+        if (on_consume_frame_(fresh)) {
+            upload_video_frame(fresh);
+            fresh.release_hw_frame();
+            return true;
+        }
+        return false;
+    };
+    pull_fresh();
     if (!side_menu_open_ && has_video_frame_ && on_wait_frame_) {
         const uint64_t ll_t0 = armGetSystemTick();
+        const double deadline_ms = config_.low_latency_video ? 11.5 : 10.0;
         while (true) {
-            if (on_wait_frame_(3)) break;
+            if (on_wait_frame_(3)) {
+                pull_fresh();
+                break;
+            }
             if (config_.fast_vsync_input && was_in_focus_) {
                 poll_stream_sdl_events();
                 if (on_fast_input_) on_fast_input_();
             }
             const double waited = static_cast<double>(armTicksToNs(armGetSystemTick() - ll_t0)) / 1000000.0;
-            if (waited >= 10.0) break;
+            if (waited >= deadline_ms) break;
         }
         late_latch_wait_ms_ = static_cast<double>(armTicksToNs(armGetSystemTick() - ll_t0)) / 1000000.0;
     }
-    if (on_consume_frame_) {
-        DecodedFrameNV12 fresh;
-        if (on_consume_frame_(fresh)) {
-            upload_video_frame(fresh);
-            fresh.release_hw_frame();
-        }
-    }
+    pull_fresh();
     const int filter_mode = static_cast<int>(config_.active_filter());
     if ((has_video_frame_ && current_video_frame_.hw_frame) ||
         (has_side_frame_ && side_video_frame_.hw_frame)) {
