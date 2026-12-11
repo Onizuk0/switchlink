@@ -147,6 +147,7 @@ AppUI::~AppUI() {
 }
 
 bool AppUI::init() {
+    cover_cancelled_.store(false);
     if (SDL_Init(SDL_INIT_GAMECONTROLLER | SDL_INIT_AUDIO) != 0) {
         logger_.error(std::string("SDL_Init failed: ") + SDL_GetError());
         return false;
@@ -279,6 +280,17 @@ SDL_JoystickID AppUI::controller_instance_id() const {
 }
 
 void AppUI::clear_video_frame() {
+    presentation_window_ms_ = 0;
+    presentation_count_ = 0;
+    presentation_fps_ = 0.0;
+    if (on_frame_result_) {
+        if (current_frame_pending_) on_frame_result_(current_video_frame_.steam_frame_id, false);
+        if (side_frame_pending_) on_frame_result_(side_video_frame_.steam_frame_id, false);
+    }
+    current_frame_pending_ = false;
+    side_frame_pending_ = false;
+    current_frame_submitted_ = false;
+    side_frame_submitted_ = false;
     has_video_frame_ = false;
     has_side_frame_ = false;
     deko_.clear_video_cache();
@@ -294,6 +306,11 @@ void AppUI::clear_cover_cache() {
 }
 
 void AppUI::shutdown() {
+    cover_cancelled_.store(true);
+    if (cover_thread_joinable_) {
+        pthread_join(cover_thread_, nullptr);
+        cover_thread_joinable_ = false;
+    }
     clear_video_frame();
     clear_cover_cache();
     free_romfs_assets();
@@ -344,7 +361,7 @@ const AppUI::FontGroup& AppUI::fonts_for_lang(int lang_idx) const {
 }
 
 DekoTexture* AppUI::get_or_load_cover(uint64_t game_id) {
-    if (game_id == 0 || cover_failed_.count(game_id)) return nullptr;
+    if (game_id == 0) return nullptr;
     auto it = cover_textures_.find(game_id);
     if (it != cover_textures_.end()) return it->second;
 
@@ -352,6 +369,7 @@ DekoTexture* AppUI::get_or_load_cover(uint64_t game_id) {
     bool has_ready = false;
     {
         std::lock_guard<std::mutex> lock(cover_mutex_);
+        if (cover_failed_.count(game_id)) return nullptr;
         auto dit = cover_decoded_ready_.find(game_id);
         if (dit != cover_decoded_ready_.end()) {
             ready_dec = std::move(dit->second);
@@ -364,24 +382,28 @@ DekoTexture* AppUI::get_or_load_cover(uint64_t game_id) {
             DekoTexture* tex = deko_.create_rgba_texture(ready_dec.pixels.data(), ready_dec.width, ready_dec.height, ready_dec.width * 4);
             if (tex) { cover_textures_[game_id] = tex; return tex; }
         }
+        std::lock_guard<std::mutex> lock(cover_mutex_);
         cover_failed_.insert(game_id);
         return nullptr;
     }
     {
         std::lock_guard<std::mutex> lock(cover_mutex_);
         if (cover_fetching_.empty()) {
+            if (cover_thread_joinable_) {
+                pthread_join(cover_thread_, nullptr);
+                cover_thread_joinable_ = false;
+            }
             cover_fetching_.insert(game_id);
             struct FetchCtx { AppUI* self; uint64_t gid; };
             auto* fctx = new FetchCtx{this, game_id};
-            pthread_t th{};
             pthread_attr_t attr{};
             pthread_attr_init(&attr);
             pthread_attr_setstacksize(&attr, 256 * 1024);
-            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-            if (pthread_create(&th, &attr, [](void* arg) -> void* {
+            if (pthread_create(&cover_thread_, &attr, [](void* arg) -> void* {
                     auto* c = static_cast<FetchCtx*>(arg);
                     DecodedCoverRGBA dec;
-                    const bool ok = CoverLoader::ensure_cover_cached(c->gid) &&
+                    const bool ok = CoverLoader::ensure_cover_cached(c->gid, c->self->cover_cancelled_) &&
+                                    !c->self->cover_cancelled_.load() &&
                                     CoverLoader::load_and_decode_cover(c->gid, 368, 284, dec);
                     {
                         std::lock_guard<std::mutex> l(c->self->cover_mutex_);
@@ -395,6 +417,8 @@ DekoTexture* AppUI::get_or_load_cover(uint64_t game_id) {
                 cover_fetching_.erase(game_id);
                 cover_failed_.insert(game_id);
                 delete fctx;
+            } else {
+                cover_thread_joinable_ = true;
             }
             pthread_attr_destroy(&attr);
         }
@@ -480,11 +504,17 @@ void AppUI::apply_net_test_recommendations() {
 void AppUI::upload_video_frame(DecodedFrameNV12& frame) {
     if (frame.width <= 0 || frame.height <= 0) return;
     if (frame.width < frame.height) {
+        if (side_frame_pending_ && on_frame_result_) on_frame_result_(side_video_frame_.steam_frame_id, false);
+        side_frame_pending_ = true;
         side_video_frame_.swap(frame);
         has_side_frame_ = (side_video_frame_.hw_frame != nullptr);
     } else {
+        if (current_frame_pending_ && on_frame_result_) on_frame_result_(current_video_frame_.steam_frame_id, false);
+        current_frame_pending_ = true;
         current_video_frame_.swap(frame);
         has_video_frame_ = (current_video_frame_.hw_frame != nullptr);
+        if (side_frame_pending_ && on_frame_result_) on_frame_result_(side_video_frame_.steam_frame_id, false);
+        side_frame_pending_ = false;
         if (has_side_frame_) {
             has_side_frame_ = false;
             side_video_frame_.release_hw_frame();
@@ -804,6 +834,7 @@ bool AppUI::poll_and_render() {
     const SDL_Color bg = (screen_ == UiScreen::Streaming && has_video_frame_)
                          ? SDL_Color{0, 0, 0, 255}
                          : kBgColor;
+    bool keep_running = true;
     if (deko_.begin_frame(bg.r, bg.g, bg.b)) {
         if (screen_ != UiScreen::Streaming) {
             update_and_draw_background(dt);
@@ -815,7 +846,7 @@ bool AppUI::poll_and_render() {
             case UiScreen::HostPicker:       render_host_picker(); break;
             case UiScreen::Settings:         render_settings(); break;
             case UiScreen::NetworkTest:      render_network_test(); break;
-            case UiScreen::Streaming:        render_streaming(); break;
+            case UiScreen::Streaming:        keep_running = render_streaming(); break;
         }
         if (show_hotkeys_popup_) {
             render_hotkeys_tutorial_popup();
@@ -837,7 +868,26 @@ bool AppUI::poll_and_render() {
                             static_cast<uint8_t>(std::clamp(fade_alpha_ * 255.0f, 0.0f, 255.0f)));
         }
         deko_.end_frame();
+        if (screen_ == UiScreen::Streaming) {
+            if (presentation_window_ms_ == 0) presentation_window_ms_ = now_ms;
+            if (current_frame_submitted_ || side_frame_submitted_) ++presentation_count_;
+            const uint64_t elapsed = now_ms - presentation_window_ms_;
+            if (elapsed >= 500) {
+                presentation_fps_ = 1000.0 * presentation_count_ / elapsed;
+                presentation_window_ms_ = now_ms;
+                presentation_count_ = 0;
+            }
+        }
+        if (current_frame_submitted_) {
+            if (on_frame_result_) on_frame_result_(current_video_frame_.steam_frame_id, true);
+            current_frame_submitted_ = current_frame_pending_ = false;
+        }
+        if (side_frame_submitted_) {
+            if (on_frame_result_) on_frame_result_(side_video_frame_.steam_frame_id, true);
+            side_frame_submitted_ = side_frame_pending_ = false;
+        }
     }
+    if (!keep_running) return false;
     if (screen_ == UiScreen::Streaming && !side_menu_open_ && config_.fast_vsync_input && in_focus) {
         if (!poll_stream_sdl_events()) return false;
         if (on_fast_input_) on_fast_input_();
@@ -1753,9 +1803,9 @@ void AppUI::render_network_test() {
     }
     {
         std::ostringstream oss;
-        oss << std::fixed << std::setprecision(1) << nt.jitter_ms << " " << i18n_.tr("unit_ms") << " · " << nt.loss_pct << "%";
-        draw_pill_metric_r(2, i18n_.tr("net_jitter_loss"), oss.str(),
-                           (nt.jitter_ms < 12.0 && nt.loss_pct < 1.0) ? kGoodGreen : kWarnYellow);
+        oss << std::fixed << std::setprecision(1) << nt.jitter_ms << " " << i18n_.tr("unit_ms") << " · " << nt.tcp_probe_failure_pct << "%";
+        draw_pill_metric_r(2, i18n_.tr("net_jitter_tcp"), oss.str(),
+                           (nt.jitter_ms < 12.0 && nt.tcp_probe_failure_pct < 1.0) ? kGoodGreen : kWarnYellow);
     }
 
     // Top Right: Narrower Histogram Card (x=596, width=628px)
@@ -1879,7 +1929,7 @@ bool AppUI::poll_stream_sdl_events() {
     return true;
 }
 
-void AppUI::render_streaming() {
+bool AppUI::render_streaming() {
     late_latch_wait_ms_ = 0.0;
     auto pull_fresh = [&]() -> bool {
         if (!on_consume_frame_) return false;
@@ -1891,34 +1941,43 @@ void AppUI::render_streaming() {
         }
         return false;
     };
-    pull_fresh();
-    if (!side_menu_open_ && has_video_frame_ && on_wait_frame_) {
+    bool had_fresh_frame = pull_fresh();
+    if (!had_fresh_frame && !side_menu_open_ && (has_video_frame_ || has_side_frame_) && on_wait_frame_) {
         const uint64_t ll_t0 = armGetSystemTick();
-        const double deadline_ms = config_.low_latency_video ? 11.5 : 10.0;
+        constexpr double deadline_ms = 10.0;
         while (true) {
-            if (on_wait_frame_(3)) {
-                pull_fresh();
+            const double waited = static_cast<double>(armTicksToNs(armGetSystemTick() - ll_t0)) / 1000000.0;
+            const int wait_ms = std::min(3, static_cast<int>(deadline_ms - waited));
+            if (wait_ms <= 0) break;
+            if (on_wait_frame_(wait_ms)) {
+                had_fresh_frame = pull_fresh();
                 break;
             }
             if (config_.fast_vsync_input && was_in_focus_) {
-                poll_stream_sdl_events();
-                if (on_fast_input_) on_fast_input_();
+                if (!poll_stream_sdl_events()) return false;
+                if (screen_ == UiScreen::Streaming && !side_menu_open_ && on_fast_input_) on_fast_input_();
             }
-            const double waited = static_cast<double>(armTicksToNs(armGetSystemTick() - ll_t0)) / 1000000.0;
-            if (waited >= deadline_ms) break;
+            if (screen_ != UiScreen::Streaming || side_menu_open_) break;
         }
         late_latch_wait_ms_ = static_cast<double>(armTicksToNs(armGetSystemTick() - ll_t0)) / 1000000.0;
     }
-    pull_fresh();
+    if (screen_ != UiScreen::Streaming) return true;
+    if (!had_fresh_frame) pull_fresh();
     const int filter_mode = static_cast<int>(config_.active_filter());
+    auto draw_frame = [&](const DecodedFrameNV12& frame, bool pending, bool align_left) {
+        if (pending && on_frame_upload_) on_frame_upload_(frame.steam_frame_id, false);
+        const bool drawn = deko_.draw_video(frame, filter_mode, align_left);
+        if (pending && drawn && on_frame_upload_) on_frame_upload_(frame.steam_frame_id, true);
+        return pending && drawn;
+    };
     if ((has_video_frame_ && current_video_frame_.hw_frame) ||
         (has_side_frame_ && side_video_frame_.hw_frame)) {
         if (has_video_frame_ && current_video_frame_.hw_frame) {
-            deko_.draw_video(current_video_frame_, filter_mode, false);
+            current_frame_submitted_ = draw_frame(current_video_frame_, current_frame_pending_, false);
         }
         if (has_side_frame_ && side_video_frame_.hw_frame) {
             deko_.draw_rect(0.0f, 0.0f, 1280.0f, 720.0f, 0, 0, 0, 110);
-            deko_.draw_video(side_video_frame_, filter_mode, true);
+            side_frame_submitted_ = draw_frame(side_video_frame_, side_frame_pending_, true);
         }
     } else {
         update_and_draw_background(0.016f);
@@ -1934,6 +1993,7 @@ void AppUI::render_streaming() {
     if (side_menu_open_) {
         render_side_menu();
     }
+    return true;
 }
 
 void AppUI::render_overlay(const StreamStats& stats) {
@@ -1973,7 +2033,7 @@ void AppUI::render_overlay(const StreamStats& stats) {
 
     draw_text(fg.small, "SwitchLink deko3d (" + filter_display_name(config_.active_filter()) + ")", x, y, kTextPrimary); y += kLineStep;
     draw_text(fg.small, i18n_.tr("ov_stream") + NalInspector::wire_codec_name(stats.wire_codec) + " (" + AppConfig::codec_to_string(stats.requested_codec) + ")", x, y, wire_color); y += kLineStep;
-    { std::ostringstream oss; oss << i18n_.tr("ov_video") << stats.width << "x" << stats.height << " @ " << std::fixed << std::setprecision(1) << stats.fps << " FPS"; draw_text(fg.small, oss.str(), x, y, kTextPrimary); } y += kLineStep;
+    { std::ostringstream oss; oss << i18n_.tr("ov_video") << stats.width << "x" << stats.height << " @ " << std::fixed << std::setprecision(1) << presentation_fps_ << " FPS (" << stats.fps << " dec.)"; draw_text(fg.small, oss.str(), x, y, kTextPrimary); } y += kLineStep;
     { std::ostringstream oss; oss << i18n_.tr("ov_bitrate") << std::fixed << std::setprecision(1) << stats.bitrate_mbps << " " << i18n_.tr("unit_mbps"); draw_text(fg.small, oss.str(), x, y, kTextPrimary); } y += kLineStep;
     { const int pct = std::min(100, static_cast<int>((stats.decode_ms / 16.667) * 100.0 + 0.5)); std::ostringstream oss; oss << i18n_.tr("ov_nvdec") << std::fixed << std::setprecision(2) << stats.decode_ms << " " << i18n_.tr("unit_ms") << " (" << pct << "%)"; draw_text(fg.small, oss.str(), x, y, kTextPrimary); } y += kLineStep;
     { const int pct = std::min(100, static_cast<int>((disp_gpu_ms / 16.667) * 100.0 + 0.5)); std::ostringstream oss; oss << i18n_.tr("ov_gpu") << std::fixed << std::setprecision(2) << disp_gpu_ms << " " << i18n_.tr("unit_ms") << " (" << pct << "%)"; draw_text(fg.small, oss.str(), x, y, kTextPrimary); } y += kLineStep;

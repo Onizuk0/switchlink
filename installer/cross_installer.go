@@ -108,19 +108,23 @@ func findSwitchVolume() string {
 
 func installToVolume(root string, clean bool) error {
 	appDir := filepath.Join(root, "switch", "switchlink")
-	if clean {
-		if err := os.RemoveAll(appDir); err != nil {
-			return err
-		}
-	}
 	if err := os.MkdirAll(appDir, 0755); err != nil {
 		return err
 	}
 	dst := filepath.Join(appDir, "switchlink.nro")
-	f, err := os.Create(dst)
+	if err := os.Remove(dst); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	f, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
 	if err != nil {
 		return err
 	}
+	verified := false
+	defer func() {
+		if !verified {
+			os.Remove(dst)
+		}
+	}()
 	if _, err := f.Write(embeddedNRO); err != nil {
 		f.Close()
 		return err
@@ -135,6 +139,20 @@ func installToVolume(root string, clean bool) error {
 	st, err := os.Stat(dst)
 	if err != nil || st.Size() != int64(len(embeddedNRO)) {
 		return fmt.Errorf("verification failed (incomplete write)")
+	}
+	verified = true
+	if clean {
+		entries, err := os.ReadDir(appDir)
+		if err != nil {
+			return fmt.Errorf("SwitchLink installed, but could not list old data: %w", err)
+		}
+		for _, entry := range entries {
+			if entry.Name() != filepath.Base(dst) {
+				if err := os.RemoveAll(filepath.Join(appDir, entry.Name())); err != nil {
+					return fmt.Errorf("SwitchLink installed, but could not remove old data: %w", err)
+				}
+			}
+		}
 	}
 	return nil
 }

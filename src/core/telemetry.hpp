@@ -65,8 +65,8 @@ struct NetTestStats {
 
     double total_mb = 0.0;
     uint64_t packets_received = 0;
-    uint64_t packets_lost = 0;
-    double loss_pct = 0.0;
+    uint64_t tcp_probe_failures = 0;
+    double tcp_probe_failure_pct = 0.0;
 
     ProfilePreset rec_handheld_preset = ProfilePreset::Medium;
     StreamResolution rec_handheld_res = StreamResolution::Res720p;

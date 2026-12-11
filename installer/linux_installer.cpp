@@ -245,44 +245,34 @@ static bool perform_install(const DetectedTarget& target, bool clean_reinstall, 
     fs::path app_dir = sd_root / "switch" / "switchlink";
     fs::path nro_dst = app_dir / "switchlink.nro";
 
-    if (clean_reinstall && fs::exists(app_dir, ec)) {
-        fs::remove_all(app_dir, ec);
-        if (fs::exists(app_dir, ec)) {
-            std::string cmd = "gio remove -rf \"" + app_dir.string() + "\" >/dev/null 2>&1 || rm -rf \"" + app_dir.string() + "\"";
-            int r = run_host_cmd(cmd); (void)r;
-        }
-    }
     fs::create_directories(app_dir, ec);
-    if (!fs::is_directory(app_dir, ec)) {
-        std::string cmd = "gio mkdir -p \"" + app_dir.string() + "\" >/dev/null 2>&1";
-        int r = run_host_cmd(cmd); (void)r;
+    if (ec) {
+        out_err = "Could not create SwitchLink directory: " + ec.message();
+        return false;
     }
-
-    fs::path tmp_nro = "/tmp/switchlink_payload_" + std::to_string(getpid()) + ".nro";
-    {
-        std::ofstream tf(tmp_nro, std::ios::binary | std::ios::trunc);
-        tf.write(reinterpret_cast<const char*>(sl_embedded_nro), static_cast<std::streamsize>(sl_embedded_nro_size));
-        if (!tf.good()) { out_err = "Failed to prepare temporary NRO payload."; return false; }
+    fs::remove(nro_dst, ec);
+    if (ec) {
+        out_err = "Could not remove the previous switchlink.nro: " + ec.message();
+        return false;
     }
-
-    bool wrote = false;
     {
         std::ofstream out(nro_dst, std::ios::binary | std::ios::trunc);
-        if (out.is_open()) {
-            out.write(reinterpret_cast<const char*>(sl_embedded_nro), static_cast<std::streamsize>(sl_embedded_nro_size));
-            out.flush();
-            wrote = out.good();
+        out.write(reinterpret_cast<const char*>(sl_embedded_nro), static_cast<std::streamsize>(sl_embedded_nro_size));
+        out.close();
+        if (!out || fs::file_size(nro_dst, ec) != sl_embedded_nro_size || ec) {
+            fs::remove(nro_dst, ec);
+            out_err = "Could not write the complete update to the SD card.";
+            return false;
         }
     }
-    if (!wrote) {
-        std::string cmd = "gio copy \"" + tmp_nro.string() + "\" \"" + nro_dst.string() + "\" >/dev/null 2>&1";
-        wrote = (run_host_cmd(cmd) == 0);
-    }
-    fs::remove(tmp_nro, ec);
-
-    if (!wrote || !fs::exists(nro_dst, ec)) {
-        out_err = "Write failed (check USB cable / DBI MTP responder state).";
-        return false;
+    if (clean_reinstall) {
+        for (fs::directory_iterator it(app_dir, ec), end; !ec && it != end; it.increment(ec)) {
+            if (it->path() != nro_dst) fs::remove_all(it->path(), ec);
+        }
+        if (ec) {
+            out_err = "SwitchLink was installed, but old data could not be removed: " + ec.message();
+            return false;
+        }
     }
     sync();
     return true;

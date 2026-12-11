@@ -13,7 +13,9 @@
 #include <SDL2/SDL_ttf.h>
 #include <switch.h>
 
+#include <atomic>
 #include <cstdint>
+#include <pthread.h>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -54,6 +56,8 @@ public:
     void set_disconnect_callback(std::function<void()> cb) { on_disconnect_ = std::move(cb); }
     void set_quit_game_callback(std::function<void()> cb) { on_quit_game_ = std::move(cb); }
     void set_sdl_event_callback(std::function<void(const SDL_Event&)> cb) { on_sdl_event_ = std::move(cb); }
+    void set_frame_upload(std::function<void(uint16_t, bool)> cb) { on_frame_upload_ = std::move(cb); }
+    void set_frame_result(std::function<void(uint16_t, bool)> cb) { on_frame_result_ = std::move(cb); }
     void set_frame_consumer(std::function<bool(DecodedFrameNV12&)> cb) { on_consume_frame_ = std::move(cb); }
     void set_frame_waiter(std::function<bool(int)> cb) { on_wait_frame_ = std::move(cb); }
     void set_guide_pulse_callback(std::function<void()> cb) { on_guide_pulse_ = std::move(cb); }
@@ -136,7 +140,7 @@ private:
     void render_host_picker();
     void render_settings();
     void render_network_test();
-    void render_streaming();
+    bool render_streaming();
     void render_overlay(const StreamStats& stats);
 
     void draw_rect(const SDL_Rect& r, SDL_Color fill, SDL_Color border, int border_w = 2);
@@ -160,6 +164,10 @@ private:
     DecodedFrameNV12 current_video_frame_;
     DecodedFrameNV12 side_video_frame_;
     bool has_video_frame_ = false;
+    bool current_frame_pending_ = false;
+    bool side_frame_pending_ = false;
+    bool current_frame_submitted_ = false;
+    bool side_frame_submitted_ = false;
     bool has_side_frame_ = false;
     bool touch_was_down_ = false;
     bool was_in_focus_ = true;
@@ -206,6 +214,9 @@ private:
     std::unordered_map<uint64_t, DekoTexture*> cover_textures_;
     std::unordered_set<uint64_t, std::hash<uint64_t>> cover_failed_;
     std::mutex cover_mutex_;
+    std::atomic<bool> cover_cancelled_{false};
+    pthread_t cover_thread_{};
+    bool cover_thread_joinable_ = false;
     std::unordered_set<uint64_t> cover_fetching_;
     std::unordered_map<uint64_t, DecodedCoverRGBA> cover_decoded_ready_;
 
@@ -219,9 +230,14 @@ private:
     std::function<void()> on_disconnect_;
     std::function<void()> on_quit_game_;
     std::function<void(const SDL_Event&)> on_sdl_event_;
+    std::function<void(uint16_t, bool)> on_frame_upload_;
+    std::function<void(uint16_t, bool)> on_frame_result_;
     std::function<bool(DecodedFrameNV12&)> on_consume_frame_;
     std::function<bool(int)> on_wait_frame_;
     double late_latch_wait_ms_ = 0.0;
+    uint64_t presentation_window_ms_ = 0;
+    uint32_t presentation_count_ = 0;
+    double presentation_fps_ = 0.0;
     std::function<void()> on_guide_pulse_;
     std::function<void()> on_focus_lost_;
     std::function<void()> on_fast_input_;

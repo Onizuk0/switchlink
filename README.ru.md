@@ -160,7 +160,7 @@ sudo dkp-pacman -S switch-dev switch-deko3d switch-ffmpeg switch-sdl2 switch-sdl
 
 #### Команда сборки
 ```bash
-git clone https://github.com/ixenet/switchlink.git
+git clone --recurse-submodules https://github.com/ixenet/switchlink.git
 cd switchlink
 cmake -B build-switch -G Ninja -DCMAKE_TOOLCHAIN_FILE=/opt/devkitpro/cmake/Switch.cmake
 cmake --build build-switch

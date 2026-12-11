@@ -35,7 +35,7 @@ public:
     void clear_video_cache();
 
     bool begin_frame(uint8_t bg_r, uint8_t bg_g, uint8_t bg_b);
-    void draw_video(const DecodedFrameNV12& frame, int filter_mode, bool align_left = false);
+    bool draw_video(const DecodedFrameNV12& frame, int filter_mode, bool align_left = false);
     void draw_rect(float x, float y, float w, float h, uint8_t r, uint8_t g, uint8_t b, uint8_t a);
     void draw_texture(const DekoTexture* tex, float x, float y, float w, float h, uint8_t a = 255);
     void end_frame();
@@ -81,7 +81,7 @@ private:
         bool submitted = false;
         uint32_t quads = 0;
         uint32_t descriptors = 0;
-        AVFrame* pinned_video = nullptr;
+        AVFrame* pinned_video[2]{};
         std::vector<DkMemBlock> retired_mem;
         std::vector<AVBufferRef*> retired_bufs;
     };

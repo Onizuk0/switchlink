@@ -107,7 +107,7 @@ add("net_title_done", {"Network Benchmark Complete", "Результаты те�
 add("net_sustained_bw", {"Sustained Bitrate:", "Стабильный битрейт:", "Bitrate estable:", "Stabiler Durchsatz:", "Bitrate estável:", "稳定持续码率:", "安定ビットレート:", "안정 비트레이트:"});
 add("net_avg_peak_bw", {"Average / Peak:", "Средний / Пиковый:", "Promedio / Pico:", "Schnitt / Spitze:", "Médio / Pico:", "平均 / 峰值码率:", "平均 / ピーク:", "평균 / 최대:"});
 add("net_rtt_ping", {"Latency (Ping min/avg/max):", "Задержка (Ping мин/ср/макс):", "Latencia (Ping mín/med/máx):", "Latenz (Ping min/mittel/max):", "Latência (Ping mín/méd/máx):", "网络延迟 (最小/平均/最大):", "遅延 (Ping 最小/平均/最大):", "지연 시간 (최소/평균/최대):"});
-add("net_jitter_loss", {"Jitter / Packet Loss:", "Джиттер / Потери пакетов:", "Jitter / Pérdida:", "Jitter / Paketverlust:", "Jitter / Perda:", "网络抖动 / 丢包率:", "ジッター / ロス率:", "지터 / 패킷 손실:"});
+add("net_jitter_tcp", {"Jitter / TCP failures:", "Джиттер / Сбои TCP:", "Jitter / Fallos TCP:", "Jitter / TCP-Fehler:", "Jitter / Falhas TCP:", "抖动 / TCP 失败:", "ジッター / TCP 失敗:", "지터 / TCP 실패:"});
 add("net_data_transferred", {"Data Transferred / Packets:", "Принято данных / Пакетов:", "Datos recibidos / Paquetes:", "Datenmenge / Pakete:", "Dados recebidos / Pacotes:", "传输数据量 / 数据包:", "受信データ量 / パケット:", "수신 데이터 / 패킷 수:"});
 add("net_rec_handheld", {"Recommended (Handheld):", "Рекомендация (Портатив):", "Recomendado (Portátil):", "Empfehlung (Handheld):", "Recomendado (Portátil):", "掌机模式推荐:", "推奨設定 (携帯モード):", "추천 설정 (휴대 모드):"});
 add("net_rec_docked", {"Recommended (Docked):", "Рекомендация (Док-станция):", "Recomendado (Dock):", "Empfehlung (TV-Dock):", "Recomendado (Dock):", "底座模式推荐:", "推奨設定 (TVモード):", "추천 설정 (독 모드):"});

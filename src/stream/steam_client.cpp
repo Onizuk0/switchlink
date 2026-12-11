@@ -2,6 +2,7 @@
 #include "core/platform.hpp"
 #include "core/cover_loader.hpp"
 #include <arpa/inet.h>
+#include <cerrno>
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -268,14 +269,11 @@ void SteamClient::stop_decode_worker() {
     {
         std::lock_guard<std::mutex> lock(decode_mutex_);
         decode_running_ = false;
+        packet_queue_.clear();
     }
     decode_cv_.notify_all();
     if (decode_thread_.joinable()) {
         decode_thread_.join();
-    }
-    {
-        std::lock_guard<std::mutex> lock(decode_mutex_);
-        packet_queue_.clear();
     }
 }
 
@@ -300,13 +298,13 @@ void SteamClient::decode_worker_loop() {
 
         const uint64_t c1_t0 = armGetSystemTick();
         window_bytes_ += qitem.data.size();
-        if (session_ && qitem.frame_id != 0) {
+        if (session_) {
             IHS_SessionReportVideoFrameStageNow(session_, qitem.frame_id, IHS_VideoFrameStageDecodeBegin);
         }
 
         FrameInspection insp;
         const DecodeStatus dec_st = decoder_.decode(qitem.data.data(), qitem.data.size(), decoded, &insp);
-        if (session_ && qitem.frame_id != 0) {
+        if (session_) {
             IHS_SessionReportVideoFrameStageNow(session_, qitem.frame_id, IHS_VideoFrameStageDecodeEnd);
         }
         core1_busy_ticks_.fetch_add(armGetSystemTick() - c1_t0, std::memory_order_relaxed);
@@ -342,10 +340,13 @@ void SteamClient::decode_worker_loop() {
                     std::lock_guard<std::mutex> qlock(decode_mutex_);
                     q_depth = static_cast<uint32_t>(packet_queue_.size());
                 }
-                if (audio_dev_ != 0 && audio_freq_ > 0 && audio_channels_ > 0) {
-                    const uint32_t queued_bytes = SDL_GetQueuedAudioSize(audio_dev_);
-                    const uint32_t bytes_per_sec = static_cast<uint32_t>(audio_freq_ * audio_channels_ * 2);
-                    aud_ms = (queued_bytes * 1000u) / bytes_per_sec;
+                {
+                    std::lock_guard<std::mutex> lock(audio_mutex_);
+                    if (audio_dev_ != 0 && audio_freq_ > 0 && audio_channels_ > 0) {
+                        const uint32_t queued_bytes = SDL_GetQueuedAudioSize(audio_dev_);
+                        const uint32_t bytes_per_sec = static_cast<uint32_t>(audio_freq_ * audio_channels_ * 2);
+                        aud_ms = (queued_bytes * 1000u) / bytes_per_sec;
+                    }
                 }
                 u64 total_mem = 0, used_mem = 0;
                 svcGetInfo(&total_mem, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
@@ -367,12 +368,15 @@ void SteamClient::decode_worker_loop() {
             const WireCodec wc = decoded.wire_codec;
             decoded.steam_frame_id = qitem.frame_id;
 
+            bool replaced_frame = false;
             {
                 std::lock_guard<std::mutex> lock(frame_mutex_);
+                replaced_frame = has_new_frame_;
                 swap_frame_buffers(latest_frame_, decoded);
                 has_new_frame_ = true;
             }
             frame_cv_.notify_one();
+            if (replaced_frame) report_frame_result(decoded.steam_frame_id, false);
             decoded.release_hw_frame();
 
             if (update_telemetry) {
@@ -398,7 +402,7 @@ void SteamClient::decode_worker_loop() {
                 });
             }
         } else if (dec_st == DecodeStatus::Corrupt) {
-            if (session_ && qitem.frame_id != 0) {
+            if (session_) {
                 IHS_SessionReportVideoFrameComplete(session_, qitem.frame_id, IHS_VideoFrameResultDroppedDecodeCorrupt);
             }
             ++total_frames_dropped_;
@@ -415,6 +419,7 @@ void SteamClient::decode_worker_loop() {
 }
 
 void SteamClient::close_audio() {
+    std::lock_guard<std::mutex> lock(audio_mutex_);
     if (audio_dev_ != 0) {
         SDL_CloseAudioDevice(audio_dev_);
         audio_dev_ = 0;
@@ -427,6 +432,16 @@ void SteamClient::close_audio() {
 
 bool SteamClient::init_ihs_client() {
     stop();
+
+    requested_profile_ = config_.active_profile();
+    requested_codec_ = config_.codec;
+    requested_launch_mode_ = config_.launch_mode;
+    requested_host_ip_ = config_.selected_host_ip;
+    const SavedHost* selected = config_.find_saved_host(requested_host_ip_);
+    requested_host_id_ = selected ? selected->client_id : 0;
+    requested_fec_ = config_.fec_enabled;
+    requested_low_latency_video_ = config_.low_latency_video;
+    low_latency_audio_.store(config_.low_latency_audio);
 
     client_cfg_.deviceId = device_id_;
     client_cfg_.secretKey = secret_key_;
@@ -552,8 +567,6 @@ bool SteamClient::start_connect(uint64_t game_id) {
     net_test_stop_requested_.store(false);
     host_disconnected_.store(false);
     desktop_capture_failed_.store(false);
-    desktop_fallback_used_ = false;
-    video_started_ = false;
     pending_game_id_ = game_id;
     config_.sync_legacy_from_active();
     if (!init_ihs_client()) return false;
@@ -596,6 +609,7 @@ void SteamClient::stop() {
         logger_.info("Disconnecting active Steam session...");
         IHS_SessionDisconnect(session_);
         IHS_SessionThreadedJoin(session_);
+        stop_decode_worker();
         IHS_SessionDestroy(session_);
         session_ = nullptr;
     }
@@ -621,10 +635,30 @@ void SteamClient::stop() {
     {
         std::lock_guard<std::mutex> lock(frame_mutex_);
         has_new_frame_ = false;
+        latest_frame_.release_hw_frame();
     }
+    apply_config_updates();
+}
+
+void SteamClient::apply_config_updates() {
+    std::vector<std::function<bool(AppConfig&)>> updates;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        updates.swap(config_updates_);
+    }
+    bool changed = false;
+    for (auto& update : updates) changed = update(config_) || changed;
+    if (changed) config_.save(Platform::config_path());
+}
+
+void SteamClient::queue_config_update(std::function<bool(AppConfig&)> update) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    config_updates_.push_back(std::move(update));
 }
 
 void SteamClient::tick() {
+    apply_config_updates();
+    low_latency_audio_.store(config_.low_latency_audio);
     if (net_test_stop_requested_.exchange(false)) {
         net_test_mode_.store(false);
         stop();
@@ -659,17 +693,20 @@ void SteamClient::tick() {
             }
             IHS_HIDSDLTickSwitchRumble(session_);
             poll_fast_input();
-            if (!video_started_ && !net_test_mode_.load() &&
-                config_.launch_mode == StreamLaunchMode::Desktop && !desktop_fallback_used_) {
-                const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now() - session_connected_at_).count();
-                if (elapsed_ms >= 3500) {
-                    logger_.warn("Desktop capture unavailable on host (timeout waiting for StartVideoData); returning to menu");
-                    desktop_capture_failed_.store(true);
-                    host_disconnected_.store(true);
-                    stop();
-                    return;
-                }
+            bool capture_timed_out = false;
+            {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                capture_timed_out = !video_started_ && !net_test_mode_.load() &&
+                    requested_launch_mode_ == StreamLaunchMode::Desktop &&
+                    session_connected_at_ != std::chrono::steady_clock::time_point{} &&
+                    std::chrono::steady_clock::now() - session_connected_at_ >= std::chrono::milliseconds(3500);
+            }
+            if (capture_timed_out) {
+                logger_.warn("Desktop capture timed out waiting for usable video");
+                desktop_capture_failed_.store(true);
+                host_disconnected_.store(true);
+                stop();
+                return;
             }
         }
         return;
@@ -688,6 +725,7 @@ void SteamClient::tick() {
     if (session_) {
         IHS_SessionDisconnect(session_);
         IHS_SessionThreadedJoin(session_);
+        stop_decode_worker();
         IHS_SessionDestroy(session_);
         session_ = nullptr;
     }
@@ -696,6 +734,8 @@ void SteamClient::tick() {
         hid_provider_ = nullptr;
     }
 
+    video_started_ = false;
+    session_connected_at_ = {};
     session_ = IHS_SessionCreate(&client_cfg_, &info);
     if (session_ && net_test_mode_.load()) {
         net_test_host_target_kbps_.store(0);
@@ -908,25 +948,28 @@ bool SteamClient::wait_for_video_frame(int max_wait_ms) {
 }
 
 bool SteamClient::consume_video_frame(DecodedFrameNV12& out_frame) {
-    uint16_t fid = 0;
-    {
-        std::lock_guard<std::mutex> lock(frame_mutex_);
-        if (!has_new_frame_) return false;
-        swap_frame_buffers(out_frame, latest_frame_);
-        has_new_frame_ = false;
-        fid = out_frame.steam_frame_id;
-    }
-    if (session_ && fid != 0) {
-        IHS_SessionReportVideoFrameStageNow(session_, fid, IHS_VideoFrameStageUploadBegin);
-        IHS_SessionReportVideoFrameStageNow(session_, fid, IHS_VideoFrameStageUploadEnd);
-        IHS_SessionReportVideoFrameComplete(session_, fid, IHS_VideoFrameResultDisplayed);
-    }
+    std::lock_guard<std::mutex> lock(frame_mutex_);
+    if (!has_new_frame_) return false;
+    swap_frame_buffers(out_frame, latest_frame_);
+    has_new_frame_ = false;
     return true;
 }
 
+void SteamClient::report_frame_upload(uint16_t frame_id, bool complete) {
+    if (!session_) return;
+    IHS_SessionReportVideoFrameStageNow(session_, frame_id,
+        complete ? IHS_VideoFrameStageUploadEnd : IHS_VideoFrameStageUploadBegin);
+}
+
+void SteamClient::report_frame_result(uint16_t frame_id, bool submitted) {
+    if (!session_) return;
+    if (!submitted) ++total_frames_dropped_;
+    IHS_SessionReportVideoFrameComplete(session_, frame_id,
+        submitted ? IHS_VideoFrameResultDisplayed : IHS_VideoFrameResultDroppedLate);
+}
+
 void SteamClient::request_streaming(const IHS_HostInfo& host) {
-    config_.sync_legacy_from_active();
-    const StreamProfile& prof = config_.active_profile();
+    const StreamProfile& prof = requested_profile_;
 
     IHS_StreamingRequest req{};
     req.pin[0] = '\0';
@@ -936,7 +979,7 @@ void SteamClient::request_streaming(const IHS_HostInfo& host) {
     req.maxResolution.x = prof.width();
     req.maxResolution.y = prof.height();
     req.audioChannelCount = 2;
-    req.streamingInterface = (config_.launch_mode == StreamLaunchMode::Desktop && !desktop_fallback_used_)
+    req.streamingInterface = (requested_launch_mode_ == StreamLaunchMode::Desktop)
                              ? IHS_StreamInterfaceDesktop
                              : IHS_StreamInterfaceBigPicture;
     req.maxFps = net_test_mode_.load() ? 60 : prof.fps;
@@ -951,7 +994,7 @@ void SteamClient::request_streaming(const IHS_HostInfo& host) {
                  " (" + std::to_string(prof.width()) + "x" + std::to_string(prof.height()) +
                  "@" + std::to_string(prof.fps) + ", " +
                  std::to_string(prof.bitrate_kbps) + " kbps, mode=" +
-                 AppConfig::launch_mode_to_string(config_.launch_mode) + ")");
+                 AppConfig::launch_mode_to_string(requested_launch_mode_) + ")");
     IHS_ClientStreamingRequest(client_, &host, &req);
 }
 
@@ -971,28 +1014,29 @@ void SteamClient::on_discovered(IHS_Client* client, const IHS_HostInfo* host, vo
         sh.hostname = host->hostname;
         sh.ip = ip;
         sh.client_id = host->clientId;
-        const size_t prev_count = self->config_.saved_hosts.size();
-        self->config_.upsert_saved_host(sh);
-        if (self->config_.selected_host_ip.empty()) {
-            self->config_.selected_host_ip = ip;
-            self->config_.last_host_ip = ip;
+        if (self->connect_on_discover_ && !self->host_locked_ &&
+            (self->requested_host_ip_.empty() || self->requested_host_ip_ == ip ||
+             (self->requested_host_id_ != 0 && self->requested_host_id_ == host->clientId))) {
+            self->host_locked_ = true;
+            self->connect_on_discover_ = false;
+            self->current_host_ = *host;
+            self->session_host_ip_ = ip;
+            should_connect = true;
         }
-        if (self->config_.saved_hosts.size() != prev_count) {
-            self->logger_.info("Discovered Steam host in LAN: " + std::string(host->hostname) + " (" + ip + ")");
-            self->config_.save(Platform::config_path());
-        }
-
-        if (self->connect_on_discover_ && !self->host_locked_) {
-            const std::string& target_ip = self->config_.selected_host_ip;
-            if (target_ip.empty() || target_ip == ip || self->config_.saved_hosts.size() <= 1) {
-                self->host_locked_ = true;
-                self->connect_on_discover_ = false;
-                self->current_host_ = *host;
-                self->config_.selected_host_ip = ip;
-                self->config_.last_host_ip = ip;
-                should_connect = true;
+        self->config_updates_.push_back([sh = std::move(sh), should_connect](AppConfig& config) {
+            const SavedHost* previous = config.find_saved_host(sh.ip);
+            const SavedHost* selected = config.find_saved_host(config.selected_host_ip);
+            const bool same_selected_host = sh.client_id != 0 && selected && selected->client_id == sh.client_id;
+            bool changed = !previous || previous->hostname != sh.hostname || previous->client_id != sh.client_id;
+            if (changed) config.upsert_saved_host(sh);
+            if ((config.selected_host_ip.empty() || should_connect || same_selected_host) &&
+                config.selected_host_ip != sh.ip) {
+                config.selected_host_ip = sh.ip;
+                config.last_host_ip = sh.ip;
+                changed = true;
             }
-        }
+            return changed;
+        });
     }
 
     if (!should_connect) {
@@ -1036,8 +1080,10 @@ void SteamClient::on_auth_success(IHS_Client* client, const IHS_HostInfo* host, 
             sh.client_id = host->clientId;
             sh.paired = true;
             std::free(ip_str);
-            self->config_.upsert_saved_host(sh);
-            self->config_.save(Platform::config_path());
+            self->queue_config_update([sh = std::move(sh)](AppConfig& config) {
+                config.upsert_saved_host(sh);
+                return true;
+            });
         }
     }
 
@@ -1081,8 +1127,10 @@ void SteamClient::on_stream_success(IHS_Client* client, const IHS_HostInfo* host
             sh.client_id = host->clientId;
             sh.paired = true;
             std::free(ip_str);
-            self->config_.upsert_saved_host(sh);
-            self->config_.save(Platform::config_path());
+            self->queue_config_update([sh = std::move(sh)](AppConfig& config) {
+                config.upsert_saved_host(sh);
+                return true;
+            });
         }
     }
 
@@ -1138,18 +1186,17 @@ void SteamClient::on_stream_failed(IHS_Client* client, const IHS_HostInfo* host,
 
 void SteamClient::on_session_configuring(IHS_Session* /*session*/, IHS_SessionConfig* config, void* context) {
     auto* self = static_cast<SteamClient*>(context);
-    self->config_.sync_legacy_from_active();
-    const StreamProfile& prof = self->config_.active_profile();
+    const StreamProfile& prof = self->requested_profile_;
 
     config->enableAudio = true;
-    config->enableHevc = (self->config_.codec != CodecPreference::H264);
+    config->enableHevc = (self->requested_codec_ != CodecPreference::H264);
     config->maxBitrateKbps = self->net_test_mode_.load() ? 45000 : prof.bitrate_kbps;
     config->maxWidth = prof.width();
     config->maxHeight = prof.height();
     config->maxFps = prof.fps;
     config->quality = static_cast<int32_t>(prof.host_quality);
-    config->enableFec = self->config_.fec_enabled;
-    config->lowLatencyVideo = self->config_.low_latency_video;
+    config->enableFec = self->requested_fec_;
+    config->lowLatencyVideo = self->requested_low_latency_video_;
 
     self->logger_.info("Session configuring (" +
                        std::string(AppConfig::is_docked_now() ? "Docked" : "Handheld") +
@@ -1166,11 +1213,13 @@ void SteamClient::on_session_connected(IHS_Session* session, void* context) {
         self->telemetry_.modify([self](StreamStats& st) {
             st.status_text = self->i18n_.tr("net_title_running");
         });
-        self->start_net_test_worker(self->config_.selected_host_ip);
+        self->start_net_test_worker(self->session_host_ip_);
         return;
     }
-    self->video_started_ = false;
-    self->session_connected_at_ = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> lock(self->state_mutex_);
+        self->session_connected_at_ = std::chrono::steady_clock::now();
+    }
     IHS_SessionHIDNotifyDeviceChange(session);
     self->telemetry_.modify([self](StreamStats& st) {
         st.status_text = self->i18n_.tr("status_stream_wait");
@@ -1193,10 +1242,9 @@ int SteamClient::on_video_start(IHS_Session* /*session*/, const IHS_StreamVideoC
     auto* self = static_cast<SteamClient*>(context);
     if (!vcfg) return -1;
 
-    self->video_started_ = true;
     self->stop_decode_worker();
     if (self->net_test_mode_.load()) {
-        self->start_net_test_worker(self->config_.selected_host_ip);
+        self->start_net_test_worker(self->session_host_ip_);
         return 0;
     }
 
@@ -1216,14 +1264,18 @@ int SteamClient::on_video_start(IHS_Session* /*session*/, const IHS_StreamVideoC
 
     self->need_keyframe_.store(false);
     self->wait_for_keyframe_.store(false);
-    const int init_w = std::max(static_cast<int>(vcfg->width), self->config_.target_width());
-    const int init_h = std::max(static_cast<int>(vcfg->height), self->config_.target_height());
+    const int init_w = std::max(static_cast<int>(vcfg->width), self->requested_profile_.width());
+    const int init_h = std::max(static_cast<int>(vcfg->height), self->requested_profile_.height());
     if (!self->decoder_.init(codec, init_w, init_h,
                              vcfg->codecData, vcfg->codecDataLen)) {
         self->logger_.error("Failed to initialize VideoDecoder for " + codec_label);
         return -1;
     }
 
+    {
+        std::lock_guard<std::mutex> lock(self->state_mutex_);
+        self->video_started_ = true;
+    }
     self->rate_window_start_ = std::chrono::steady_clock::now();
     self->window_bytes_ = 0;
     self->window_frames_ = 0;
@@ -1244,7 +1296,7 @@ int SteamClient::on_video_start(IHS_Session* /*session*/, const IHS_StreamVideoC
     return 0;
 }
 
-IHS_StreamVideoSubmitResult SteamClient::on_video_submit(IHS_Session* /*session*/, IHS_Buffer* data,
+IHS_StreamVideoSubmitResult SteamClient::on_video_submit(IHS_Session* session, IHS_Buffer* data,
                                                          IHS_StreamVideoFrameFlag /*flags*/, void* context) {
     auto* self = static_cast<SteamClient*>(context);
     if (!data || data->size == 0) {
@@ -1265,11 +1317,14 @@ IHS_StreamVideoSubmitResult SteamClient::on_video_submit(IHS_Session* /*session*
 
     const uint64_t c1_sub_t0 = armGetSystemTick();
     const uint8_t* ptr = IHS_BufferPointer(data);
+    const uint16_t fid = IHS_SessionLastVideoFrameId(session);
     const bool waiting_kf = self->wait_for_keyframe_.load();
     bool is_kf = false;
     if (waiting_kf) {
         is_kf = NalInspector::inspect_annexb(ptr, data->size).is_keyframe;
         if (!is_kf) {
+            ++self->total_frames_dropped_;
+            IHS_SessionReportVideoFrameComplete(session, fid, IHS_VideoFrameResultDroppedReset);
             if (self->need_keyframe_.exchange(false)) {
                 return IHS_StreamVideoSubmitReportLost;
             }
@@ -1278,19 +1333,23 @@ IHS_StreamVideoSubmitResult SteamClient::on_video_submit(IHS_Session* /*session*
         self->wait_for_keyframe_.store(false);
     }
 
-    const uint16_t fid = self->session_ ? IHS_SessionLastVideoFrameId(self->session_) : 0;
     QueuedVideoPacket qpkt{fid, std::vector<uint8_t>(ptr, ptr + data->size)};
     bool overflow_lost = false;
     {
         std::lock_guard<std::mutex> lock(self->decode_mutex_);
         if (!self->decode_running_) return IHS_StreamVideoSubmitOK;
-        const size_t max_q = self->config_.low_latency_video ? 3u : kMaxQueuedPackets;
+        const size_t max_q = self->requested_low_latency_video_ ? 3u : kMaxQueuedPackets;
         if (self->packet_queue_.size() >= max_q) {
             if (!is_kf) is_kf = NalInspector::inspect_annexb(qpkt.data.data(), qpkt.data.size()).is_keyframe;
             self->total_frames_dropped_ += self->packet_queue_.size();
+            for (const auto& packet : self->packet_queue_) {
+                IHS_SessionReportVideoFrameComplete(session, packet.frame_id, IHS_VideoFrameResultDroppedDecodeSlow);
+            }
             self->packet_queue_.clear();
             if (!is_kf) {
                 self->wait_for_keyframe_.store(true);
+                ++self->total_frames_dropped_;
+                IHS_SessionReportVideoFrameComplete(session, fid, IHS_VideoFrameResultDroppedDecodeSlow);
                 overflow_lost = true;
             } else {
                 self->packet_queue_.push_back(std::move(qpkt));
@@ -1323,6 +1382,7 @@ int SteamClient::on_audio_start(IHS_Session* /*session*/, const IHS_StreamAudioC
         return 0;
     }
 
+    std::lock_guard<std::mutex> lock(self->audio_mutex_);
     self->audio_freq_ = acfg->frequency > 0 ? static_cast<int>(acfg->frequency) : 48000;
     self->audio_channels_ = acfg->channels > 0 ? static_cast<int>(acfg->channels) : 2;
 
@@ -1366,7 +1426,7 @@ int SteamClient::on_audio_submit(IHS_Session* /*session*/, IHS_Buffer* data, voi
         0
     );
     if (samples > 0) {
-        const uint32_t cap_ms = self->config_.low_latency_audio ? 65u : 125u;
+        const uint32_t cap_ms = self->low_latency_audio_.load() ? 65u : 125u;
         const Uint32 max_queued_bytes = static_cast<Uint32>((self->audio_freq_ * self->audio_channels_ * sizeof(int16_t) * cap_ms) / 1000u);
         if (SDL_GetQueuedAudioSize(self->audio_dev_) < max_queued_bytes) {
             SDL_QueueAudio(self->audio_dev_, pcm, static_cast<Uint32>(samples * self->audio_channels_ * sizeof(int16_t)));
@@ -1388,8 +1448,10 @@ void SteamClient::on_activity_changed(IHS_Session* /*session*/, uint64_t game_id
     if (title.empty() || title == "Steam Big Picture") return;
 
     self->logger_.info("Steam activity changed: gameId=" + std::to_string(game_id) + " title=\"" + title + "\"");
-    self->config_.upsert_recent_game(game_id, title, self->current_host_.clientId);
-    self->config_.save(Platform::config_path());
+    self->queue_config_update([game_id, title, host_id = self->current_host_.clientId](AppConfig& config) {
+        config.upsert_recent_game(game_id, title, host_id);
+        return true;
+    });
 
 }
 
@@ -1424,8 +1486,11 @@ void SteamClient::net_test_worker_loop(std::string host_ip) {
         if (ip.empty()) return -1.0;
         int fd = socket(AF_INET, SOCK_STREAM, 0);
         if (fd < 0) return -1.0;
-        int flags = fcntl(fd, F_GETFL, 0);
-        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        const int flags = fcntl(fd, F_GETFL, 0);
+        if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0 || fd >= FD_SETSIZE) {
+            close(fd);
+            return -1.0;
+        }
 
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
@@ -1437,12 +1502,15 @@ void SteamClient::net_test_worker_loop(std::string host_ip) {
 
         const auto t0 = std::chrono::steady_clock::now();
         int rc = connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
-        if (rc != 0) {
+        if (rc < 0 && errno == EINPROGRESS) {
             fd_set wfds;
             FD_ZERO(&wfds);
             FD_SET(fd, &wfds);
             timeval tv{0, 200000}; // 200ms timeout
-            rc = (select(fd + 1, nullptr, &wfds, nullptr, &tv) > 0) ? 0 : -1;
+            int error = 0;
+            socklen_t error_len = sizeof(error);
+            rc = select(fd + 1, nullptr, &wfds, nullptr, &tv) > 0 &&
+                 getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &error_len) == 0 && error == 0 ? 0 : -1;
         }
         const auto t1 = std::chrono::steady_clock::now();
         close(fd);
@@ -1469,7 +1537,7 @@ void SteamClient::net_test_worker_loop(std::string host_ip) {
         const auto step_t0 = std::chrono::steady_clock::now();
         if (tick_100ms % 3 == 1 && overload_streak == 0) {
             const double rtt = measure_tcp_rtt_ms(host_ip);
-            if (rtt > 0.1 && rtt < 200.0) {
+            if (rtt >= 0.0) {
                 ping_min = std::min(ping_min, rtt);
                 ping_max = std::max(ping_max, rtt);
                 ping_sum += rtt;
@@ -1546,7 +1614,7 @@ void SteamClient::net_test_worker_loop(std::string host_ip) {
 
             const uint64_t tot_bytes = net_test_total_bytes_.load(std::memory_order_relaxed);
             const uint64_t tot_pkts = net_test_packets_.load(std::memory_order_relaxed);
-            const double loss_pct = (ping_count + ping_misses > 0)
+            const double tcp_probe_failure_pct = (ping_count + ping_misses > 0)
                 ? (static_cast<double>(ping_misses) * 100.0 / static_cast<double>(ping_count + ping_misses))
                 : 0.0;
 
@@ -1570,8 +1638,8 @@ void SteamClient::net_test_worker_loop(std::string host_ip) {
                 }
                 nt.total_mb = static_cast<double>(tot_bytes) / (1024.0 * 1024.0);
                 nt.packets_received = tot_pkts;
-                nt.packets_lost = ping_misses;
-                nt.loss_pct = loss_pct;
+                nt.tcp_probe_failures = ping_misses;
+                nt.tcp_probe_failure_pct = tcp_probe_failure_pct;
             });
             if (overload_streak >= 3 && b_idx >= 9) {
                 logger_.info("NetTest reached Wi-Fi ceiling (best clean=" + std::to_string(best_clean_mbps).substr(0, 5) + " Mbps), finishing early");
@@ -1581,10 +1649,11 @@ void SteamClient::net_test_worker_loop(std::string host_ip) {
     }
 
     if (net_test_running_.load()) {
-        telemetry_.modify_net_test([this](NetTestStats& nt) {
+        telemetry_.modify_net_test([this, test_start](NetTestStats& nt) {
             nt.active = false;
             nt.finished = true;
-            nt.elapsed_sec = nt.duration_sec;
+            nt.elapsed_sec = std::min(nt.duration_sec, std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - test_start).count());
 
             const double s_mbps = nt.sustained_mbps;
             const int safe_kbps = std::clamp(static_cast<int>((s_mbps * 0.82) + 0.5) * 1000, 4000, 45000);

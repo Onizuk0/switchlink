@@ -7,9 +7,11 @@
 #include <portabledeviceapi.h>
 #include <portabledevice.h>
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <cwctype>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -121,21 +123,27 @@ inline bool get_obj_info(IPortableDeviceProperties* props, const std::wstring& i
     return true;
 }
 
-inline std::vector<ObjInfo> list_children(IPortableDeviceContent* content, IPortableDeviceProperties* props, const std::wstring& parent) {
+inline std::vector<ObjInfo> list_children(IPortableDeviceContent* content, IPortableDeviceProperties* props,
+                                         const std::wstring& parent, bool* complete = nullptr) {
     std::vector<ObjInfo> res;
+    if (complete) *complete = false;
     IEnumPortableDeviceObjectIDs* en = nullptr;
     if (FAILED(content->EnumObjects(0, parent.c_str(), nullptr, &en)) || !en) return res;
     LPWSTR ids[32]{};
     DWORD fetched = 0;
-    while (SUCCEEDED(en->Next(32, ids, &fetched)) && fetched > 0) {
+    HRESULT status;
+    bool all_properties_read = true;
+    while (SUCCEEDED(status = en->Next(32, ids, &fetched)) && fetched > 0) {
         for (DWORD i = 0; i < fetched; ++i) {
             ObjInfo oi;
             if (get_obj_info(props, ids[i], oi)) res.push_back(std::move(oi));
+            else all_properties_read = false;
             CoTaskMemFree(ids[i]);
         }
         fetched = 0;
     }
     en->Release();
+    if (complete) *complete = SUCCEEDED(status) && all_properties_read;
     return res;
 }
 
@@ -219,14 +227,15 @@ inline Target probe_mtp(const std::wstring& dev_id) {
     return t;
 }
 
-inline void delete_wpd_obj(IPortableDeviceContent* content, const std::wstring& id) {
+inline bool delete_wpd_obj(IPortableDeviceContent* content, const std::wstring& id) {
     IPortableDevicePropVariantCollection* coll = nullptr;
     if (FAILED(CoCreateInstance(CLSID_PortableDevicePropVariantCollection, nullptr, CLSCTX_INPROC_SERVER,
-                                IID_IPortableDevicePropVariantCollection, reinterpret_cast<void**>(&coll))) || !coll) return;
+                                IID_IPortableDevicePropVariantCollection, reinterpret_cast<void**>(&coll))) || !coll) return false;
     PROPVARIANT pv{}; pv.vt = VT_LPWSTR; pv.pwszVal = const_cast<LPWSTR>(id.c_str());
-    coll->Add(&pv);
-    content->Delete(PORTABLE_DEVICE_DELETE_NO_RECURSION, coll, nullptr);
+    const bool deleted = SUCCEEDED(coll->Add(&pv)) &&
+                         content->Delete(PORTABLE_DEVICE_DELETE_NO_RECURSION, coll, nullptr) == S_OK;
     coll->Release();
+    return deleted;
 }
 
 inline void delete_wpd_recursive(IPortableDeviceContent* content, IPortableDeviceProperties* props, const std::wstring& id, bool folder) {
@@ -272,15 +281,45 @@ inline bool exists_install(const Target& t) {
     return found;
 }
 
+inline bool verify_nro(IPortableDeviceContent* content, const ObjInfo& object,
+                       const unsigned char* data, size_t size) {
+    IPortableDeviceResources* resources = nullptr;
+    if (FAILED(content->Transfer(&resources)) || !resources) return false;
+    IStream* stream = nullptr;
+    DWORD optimal = 0;
+    const HRESULT opened = resources->GetStream(object.id.c_str(), WPD_RESOURCE_DEFAULT, STGM_READ, &optimal, &stream);
+    resources->Release();
+    if (FAILED(opened) || !stream) return false;
+
+    std::array<unsigned char, 65536> buffer;
+    size_t offset = 0;
+    bool matches = true;
+    while (offset < size) {
+        const ULONG chunk = static_cast<ULONG>(std::min(buffer.size(), size - offset));
+        ULONG read = 0;
+        if (FAILED(stream->Read(buffer.data(), chunk, &read)) || read == 0 || read > chunk ||
+            std::memcmp(buffer.data(), data + offset, read) != 0) {
+            matches = false;
+            break;
+        }
+        offset += read;
+    }
+    stream->Release();
+    return matches;
+}
+
 inline bool install_nro(const Target& t, const unsigned char* data, size_t size, bool clean, std::wstring& err) {
     if (!t.is_mtp) {
         if (!dir_exists(t.fs_root)) { err = L"Switch SD card disconnected."; return false; }
         std::wstring sw_dir = t.fs_root + L"switch", app_dir = sw_dir + L"\\switchlink";
-        if (clean && dir_exists(app_dir)) delete_dir_fs(app_dir);
         CreateDirectoryW(sw_dir.c_str(), nullptr);
         CreateDirectoryW(app_dir.c_str(), nullptr);
         std::wstring dst = app_dir + L"\\switchlink.nro";
-        HANDLE h = CreateFileW(dst.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (!DeleteFileW(dst.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND) {
+            err = L"Could not remove the previous switchlink.nro from the SD card.";
+            return false;
+        }
+        HANDLE h = CreateFileW(dst.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h == INVALID_HANDLE_VALUE) { err = L"Failed to create switchlink.nro on SD card."; return false; }
         size_t off = 0; bool ok = true;
         while (off < size) {
@@ -289,8 +328,20 @@ inline bool install_nro(const Target& t, const unsigned char* data, size_t size,
             off += wr;
         }
         if (ok) ok = (FlushFileBuffers(h) != 0);
-        CloseHandle(h);
-        if (!ok) { err = L"Write failed (SD card disconnected or read-only)."; return false; }
+        if (!CloseHandle(h)) ok = false;
+        if (!ok) {
+            DeleteFileW(dst.c_str());
+            err = L"Could not complete the update on the SD card.";
+            return false;
+        }
+        if (clean) {
+            namespace fs = std::filesystem;
+            std::error_code ec;
+            for (fs::directory_iterator it(app_dir, ec), end; !ec && it != end; it.increment(ec)) {
+                if (!ieq(it->path().filename().wstring(), L"switchlink.nro")) fs::remove_all(it->path(), ec);
+            }
+            if (ec) { err = L"SwitchLink installed, but old data could not be removed."; return false; }
+        }
         return true;
     }
 
@@ -301,44 +352,66 @@ inline bool install_nro(const Target& t, const unsigned char* data, size_t size,
     if (SUCCEEDED(dev->Content(&content)) && content && SUCCEEDED(content->Properties(&props)) && props) {
         std::wstring sid, sn;
         if (find_sd_storage(content, props, sid, sn)) {
-            ObjInfo sw, sl, old;
-            std::wstring sw_id = find_child(content, props, sid, L"switch", true, sw) ? sw.id : create_wpd_folder(content, sid, L"switch");
+            ObjInfo sw, sl;
+            const std::wstring sw_id = find_child(content, props, sid, L"switch", true, sw)
+                ? sw.id : create_wpd_folder(content, sid, L"switch");
             std::wstring sl_id;
             if (!sw_id.empty()) {
-                if (find_child(content, props, sw_id, L"switchlink", true, sl)) {
-                    if (clean) delete_wpd_recursive(content, props, sl.id, true);
-                    else sl_id = sl.id;
-                }
-                if (sl_id.empty()) sl_id = create_wpd_folder(content, sw_id, L"switchlink");
+                sl_id = find_child(content, props, sw_id, L"switchlink", true, sl)
+                    ? sl.id : create_wpd_folder(content, sw_id, L"switchlink");
             }
             if (!sl_id.empty()) {
-                if (find_child(content, props, sl_id, L"switchlink.nro", false, old)) delete_wpd_obj(content, old.id);
-                IPortableDeviceValues* vals = nullptr;
-                if (SUCCEEDED(CoCreateInstance(CLSID_PortableDeviceValues, nullptr, CLSCTX_INPROC_SERVER,
-                                               IID_IPortableDeviceValues, reinterpret_cast<void**>(&vals))) && vals) {
-                    vals->SetStringValue(WPD_OBJECT_PARENT_ID, sl_id.c_str());
-                    vals->SetStringValue(WPD_OBJECT_NAME, L"switchlink.nro");
-                    vals->SetStringValue(WPD_OBJECT_ORIGINAL_FILE_NAME, L"switchlink.nro");
-                    vals->SetGuidValue(WPD_OBJECT_CONTENT_TYPE, WPD_CONTENT_TYPE_GENERIC_FILE);
-                    vals->SetUnsignedLargeIntegerValue(WPD_OBJECT_SIZE, static_cast<ULONGLONG>(size));
-                    IStream* st = nullptr; DWORD opt = 262144;
-                    if (SUCCEEDED(content->CreateObjectWithPropertiesAndData(vals, &st, &opt, nullptr)) && st) {
-                        if (opt == 0 || opt > 262144) opt = 262144;
-                        size_t off = 0; bool wr_ok = true;
-                        while (off < size) {
-                            ULONG chunk = static_cast<ULONG>(std::min<size_t>(opt, size - off)), wr = 0;
-                            if (FAILED(st->Write(data + off, chunk, &wr)) || wr != chunk) { wr_ok = false; break; }
-                            off += wr;
-                        }
-                        if (wr_ok && SUCCEEDED(st->Commit(STGC_DEFAULT))) {
-                            st->Release(); st = nullptr;
-                            ObjInfo chk;
-                            if (find_child(content, props, sl_id, L"switchlink.nro", false, chk) &&
-                                (chk.size == 0 || chk.size == size)) ok = true;
-                        }
-                        if (st) st->Release();
+                constexpr wchar_t name[] = L"switchlink.nro";
+                auto upload = [&]() {
+                    IPortableDeviceValues* values = nullptr;
+                    if (FAILED(CoCreateInstance(CLSID_PortableDeviceValues, nullptr, CLSCTX_INPROC_SERVER,
+                                                IID_IPortableDeviceValues, reinterpret_cast<void**>(&values))) || !values) {
+                        return false;
                     }
-                    vals->Release();
+                    values->SetStringValue(WPD_OBJECT_PARENT_ID, sl_id.c_str());
+                    values->SetStringValue(WPD_OBJECT_NAME, name);
+                    values->SetStringValue(WPD_OBJECT_ORIGINAL_FILE_NAME, name);
+                    values->SetGuidValue(WPD_OBJECT_CONTENT_TYPE, WPD_CONTENT_TYPE_GENERIC_FILE);
+                    values->SetUnsignedLargeIntegerValue(WPD_OBJECT_SIZE, static_cast<ULONGLONG>(size));
+                    IStream* stream = nullptr;
+                    DWORD optimal = 262144;
+                    const HRESULT create = content->CreateObjectWithPropertiesAndData(values, &stream, &optimal, nullptr);
+                    values->Release();
+                    if (FAILED(create) || !stream) return false;
+                    if (optimal == 0 || optimal > 262144) optimal = 262144;
+                    size_t offset = 0;
+                    while (offset < size) {
+                        const ULONG chunk = static_cast<ULONG>(std::min<size_t>(optimal, size - offset));
+                        ULONG written = 0;
+                        if (FAILED(stream->Write(data + offset, chunk, &written)) || written != chunk) break;
+                        offset += written;
+                    }
+                    const bool committed = offset == size && SUCCEEDED(stream->Commit(STGC_DEFAULT));
+                    stream->Release();
+                    return committed;
+                };
+                bool removed = false;
+                for (const auto& object : list_children(content, props, sl_id, &removed)) {
+                    if (removed && !object.is_folder &&
+                        (ieq(object.name, name) || ieq(object.name, L"switchlink.nro.incoming") ||
+                         ieq(object.name, L"switchlink.nro.previous"))) {
+                        removed = delete_wpd_obj(content, object.id);
+                    }
+                }
+                ObjInfo installed;
+                if (!removed) {
+                    err = L"Could not remove the previous SwitchLink file over MTP.";
+                } else if (!upload()) {
+                    err = L"Could not transfer switchlink.nro over MTP.";
+                } else {
+                    ok = find_child(content, props, sl_id, name, false, installed) &&
+                         installed.size == size && verify_nro(content, installed, data, size);
+                    if (!ok) err = L"The SwitchLink file on the Switch did not pass verification. Retry the install.";
+                }
+                if (ok && clean) {
+                    for (const auto& object : list_children(content, props, sl_id)) {
+                        if (object.id != installed.id) delete_wpd_recursive(content, props, object.id, object.is_folder);
+                    }
                 }
             }
         } else { err = L"Switch SD Card storage not found over MTP."; }
@@ -346,7 +419,7 @@ inline bool install_nro(const Target& t, const unsigned char* data, size_t size,
     if (props) props->Release();
     if (content) content->Release();
     dev->Close(); dev->Release();
-    if (!ok && err.empty()) err = L"MTP transfer failed or Switch disconnected.";
+    if (!ok && err.empty()) err = L"MTP update failed. Reconnect the Switch or update using the SD card directly.";
     return ok;
 }
 

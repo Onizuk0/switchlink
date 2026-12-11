@@ -33,7 +33,7 @@ size_t curl_write_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
     return bytes;
 }
 
-bool download_https_url(const std::string& url, CurlBuf& out) {
+bool download_https_url(const std::string& url, CurlBuf& out, const std::atomic<bool>& cancelled) {
     static bool curl_inited = false;
     if (!curl_inited) { curl_global_init(CURL_GLOBAL_DEFAULT); curl_inited = true; }
     CURL* c = curl_easy_init();
@@ -47,6 +47,12 @@ bool download_https_url(const std::string& url, CurlBuf& out) {
     curl_easy_setopt(c, CURLOPT_USERAGENT, "SwitchLink/1.0");
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, curl_write_cb);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &out);
+    curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(c, CURLOPT_XFERINFODATA, &cancelled);
+    curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION,
+        +[](void* userdata, curl_off_t, curl_off_t, curl_off_t, curl_off_t) -> int {
+            return static_cast<const std::atomic<bool>*>(userdata)->load() ? 1 : 0;
+        });
     const CURLcode rc = curl_easy_perform(c);
     long http_code = 0;
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &http_code);
@@ -66,7 +72,7 @@ std::string CoverLoader::cover_cache_path(uint64_t game_id) {
     return (std::filesystem::path(Platform::data_dir()) / "covers" / (std::to_string(app_id) + "_hd.jpg")).string();
 }
 
-bool CoverLoader::ensure_cover_cached(uint64_t game_id) {
+bool CoverLoader::ensure_cover_cached(uint64_t game_id, const std::atomic<bool>& cancelled) {
     const uint32_t app_id = static_cast<uint32_t>(game_id & 0xFFFFFFFFULL);
     if (app_id == 0 || app_id > 0xFFFFFFu) return false;
     const std::string path = cover_cache_path(app_id);
@@ -83,8 +89,9 @@ bool CoverLoader::ensure_cover_cached(uint64_t game_id) {
     };
     bool ok = false;
     for (const auto& u : urls) {
+        if (cancelled.load()) break;
         std::free(buf.data); buf = CurlBuf{};
-        if (download_https_url(u, buf)) { ok = true; break; }
+        if (download_https_url(u, buf, cancelled)) { ok = true; break; }
     }
     if (ok) {
         if (FILE* f = std::fopen(path.c_str(), "wb")) {

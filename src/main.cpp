@@ -103,6 +103,12 @@ int main(int argc, char* argv[]) {
     ui.set_frame_waiter([&](int ms) {
         return steam_client.wait_for_video_frame(ms);
     });
+    ui.set_frame_upload([&](uint16_t id, bool complete) {
+        steam_client.report_frame_upload(id, complete);
+    });
+    ui.set_frame_result([&](uint16_t id, bool submitted) {
+        steam_client.report_frame_result(id, submitted);
+    });
     ui.set_frame_consumer([&](DecodedFrameNV12& out) {
         return steam_client.consume_video_frame(out);
     });

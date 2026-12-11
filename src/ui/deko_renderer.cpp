@@ -220,9 +220,7 @@ void DekoRenderer::release_import_group_idle() {
         dkQueueWaitIdle(queue_);
     }
     for (uint32_t i = 0; i < kBatches; ++i) {
-        if (batches_[i].pinned_video) {
-            av_frame_free(&batches_[i].pinned_video);
-        }
+        for (auto*& frame : batches_[i].pinned_video) av_frame_free(&frame);
     }
     for (auto& e : imported_maps_) {
         if (e.mem) dkMemBlockDestroy(e.mem);
@@ -246,7 +244,7 @@ void DekoRenderer::shutdown() {
     release_import_group_idle();
     for (uint32_t i = 0; i < kBatches; ++i) {
         Batch& b = batches_[i];
-        if (b.pinned_video) av_frame_free(&b.pinned_video);
+        for (auto*& frame : b.pinned_video) av_frame_free(&frame);
         for (DkMemBlock m : b.retired_mem) {
             if (m) dkMemBlockDestroy(m);
         }
@@ -297,8 +295,8 @@ bool DekoRenderer::begin_frame(uint8_t bg_r, uint8_t bg_g, uint8_t bg_b) {
             }
         }
     }
-    if (b.pinned_video) {
-        av_frame_unref(b.pinned_video);
+    for (auto* frame : b.pinned_video) {
+        if (frame) av_frame_unref(frame);
     }
     for (DkMemBlock m : b.retired_mem) {
         if (m) dkMemBlockDestroy(m);
@@ -444,14 +442,14 @@ bool DekoRenderer::fill_yuv_params(const AVFrame* f, ShaderParams& p, uint32_t p
     return true;
 }
 
-void DekoRenderer::draw_video(const DecodedFrameNV12& frame, int filter_mode, bool align_left) {
+bool DekoRenderer::draw_video(const DecodedFrameNV12& frame, int filter_mode, bool align_left) {
     if (!recording_ || !frame.hw_frame || frame.width <= 0 || frame.height <= 0) {
-        return;
+        return false;
     }
     const AVFrame* f = frame.hw_frame;
     NvSurfaceDesc surface;
     if (!describe_nvtegra_surface(f, surface)) {
-        return;
+        return false;
     }
 
     if (import_frames_data_ != nullptr && import_frames_data_ != surface.frames_ref->data) {
@@ -470,7 +468,7 @@ void DekoRenderer::draw_video(const DecodedFrameNV12& frame, int filter_mode, bo
     }
     if (!import_frames_ref_) {
         import_frames_ref_ = av_buffer_ref(surface.frames_ref);
-        if (!import_frames_ref_) return;
+        if (!import_frames_ref_) return false;
         import_frames_data_ = surface.frames_ref->data;
     }
 
@@ -488,22 +486,22 @@ void DekoRenderer::draw_video(const DecodedFrameNV12& frame, int filter_mode, bo
 
     if (!mapped) {
         if (imported_maps_.size() >= 32) {
-            return;
+            return false;
         }
         DkImageLayout layouts[2];
         if (!make_nvtegra_layout(device_, surface, 0, layouts[0]) ||
             !make_nvtegra_layout(device_, surface, 1, layouts[1])) {
-            return;
+            return false;
         }
         AVBufferRef* backing = av_buffer_ref(surface.map_ref);
-        if (!backing) return;
+        if (!backing) return false;
         DkMemBlock block = alloc_mem(
             static_cast<uint32_t>(surface.size),
             DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image,
             surface.base);
         if (!block) {
             av_buffer_unref(&backing);
-            return;
+            return false;
         }
         ImportedMap entry{};
         entry.map_data = surface.map_ref->data;
@@ -532,15 +530,11 @@ void DekoRenderer::draw_video(const DecodedFrameNV12& frame, int filter_mode, bo
     }
 
     Batch& b = batches_[batch_idx_];
-    if (!b.pinned_video) {
-        b.pinned_video = av_frame_alloc();
-    }
-    if (b.pinned_video) {
-        av_frame_unref(b.pinned_video);
-        if (av_frame_ref(b.pinned_video, f) < 0) {
-            return;
-        }
-    }
+    auto*& pinned = b.pinned_video[align_left ? 1 : 0];
+    if (!pinned) pinned = av_frame_alloc();
+    if (!pinned) return false;
+    av_frame_unref(pinned);
+    if (av_frame_ref(pinned, f) < 0) return false;
 
     int dst_w = static_cast<int>(kLogicalW);
     int dst_h = (f->height * static_cast<int>(kLogicalW)) / f->width;
@@ -558,7 +552,7 @@ void DekoRenderer::draw_video(const DecodedFrameNV12& frame, int filter_mode, bo
     fill_yuv_params(f, p, surface.pitch, surface.storage_h, filter_mode);
 
     dkCmdBufBarrier(b.cmdbuf, DkBarrier_Full, DkInvalidateFlags_L2Cache | DkInvalidateFlags_Image);
-    draw_quad(p, &mapped->planes[0], &mapped->planes[1], false);
+    return draw_quad(p, &mapped->planes[0], &mapped->planes[1], false);
 }
 
 void DekoRenderer::draw_rect(float x, float y, float w, float h, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {

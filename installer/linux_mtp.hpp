@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <memory>
 #include <string>
 
 namespace sl_mtp {
@@ -129,44 +130,104 @@ inline bool exists_install(int bus, int devnum) {
     return found;
 }
 
+inline bool verify_nro(LIBMTP_mtpdevice_t* dev, uint32_t id, const unsigned char* data, size_t size) {
+    struct Verification {
+        const unsigned char* data;
+        size_t remaining;
+    } verification{data, size};
+    auto compare = [](void*, void* context, uint32_t length, unsigned char* bytes, uint32_t* consumed) -> uint16_t {
+        auto& check = *static_cast<Verification*>(context);
+        *consumed = 0;
+        if (length > check.remaining || std::memcmp(bytes, check.data, length) != 0) {
+            return LIBMTP_HANDLER_RETURN_ERROR;
+        }
+        check.data += length;
+        check.remaining -= length;
+        *consumed = length;
+        return LIBMTP_HANDLER_RETURN_OK;
+    };
+    return LIBMTP_Get_File_To_Handler(dev, id, compare, &verification, nullptr, nullptr) == 0 &&
+           verification.remaining == 0;
+}
+
 inline bool install_nro(int bus, int devnum, const unsigned char* data, size_t size, bool clean, std::string& err) {
-    std::filesystem::path tmp = "/tmp/switchlink_payload_" + std::to_string(getpid()) + ".nro";
-    {
-        std::ofstream tf(tmp, std::ios::binary | std::ios::trunc);
-        tf.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(size));
-        if (!tf.good()) { err = "Failed to prepare temporary NRO payload."; return false; }
+    auto close_payload = [](FILE* file) { std::fclose(file); };
+    std::unique_ptr<FILE, decltype(close_payload)> payload(std::tmpfile(), close_payload);
+    if (!payload || std::fwrite(data, 1, size, payload.get()) != size || std::fflush(payload.get()) != 0 ||
+        lseek(fileno(payload.get()), 0, SEEK_SET) < 0) {
+        err = "Failed to prepare temporary NRO payload.";
+        return false;
     }
     std::lock_guard<std::mutex> lk(g_mtx);
     LIBMTP_mtpdevice_t* dev = open_switch(bus, devnum);
-    if (!dev) { std::error_code ec; std::filesystem::remove(tmp, ec); err = "Switch disconnected / MTP busy."; return false; }
+    if (!dev) { err = "Switch disconnected / MTP busy."; return false; }
     uint32_t sid = 0; std::string sn;
     if (!find_sd_storage(dev, sid, sn)) {
-        LIBMTP_Release_Device(dev); std::error_code ec; std::filesystem::remove(tmp, ec);
-        err = "Switch SD Card storage not found over MTP."; return false;
+        LIBMTP_Release_Device(dev);
+        err = "Switch SD Card storage not found over MTP.";
+        return false;
     }
     uint32_t sw = find_child(dev, sid, LIBMTP_FILES_AND_FOLDERS_ROOT, "switch", true);
     if (!sw) { char n[] = "switch"; sw = LIBMTP_Create_Folder(dev, n, LIBMTP_FILES_AND_FOLDERS_ROOT, sid); }
     uint32_t sl = sw ? find_child(dev, sid, sw, "switchlink", true) : 0;
-    if (clean && sl) { delete_recursive(dev, sid, sl, true); sl = 0; }
     if (sw && !sl) { char n[] = "switchlink"; sl = LIBMTP_Create_Folder(dev, n, sw, sid); }
     bool ok = false;
     if (sl) {
-        uint32_t old = find_child(dev, sid, sl, "switchlink.nro", false);
-        if (old) LIBMTP_Delete_Object(dev, old);
-        LIBMTP_file_t* mf = LIBMTP_new_file_t();
-        mf->filename = strdup("switchlink.nro");
-        mf->filesize = size;
-        mf->filetype = LIBMTP_FILETYPE_UNKNOWN;
-        mf->parent_id = sl;
-        mf->storage_id = sid;
-        int rc = LIBMTP_Send_File_From_File(dev, tmp.c_str(), mf, nullptr, nullptr);
-        LIBMTP_destroy_file_t(mf);
-        uint64_t rsz = 0;
-        if (rc == 0 && find_child(dev, sid, sl, "switchlink.nro", false, &rsz) && rsz == size) ok = true;
+        constexpr char name[] = "switchlink.nro";
+        auto upload = [&]() {
+            LIBMTP_file_t* mf = LIBMTP_new_file_t();
+            if (!mf) return false;
+            mf->filename = strdup(name);
+            mf->filesize = size;
+            mf->filetype = LIBMTP_FILETYPE_UNKNOWN;
+            mf->parent_id = sl;
+            mf->storage_id = sid;
+            const int rc = mf->filename ? LIBMTP_Send_File_From_File_Descriptor(
+                dev, fileno(payload.get()), mf, nullptr, nullptr) : -1;
+            LIBMTP_destroy_file_t(mf);
+            return rc == 0;
+        };
+        LIBMTP_Clear_Errorstack(dev);
+        LIBMTP_file_t* old_files = LIBMTP_Get_Files_And_Folders(dev, sid, sl);
+        bool removed = LIBMTP_Get_Errorstack(dev) == nullptr;
+        while (old_files) {
+            LIBMTP_file_t* next = old_files->next;
+            const char* filename = old_files->filename;
+            if (removed && old_files->filetype != LIBMTP_FILETYPE_FOLDER && filename &&
+                (strcasecmp(filename, name) == 0 || strcasecmp(filename, "switchlink.nro.incoming") == 0 ||
+                 strcasecmp(filename, "switchlink.nro.previous") == 0)) {
+                removed = LIBMTP_Delete_Object(dev, old_files->item_id) == 0;
+            }
+            LIBMTP_destroy_file_t(old_files);
+            old_files = next;
+        }
+        uint32_t installed = 0;
+        if (!removed) {
+            err = "Could not remove the previous SwitchLink file over MTP.";
+        } else if (!upload()) {
+            err = "Could not transfer switchlink.nro over MTP.";
+        } else {
+            uint64_t actual_size = 0;
+            installed = find_child(dev, sid, sl, name, false, &actual_size);
+            ok = installed && actual_size == size && verify_nro(dev, installed, data, size);
+            if (!ok) err = "The SwitchLink file on the Switch did not pass verification. Retry the install.";
+        }
+        if (ok && clean) {
+            if (installed) {
+                LIBMTP_file_t* list = LIBMTP_Get_Files_And_Folders(dev, sid, sl);
+                while (list) {
+                    LIBMTP_file_t* next = list->next;
+                    if (list->item_id != installed) {
+                        delete_recursive(dev, sid, list->item_id, list->filetype == LIBMTP_FILETYPE_FOLDER);
+                    }
+                    LIBMTP_destroy_file_t(list);
+                    list = next;
+                }
+            }
+        }
     }
     LIBMTP_Release_Device(dev);
-    std::error_code ec; std::filesystem::remove(tmp, ec);
-    if (!ok) err = "MTP transfer failed or Switch disconnected.";
+    if (!ok && err.empty()) err = "MTP update failed. Reconnect the Switch or update using the SD card directly.";
     return ok;
 }
 

@@ -118,7 +118,7 @@ cat << 'PLIST' > "$MAC_APP/Contents/Info.plist"
     <key>CFBundleIdentifier</key><string>com.ixenet.switchlink.installer</string>
     <key>CFBundleName</key><string>SwitchLink Installer</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>1.0.2</string>
+    <key>CFBundleShortVersionString</key><string>1.1.0</string>
     <key>LSMinimumSystemVersion</key><string>11.0</string>
 </dict>
 </plist>

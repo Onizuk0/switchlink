@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -41,7 +42,7 @@ private:
     bool parse_json(const std::string& content, size_t& out_keys_loaded);
     static std::string escape_json(const std::string& s);
 
-    int lang_index_ = 1; // Default: Русский (1)
+    std::atomic<int> lang_index_ = 1; // Default: Русский (1)
     std::vector<std::string> key_order_;
     std::unordered_map<std::string, LangArray> table_;
 };

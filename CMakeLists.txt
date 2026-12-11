@@ -5,6 +5,26 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_C_STANDARD 11)
 
+foreach(dependency ihslib/CMakeLists.txt protobuf-c/protobuf-c/protobuf-c.c)
+    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/${dependency}")
+        message(FATAL_ERROR "Missing ${dependency}. Run git submodule update --init --recursive.")
+    endif()
+endforeach()
+find_package(Git REQUIRED)
+set(ihslib_patch "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ihslib-switchlink.patch")
+execute_process(
+    COMMAND "${GIT_EXECUTABLE}" apply --reverse --check --directory=third_party/ihslib "${ihslib_patch}"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    RESULT_VARIABLE ihslib_patched ERROR_QUIET
+)
+if(NOT ihslib_patched EQUAL 0)
+    execute_process(
+        COMMAND "${GIT_EXECUTABLE}" apply --directory=third_party/ihslib "${ihslib_patch}"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        COMMAND_ERROR_IS_FATAL ANY
+    )
+endif()
+
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SDL2 REQUIRED IMPORTED_TARGET sdl2)
 pkg_check_modules(SDL2_TTF REQUIRED IMPORTED_TARGET SDL2_ttf)
@@ -109,7 +129,7 @@ execute_process(COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/cmake/prepare_asset
 nx_generate_nacp(switchlink.nacp
     NAME "SwitchLink"
     AUTHOR "ixenet"
-    VERSION "1.0.2"
+    VERSION "1.1.0"
 )
 nx_create_nro(switchlink
     NACP switchlink.nacp

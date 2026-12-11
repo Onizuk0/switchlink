@@ -54,6 +54,8 @@ public:
     void send_touch_event(int kind, uint64_t finger_id, float x, float y);
     bool wait_for_video_frame(int max_wait_ms);
     bool consume_video_frame(DecodedFrameNV12& out_frame);
+    void report_frame_upload(uint16_t frame_id, bool complete);
+    void report_frame_result(uint16_t frame_id, bool submitted);
     bool take_host_disconnected() { return host_disconnected_.exchange(false); }
     bool take_desktop_capture_failed() { return desktop_capture_failed_.exchange(false); }
 
@@ -71,6 +73,8 @@ private:
     void stop_net_test_worker();
     void net_test_worker_loop(std::string host_ip);
     void close_audio();
+    void apply_config_updates();
+    void queue_config_update(std::function<bool(AppConfig&)> update);
 
     // IHS_Client callbacks
     static void on_discovered(IHS_Client* client, const IHS_HostInfo* host, void* context);
@@ -123,12 +127,23 @@ private:
     IHS_HIDProvider* hid_provider_ = nullptr;
     ControllerGetter get_controller_;
 
+    std::mutex audio_mutex_;
     OpusDecoder* opus_decoder_ = nullptr;
     SDL_AudioDeviceID audio_dev_ = 0;
     int audio_channels_ = 2;
     int audio_freq_ = 48000;
 
     std::mutex state_mutex_;
+    std::vector<std::function<bool(AppConfig&)>> config_updates_;
+    StreamProfile requested_profile_;
+    CodecPreference requested_codec_{};
+    StreamLaunchMode requested_launch_mode_{};
+    std::string requested_host_ip_;
+    uint64_t requested_host_id_ = 0;
+    std::string session_host_ip_;
+    bool requested_fec_ = false;
+    bool requested_low_latency_video_ = false;
+    std::atomic<bool> low_latency_audio_{false};
     bool host_locked_ = false;
     bool connect_on_discover_ = false;
     IHS_HostInfo current_host_{};
@@ -154,7 +169,6 @@ private:
     bool touch_mouse_down_ = false;
     uint64_t touch_primary_finger_ = 0;
     bool video_started_ = false;
-    bool desktop_fallback_used_ = false;
     std::chrono::steady_clock::time_point session_connected_at_{};
     int guide_pulse_phase_ = 0; // 0: idle, 1: wait 25ms after reset -> press Guide, 2: wait 80ms -> release
     std::chrono::steady_clock::time_point guide_pulse_due_{};
@@ -163,7 +177,7 @@ private:
     size_t window_bytes_ = 0;
     uint32_t window_frames_ = 0;
     uint64_t total_frames_decoded_ = 0;
-    uint64_t total_frames_dropped_ = 0;
+    std::atomic<uint64_t> total_frames_dropped_{0};
     std::atomic<uint64_t> core1_busy_ticks_{0};
     std::atomic<uint64_t> core2_audio_ticks_{0};
     uint64_t last_core2_net_ticks_ = 0;
