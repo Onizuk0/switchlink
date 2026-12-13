@@ -78,7 +78,7 @@ Medido en hardware comercial de Nintendo Switch (Horizon OS, Tegra X1 + Wi-Fi BC
 | **Protocolo de streaming** | **Steam Remote Play nativo** (sin software adicional en el host) | **Steam Remote Play nativo** (sin software adicional en el host) | **GameStream / Sunshine** (requiere instalar Sunshine/Apollo en el PC) |
 | **Juegos que no son de Steam** | **Sí, mediante [AnySteamLink](https://github.com/Onizuk0/anysteamlink)** | Sin soporte integrado | Sí, mediante Sunshine/Apollo |
 | **Compatibilidad del host** | Steam y **AnySteamLink** para juegos y aplicaciones ajenos a Steam | Steam | Sunshine/Apollo |
-| **Gestión del emparejamiento** | Permite olvidar un PC emparejado y volver a vincularlo con un PIN | Depende de la versión | Se gestiona en Sunshine/Apollo |
+| **Gestión del emparejamiento** | Permite olvidar un PC emparejado y volver a vincularlo con un PIN; introduce el PIN de conexión del host (4-8 dígitos) cuando lo pida | Depende de la versión | Se gestiona en Sunshine/Apollo |
 | **Códecs de vídeo** | **HEVC (H.265)** y **H.264 (AVC)** mediante NVDEC de Tegra | Solo H.264 (AVC) | HEVC (H.265) y H.264 (AVC) mediante NVDEC de Tegra |
 | **Renderizador GPU** | **`deko3d` directo de copia cero** (`AV_PIX_FMT_NVTEGRA`) | `deko3d` de copia cero | OpenGL / `deko3d` (según la rama) |
 | **Shaders de escalado / reducción** | **3 modos:** Bilinear, **Lanczos2 de 16 taps**, **Lanczos2 + AMD CAS + dithering TPDF** | Solo Bilinear | Bilinear |

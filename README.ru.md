@@ -78,7 +78,7 @@
 | **Протокол стриминга** | **Native Steam Remote Play** (без дополнительного ПО на хосте) | **Native Steam Remote Play** (без дополнительного ПО на хосте) | **GameStream / Sunshine** (требует установки Sunshine/Apollo на ПК) |
 | **Игры вне Steam** | **Да, через [AnySteamLink](https://github.com/Onizuk0/anysteamlink)** | Встроенной поддержки нет | Да, через Sunshine/Apollo |
 | **Совместимость с хостом** | Steam и **AnySteamLink** для игр и приложений вне Steam | Steam | Sunshine/Apollo |
-| **Управление сопряжением с ПК** | Можно забыть сопряжённый ПК и подключить его заново по PIN | Зависит от версии | Сопряжение настраивается в Sunshine/Apollo |
+| **Управление сопряжением с ПК** | Можно забыть сопряжённый ПК и подключить его заново по PIN; при необходимости вводится PIN подключения хоста (4–8 цифр) | Зависит от версии | Сопряжение настраивается в Sunshine/Apollo |
 | **Видеокодеки** | **HEVC (H.265)** и **H.264 (AVC)** через Tegra NVDEC | только H.264 (AVC) | **HEVC (H.265)** и **H.264 (AVC)** через Tegra NVDEC |
 | **Рендерер GPU** | **Прямой zero-copy `deko3d`** (`AV_PIX_FMT_NVTEGRA`) | Zero-Copy `deko3d` | OpenGL / `deko3d` (зависит от ветки) |
 | **Шейдеры апскейлинга / даунскейлинга** | **3 режима:** Bilinear, **16-tap Lanczos2**, **Lanczos2 + AMD CAS + TPDF Dithering** | только Bilinear | Bilinear |

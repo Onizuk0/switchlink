@@ -78,7 +78,7 @@
 | **스트리밍 프로토콜** | **네이티브 Steam Remote Play** (추가 호스트 소프트웨어 불필요) | **네이티브 Steam Remote Play** (추가 호스트 소프트웨어 불필요) | **GameStream / Sunshine** (PC에 Sunshine/Apollo 설치 필요) |
 | **Steam 외 게임** | **지원, [AnySteamLink](https://github.com/Onizuk0/anysteamlink) 사용** | 기본 지원 없음 | 지원, Sunshine/Apollo 사용 |
 | **호스트 호환성** | Steam 및 Steam 외 게임과 앱을 위한 **AnySteamLink** | Steam | Sunshine/Apollo |
-| **PC 페어링 관리** | 페어링한 PC를 삭제하고 PIN으로 다시 페어링 가능 | 버전에 따라 다름 | Sunshine/Apollo에서 관리 |
+| **PC 페어링 관리** | 페어링한 PC를 삭제하고 PIN으로 다시 페어링 가능, 호스트가 요구하면 연결 PIN(4~8자리) 입력 | 버전에 따라 다름 | Sunshine/Apollo에서 관리 |
 | **비디오 코덱** | Tegra NVDEC를 통한 **HEVC (H.265)** & **H.264 (AVC)** | H.264 (AVC) 전용 | Tegra NVDEC를 통한 HEVC (H.265) & H.264 (AVC) |
 | **GPU 렌더러** | **직접 제로 카피 `deko3d`** (`AV_PIX_FMT_NVTEGRA`) | 제로 카피 `deko3d` | OpenGL / `deko3d` (브랜치에 따라 다름) |
 | **업스케일링 / 다운샘플링 셰이더** | **3가지 모드:** Bilinear, **16-tap Lanczos2**, **Lanczos2 + AMD CAS + TPDF 디더링** | Bilinear 전용 | Bilinear |

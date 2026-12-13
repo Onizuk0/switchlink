@@ -78,7 +78,7 @@
 | **串流协议** | **原生 Steam Remote Play**（无需额外主机端软件） | **原生 Steam Remote Play**（无需额外主机端软件） | **GameStream / Sunshine**（需在 PC 上安装 Sunshine/Apollo） |
 | **非 Steam 游戏** | **支持，通过 [AnySteamLink](https://github.com/Onizuk0/anysteamlink)** | 无内置支持 | 支持，通过 Sunshine/Apollo |
 | **主机兼容性** | Steam，以及用于非 Steam 游戏和应用的 **AnySteamLink** | Steam | Sunshine/Apollo |
-| **主机配对管理** | 可忘记已配对的电脑，并通过 PIN 重新配对 | 视版本而定 | 在 Sunshine/Apollo 中管理配对 |
+| **主机配对管理** | 可忘记已配对的电脑，并通过 PIN 重新配对；主机要求时可输入连接 PIN（4–8 位） | 视版本而定 | 在 Sunshine/Apollo 中管理配对 |
 | **视频编解码器** | 通过 Tegra NVDEC 支持 **HEVC (H.265)** 与 **H.264 (AVC)** | 仅 H.264 (AVC) | 通过 Tegra NVDEC 支持 HEVC (H.265) 与 H.264 (AVC) |
 | **GPU 渲染器** | **直接零拷贝 `deko3d`**（`AV_PIX_FMT_NVTEGRA`） | 零拷贝 `deko3d` | OpenGL / `deko3d`（取决于分支） |
 | **放大 / 缩小着色器** | **3 种模式：** Bilinear、**16 抽头 Lanczos2**、**Lanczos2 + AMD CAS + TPDF 抖动** | 仅 Bilinear | Bilinear |
