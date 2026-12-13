@@ -15,10 +15,12 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
+#include <unordered_map>
+#include <utility>
 #include <vector>
-#include <set>
 
 extern "C" {
 #include <ihslib/client.h>
@@ -63,6 +65,8 @@ public:
     bool take_host_disconnected() { return host_disconnected_.exchange(false); }
     bool take_reconnect_started() { return reconnect_started_.exchange(false); }
     bool take_desktop_capture_failed() { return desktop_capture_failed_.exchange(false); }
+    bool take_stream_pin_prompt(bool& out_rejected, std::string& out_host_name);
+    void submit_stream_pin(const std::string& pin);
 
 private:
     bool init_ihs_client(uint64_t game_id = 0);
@@ -74,13 +78,14 @@ private:
     std::string generate_pin() const;
     void request_pairing(IHS_Client* client, const IHS_HostInfo& host);
     void request_streaming(const IHS_HostInfo& host);
+    void ping_saved_hosts();
 
     void start_decode_worker();
     void stop_decode_worker();
     void decode_worker_loop();
-    void start_net_test_worker(const std::string& host_ip);
+    void start_net_test_worker(const std::string& host_ip, uint16_t session_port);
     void stop_net_test_worker();
-    void net_test_worker_loop(std::string host_ip);
+    void net_test_worker_loop(std::string host_ip, uint16_t session_port);
     void close_audio();
     uint32_t decode_queue_capacity() const;
     bool decode_packet_expired(uint64_t received_tick, uint64_t now_tick) const;
@@ -147,6 +152,7 @@ private:
     SDL_AudioDeviceID audio_dev_ = 0;
     int audio_channels_ = 2;
     int audio_freq_ = 48000;
+    bool audio_is_raw_ = false;
 
     std::mutex state_mutex_;
     std::vector<std::function<bool(AppConfig&)>> config_updates_;
@@ -155,10 +161,13 @@ private:
     StreamLaunchMode requested_launch_mode_{};
     std::string requested_host_ip_;
     uint64_t requested_host_id_ = 0;
+    uint16_t requested_host_port_ = 0;
     bool requested_host_was_paired_ = false;
     std::set<uint64_t> forgotten_host_ids_;
+    std::set<std::string> unicast_probed_ips_;
     bool show_forgotten_hosts_ = false;
     std::string session_host_ip_;
+    uint16_t session_stream_port_ = 0;
     bool requested_fec_ = false;
     bool requested_low_latency_video_ = false;
     std::atomic<bool> low_latency_audio_{false};
@@ -166,6 +175,11 @@ private:
     bool connect_on_discover_ = false;
     IHS_HostInfo current_host_{};
     std::string current_pin_ = "0000";
+    std::string stream_pin_;
+    bool stream_pin_rejected_ = false;
+    bool has_pin_target_host_ = false;
+    IHS_HostInfo pin_target_host_{};
+    std::atomic<bool> stream_pin_needed_{false};
 
     bool has_pending_session_ = false;
     IHS_SessionInfo pending_session_info_{};
@@ -193,6 +207,7 @@ private:
     std::chrono::steady_clock::time_point next_hid_resync_{};
     bool touch_mouse_down_ = false;
     uint64_t touch_primary_finger_ = 0;
+    std::unordered_map<uint64_t, std::pair<float, float>> active_touches_;
     bool video_started_ = false;
     std::chrono::steady_clock::time_point session_connected_at_{};
     int guide_pulse_phase_ = 0; // 0: idle, 1: wait 25ms after reset -> press Guide, 2: wait 80ms -> release

@@ -90,11 +90,15 @@ SL_TEST("I18n: save and load_or_create round-trip") {
 
 SL_TEST("I18n: outdated lang.json with fewer keys auto-regenerates") {
     const std::string p = "/tmp/sl_test_lang_old.json";
-    { std::ofstream f(p); f << "{\"act_back\": [\"Back\", \"Назад\"]}\n"; }
+    { std::ofstream f(p); f << "{\"act_back\": [\"Back\", \"Назад\"], \"tab_main_users\": [\"Computers\", \"Пользователи\"]}\n"; }
     I18n d;
     SL_EXPECT(d.load_or_create(p));
+    d.set_language(1);
+    SL_EXPECT_EQ(d.tr("tab_main_users"), "Компьютеры");
     std::string saved = read_file_str(p);
     SL_EXPECT(saved.find("row_ui_volume") != std::string::npos);
+    SL_EXPECT(saved.find("host_pin_prompt") != std::string::npos);
+    SL_EXPECT(saved.find("Пользователи") == std::string::npos);
     std::filesystem::remove(p);
 }
 

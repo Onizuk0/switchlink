@@ -1,5 +1,5 @@
 diff --git a/include/ihslib/client.h b/include/ihslib/client.h
-index 2567f17..c92e2ce 100644
+index 2567f17..1abc413 100644
 --- a/include/ihslib/client.h
 +++ b/include/ihslib/client.h
 @@ -1,28 +1,3 @@
@@ -52,7 +52,7 @@ index 2567f17..c92e2ce 100644
  } IHS_StreamingRequest;
  
  typedef struct IHS_ClientDiscoveryCallbacks {
-@@ -96,72 +70,36 @@ typedef struct IHS_ClientDiscoveryCallbacks {
+@@ -96,72 +70,37 @@ typedef struct IHS_ClientDiscoveryCallbacks {
  
  typedef struct IHS_ClientAuthorizationCallbacks {
      void (*progress)(IHS_Client *client, const IHS_HostInfo *host, void *context);
@@ -109,6 +109,7 @@ index 2567f17..c92e2ce 100644
 -
  bool IHS_ClientStopDiscovery(IHS_Client *client);
 +bool IHS_ClientDiscoveryPingAddress(IHS_Client *client, const char *ipAddress);
++bool IHS_ClientDiscoveryPingAddressPort(IHS_Client *client, const char *ipAddress, uint16_t port);
  
 -/* ----------------------------------------------------
 - * - Authorization functions
@@ -338,7 +339,7 @@ index 2ffd244..fd024bf 100644
 \ No newline at end of file
 +const IHS_SessionInfo *IHS_SessionGetInfo(const IHS_Session *session);
 diff --git a/src/base.c b/src/base.c
-index 850a021..a6680b0 100644
+index 850a021..4b470da 100644
 --- a/src/base.c
 +++ b/src/base.c
 @@ -33,6 +33,10 @@
@@ -352,7 +353,7 @@ index 850a021..a6680b0 100644
  
  static void BaseWorker(IHS_Base *base);
  
-@@ -175,6 +179,9 @@ void IHS_BaseUnlock(IHS_Base *base) {
+@@ -175,8 +179,15 @@ void IHS_BaseUnlock(IHS_Base *base) {
  }
  
  static void BaseWorker(IHS_Base *base) {
@@ -361,8 +362,14 @@ index 850a021..a6680b0 100644
 +#endif
      assert(base != NULL);
      IHS_UDPSocket *socket = IHS_UDPSocketOpen(base->broadcast);
++    if (socket == NULL) {
++        IHS_BaseLog(base, IHS_LogLevelError, "Worker", "Failed to open UDP socket");
++        return;
++    }
      IHS_BaseLock(base);
-@@ -191,7 +198,13 @@ static void BaseWorker(IHS_Base *base) {
+     base->socket = socket;
+     IHS_BaseUnlock(base);
+@@ -191,7 +202,13 @@ static void BaseWorker(IHS_Base *base) {
              break;
          }
          if (ret) {
@@ -785,27 +792,100 @@ index 8ec342a..a0a7fda 100644
  }
 -
 diff --git a/src/client/discovery.c b/src/client/discovery.c
-index 2e8809f..5820e0d 100644
+index 2e8809f..25ddcc9 100644
 --- a/src/client/discovery.c
 +++ b/src/client/discovery.c
-@@ -99,4 +99,13 @@ static bool DiscoveryBroadcast(IHS_Client *client) {
+@@ -60,19 +60,56 @@ bool IHS_ClientStopDiscovery(IHS_Client *client) {
+ }
+ 
+ 
++static bool StatusHasAslMarker(const CMsgRemoteClientBroadcastStatus *status) {
++    if (!status) return false;
++    for (unsigned i = 0; i < status->base.n_unknown_fields; ++i) {
++        const ProtobufCMessageUnknownField *uf = &status->base.unknown_fields[i];
++        if (uf->tag == 199 && uf->wire_type == PROTOBUF_C_WIRE_TYPE_LENGTH_PREFIXED &&
++            uf->data != NULL && uf->len >= 4) {
++            for (size_t off = 0; off + 4 <= uf->len; ++off) {
++                if (memcmp(uf->data + off, "ASL1", 4) == 0) {
++                    return true;
++                }
++            }
++        }
++    }
++    return false;
++}
++
+ void IHS_ClientDiscoveryCallback(IHS_Client *client, const IHS_SocketAddress *address,
+                                  CMsgRemoteClientBroadcastHeader *header, ProtobufCMessage *message) {
++    if (!client || !address || !header) return;
+     if (header->msg_type == k_ERemoteClientBroadcastMsgStatus) {
++        if (message == NULL) return;
+         CMsgRemoteClientBroadcastStatus *status = (CMsgRemoteClientBroadcastStatus *) message;
+         IHS_HostInfo info;
+-        info.clientId = header->client_id;
++        memset(&info, 0, sizeof(info));
++        info.clientId = header->has_client_id ? header->client_id
++                                              : (header->has_device_id_obsolete ? header->device_id_obsolete : 0);
+         info.instanceId = header->instance_id;
+         info.address = *address;
++        if (status->has_connect_port && status->connect_port > 0 && status->connect_port <= 65535) {
++            info.address.port = (uint16_t) status->connect_port;
++        }
+         info.ostype = status->ostype;
+         info.universe = status->euniverse;
+         info.gamesRunning = status->games_running;
+-        strncpy(info.hostname, status->hostname, sizeof(info.hostname) - 1);
+-        info.hostname[sizeof(info.hostname) - 1] = '\0';
++        if (status->hostname != NULL) {
++            strncpy(info.hostname, status->hostname, sizeof(info.hostname) - 1);
++            info.hostname[sizeof(info.hostname) - 1] = '\0';
++        }
++        if (StatusHasAslMarker(status) && strstr(info.hostname, "ASL") == NULL) {
++            if (info.hostname[0] == '\0') {
++                strncpy(info.hostname, "PC (ASL)", sizeof(info.hostname) - 1);
++            } else {
++                size_t cur = strlen(info.hostname);
++                const char *suffix = " (ASL)";
++                size_t slen = strlen(suffix);
++                if (cur + slen < sizeof(info.hostname)) {
++                    memcpy(info.hostname + cur, suffix, slen + 1);
++                }
++            }
++        }
+         if (client->callbacks.discovery && client->callbacks.discovery->discovered) {
+             client->callbacks.discovery->discovered(client, &info, client->callbackContexts.discovery);
+         }
+@@ -80,6 +117,7 @@ void IHS_ClientDiscoveryCallback(IHS_Client *client, const IHS_SocketAddress *ad
+ }
+ 
+ static uint64_t DiscoveryTimerRun(int runCount, IHS_Client *client) {
++    (void) runCount;
+     if (client->discoveryTimer == NULL) {
+         return 0;
+     }
+@@ -99,4 +137,18 @@ static bool DiscoveryBroadcast(IHS_Client *client) {
      PROTOBUF_C_SET_VALUE(discovery, seq_num, client->discoverySeq++);
  
      return IHS_ClientBroadcast(client, k_ERemoteClientBroadcastMsgDiscovery, (ProtobufCMessage *) &discovery);
 -}
 \ No newline at end of file
 +}
-+bool IHS_ClientDiscoveryPingAddress(IHS_Client *client, const char *ipAddress) {
++
++bool IHS_ClientDiscoveryPingAddressPort(IHS_Client *client, const char *ipAddress, uint16_t port) {
 +    if (!client || !ipAddress || !ipAddress[0]) return false;
 +    IHS_SocketAddress addr = {0};
 +    if (!IHS_IPAddressFromString(&addr.ip, ipAddress)) return false;
-+    addr.port = 27036;
++    addr.port = port ? port : 27036;
 +    CMsgRemoteClientBroadcastDiscovery discovery = CMSG_REMOTE_CLIENT_BROADCAST_DISCOVERY__INIT;
 +    PROTOBUF_C_SET_VALUE(discovery, seq_num, client->discoverySeq++);
 +    return IHS_ClientSend(client, addr, k_ERemoteClientBroadcastMsgDiscovery, (ProtobufCMessage *) &discovery);
 +}
++
++bool IHS_ClientDiscoveryPingAddress(IHS_Client *client, const char *ipAddress) {
++    return IHS_ClientDiscoveryPingAddressPort(client, ipAddress, 27036);
++}
 diff --git a/src/client/streaming.c b/src/client/streaming.c
-index ada582f..b3504ac 100644
+index ada582f..9740ce9 100644
 --- a/src/client/streaming.c
 +++ b/src/client/streaming.c
 @@ -1,28 +1,3 @@
@@ -837,7 +917,7 @@ index ada582f..b3504ac 100644
  #include <string.h>
  #include <stdlib.h>
  #include "client_pri.h"
-@@ -35,10 +10,10 @@ typedef struct IHS_StreamingState {
+@@ -35,46 +10,75 @@ typedef struct IHS_StreamingState {
      uint32_t requestId;
      ERemoteClientBroadcastMsg lastMsgType;
      uint64_t lastMsgTime;
@@ -849,12 +929,18 @@ index ada582f..b3504ac 100644
  static void StreamingRequestCleanup(void *context);
  
  bool IHS_ClientStreamingRequest(IHS_Client *client, const IHS_HostInfo *host, const IHS_StreamingRequest *request) {
-@@ -46,11 +21,13 @@ bool IHS_ClientStreamingRequest(IHS_Client *client, const IHS_HostInfo *host, co
+-    if (client->taskHandles.streaming) {
++    if (!client || !host || !request) return false;
++    IHS_BaseLock(&client->base);
++    IHS_TimerTask *existing = client->taskHandles.streaming;
++    IHS_BaseUnlock(&client->base);
++    if (existing) {
          return false;
      }
      IHS_ClientLog(client, IHS_LogLevelInfo, "Client", "Begin sending streaming request to host %s", host->hostname);
 -    IHS_StreamingState *state = malloc(sizeof(IHS_StreamingState));
 +    IHS_StreamingState *state = calloc(1, sizeof(IHS_StreamingState));
++    if (!state) return false;
      state->client = client;
      state->host = *host;
      state->request = *request;
@@ -864,8 +950,19 @@ index ada582f..b3504ac 100644
 +    } while (state->requestId == 0);
      state->lastMsgType = k_ERemoteClientBroadcastMsgDiscovery;
      state->lastMsgTime = IHS_TimerNow();
++    IHS_TimerTask *task = IHS_TimerTaskStart(client->timers, StreamingRequestTimer, StreamingRequestCleanup, 0, state);
      IHS_BaseLock(&client->base);
-@@ -64,17 +41,37 @@ void IHS_ClientStreamingCallback(IHS_Client *client, const IHS_SocketAddress *ad
+-    client->taskHandles.streaming = IHS_TimerTaskStart(client->timers, StreamingRequestTimer, StreamingRequestCleanup,
+-                                                       0, state);
++    if (client->taskHandles.streaming == NULL) {
++        client->taskHandles.streaming = task;
++    }
+     IHS_BaseUnlock(&client->base);
+-    return true;
++    return task != NULL;
+ }
+ 
+ void IHS_ClientStreamingCallback(IHS_Client *client, const IHS_SocketAddress *address,
                                   CMsgRemoteClientBroadcastHeader *header, ProtobufCMessage *message) {
      IHS_UNUSED(address);
      IHS_TimerTask *timer = client->taskHandles.streaming;
@@ -906,7 +1003,7 @@ index ada582f..b3504ac 100644
  
              uint8_t encrypted[1024];
              response.response.data = encrypted;
-@@ -83,11 +80,6 @@ void IHS_ClientStreamingCallback(IHS_Client *client, const IHS_SocketAddress *ad
+@@ -83,11 +87,6 @@ void IHS_ClientStreamingCallback(IHS_Client *client, const IHS_SocketAddress *ad
                                                          client->base.secretKey, sizeof(client->base.secretKey),
                                                          response.response.data, &response.response.len);
              if (encryptRet != 0) {
@@ -918,7 +1015,7 @@ index ada582f..b3504ac 100644
                  IHS_ClientLog(client, IHS_LogLevelWarn, "Client",
                                "Proof challenge encrypt failed for host %s: %d",
                                state->host.hostname, encryptRet);
-@@ -102,6 +94,7 @@ void IHS_ClientStreamingCallback(IHS_Client *client, const IHS_SocketAddress *ad
+@@ -102,6 +101,7 @@ void IHS_ClientStreamingCallback(IHS_Client *client, const IHS_SocketAddress *ad
              CMsgRemoteDeviceStreamingResponse *response = (CMsgRemoteDeviceStreamingResponse *) message;
              if (response->request_id != state->requestId) return;
              switch (response->result) {
@@ -926,18 +1023,30 @@ index ada582f..b3504ac 100644
                  case k_ERemoteDeviceStreamingInProgress:
                      IHS_ClientLog(client, IHS_LogLevelDebug, "Client", "Streaming request in progress: host %s",
                                    state->host.hostname);
-@@ -110,7 +103,7 @@ void IHS_ClientStreamingCallback(IHS_Client *client, const IHS_SocketAddress *ad
+@@ -109,41 +109,43 @@ void IHS_ClientStreamingCallback(IHS_Client *client, const IHS_SocketAddress *ad
+                         client->callbacks.streaming->progress(client, &state->host, client->callbackContexts.streaming);
                      }
                      return;
-                 case k_ERemoteDeviceStreamingSuccess:
+-                case k_ERemoteDeviceStreamingSuccess:
 -                    IHS_ClientLog(client, IHS_LogLevelDebug, "Client", "Streaming request succeeded: host %s",
+-                                  state->host.hostname);
++                case k_ERemoteDeviceStreamingSuccess: {
++                    IHS_HostInfo hostCopy = state->host;
++                    ProtobufCBinaryData enc = response->encrypted_session_key;
++                    uint8_t key[128];
++                    size_t keyLen = sizeof(key);
++                    int decryptRet = IHS_CryptoSymmetricDecrypt(enc.data, enc.len, client->base.secretKey,
++                                                                sizeof(client->base.secretKey), key, &keyLen);
++                    uint16_t streamPort = (uint16_t) response->port;
 +                    IHS_ClientLog(client, IHS_LogLevelInfo, "Client", "Streaming request succeeded: host %s",
-                                   state->host.hostname);
++                                  hostCopy.hostname);
++                    IHS_TimerTaskStopImmediate(timer);
                      if (client->callbacks.streaming && client->callbacks.streaming->success) {
-                         ProtobufCBinaryData enc = response->encrypted_session_key;
-@@ -119,10 +112,6 @@ void IHS_ClientStreamingCallback(IHS_Client *client, const IHS_SocketAddress *ad
-                         int decryptRet = IHS_CryptoSymmetricDecrypt(enc.data, enc.len, client->base.secretKey,
-                                                                     sizeof(client->base.secretKey), key, &keyLen);
+-                        ProtobufCBinaryData enc = response->encrypted_session_key;
+-                        uint8_t key[128];
+-                        size_t keyLen = sizeof(key);
+-                        int decryptRet = IHS_CryptoSymmetricDecrypt(enc.data, enc.len, client->base.secretKey,
+-                                                                    sizeof(client->base.secretKey), key, &keyLen);
                          if (decryptRet != 0) {
 -                            // Same class of bug as the proof-request encrypt path. Without this
 -                            // check we'd hand the app an uninitialized 128-byte stack buffer as
@@ -945,19 +1054,41 @@ index ada582f..b3504ac 100644
 -                            // cryptic error far from the actual cause.
                              IHS_ClientLog(client, IHS_LogLevelWarn, "Client",
                                            "Session key decrypt failed for host %s: %d",
-                                           state->host.hostname, decryptRet);
-@@ -134,8 +123,8 @@ void IHS_ClientStreamingCallback(IHS_Client *client, const IHS_SocketAddress *ad
+-                                          state->host.hostname, decryptRet);
++                                          hostCopy.hostname, decryptRet);
+                         } else {
+-                            IHS_SocketAddress streamingAddress = {state->host.address.ip, response->port};
+-                            client->callbacks.streaming->success(client, &state->host, &streamingAddress, key, keyLen,
++                            IHS_SocketAddress streamingAddress = {hostCopy.address.ip, streamPort};
++                            client->callbacks.streaming->success(client, &hostCopy, &streamingAddress, key, keyLen,
+                                                                  client->callbackContexts.streaming);
+                         }
                      }
                      break;
-                 default:
+-                default:
 -                    IHS_ClientLog(client, IHS_LogLevelWarn, "Client", "Streaming request failed: host %s",
 -                                  state->host.hostname);
++                }
++                default: {
++                    IHS_HostInfo hostCopy = state->host;
++                    IHS_StreamingResult result = (IHS_StreamingResult) response->result;
 +                    IHS_ClientLog(client, IHS_LogLevelWarn, "Client", "Streaming request failed: host %s (result=%d)",
-+                                  state->host.hostname, (int)response->result);
++                                  hostCopy.hostname, (int) response->result);
++                    IHS_TimerTaskStopImmediate(timer);
                      if (client->callbacks.streaming && client->callbacks.streaming->failed) {
-                         IHS_StreamingResult result = (IHS_StreamingResult) response->result;
-                         client->callbacks.streaming->failed(client, &state->host, result,
-@@ -173,15 +162,31 @@ static uint64_t StreamingRequestTimer(int runCount, void *context) {
+-                        IHS_StreamingResult result = (IHS_StreamingResult) response->result;
+-                        client->callbacks.streaming->failed(client, &state->host, result,
++                        client->callbacks.streaming->failed(client, &hostCopy, result,
+                                                             client->callbackContexts.streaming);
+                     }
+                     break;
++                }
+             }
+-            IHS_TimerTaskStop(timer);
+             break;
+         }
+         default:
+@@ -173,15 +175,31 @@ static uint64_t StreamingRequestTimer(int runCount, void *context) {
      message.has_client_id = true;
      message.client_id = host.clientId;
  
@@ -992,7 +1123,7 @@ index ada582f..b3504ac 100644
      message.has_enable_audio_streaming = true;
      message.enable_audio_streaming = request.streamingEnable.audio;
  
-@@ -200,12 +205,24 @@ static uint64_t StreamingRequestTimer(int runCount, void *context) {
+@@ -200,12 +218,24 @@ static uint64_t StreamingRequestTimer(int runCount, void *context) {
      message.has_stream_interface = true;
      message.stream_interface = (EStreamInterface) request.streamingInterface;
  
@@ -1019,7 +1150,7 @@ index ada582f..b3504ac 100644
      message.has_device_token = true;
      message.device_token.data = client->base.deviceToken;
      message.device_token.len = sizeof(client->base.deviceToken);
-@@ -214,6 +231,14 @@ static uint64_t StreamingRequestTimer(int runCount, void *context) {
+@@ -214,6 +244,14 @@ static uint64_t StreamingRequestTimer(int runCount, void *context) {
      EStreamTransport transports[] = {k_EStreamTransportUDP};
      message.supported_transport = transports;
  
@@ -1034,7 +1165,7 @@ index ada582f..b3504ac 100644
      IHS_ClientLog(client, IHS_LogLevelDebug, "Client", "Sending streaming request packet to host %s", host.hostname);
      IHS_ClientSend(client, host.address, k_ERemoteDeviceStreamingRequest, (ProtobufCMessage *) &message);
      return 3000;
-@@ -226,4 +251,4 @@ static void StreamingRequestCleanup(void *context) {
+@@ -226,4 +264,4 @@ static void StreamingRequestCleanup(void *context) {
      client->taskHandles.streaming = NULL;
      IHS_BaseUnlock(&client->base);
      free(context);
@@ -2721,7 +2852,7 @@ index 230ee4f..a82dfe0 100644
 @@ -102,6 +79,22 @@ bool IHS_HIDResetSDLGameControllers(IHS_Session *session) {
      return true;
  }
-
+ 
 +bool IHS_HIDSDLResendInput(IHS_Session *session, SDL_JoystickID joystickId) {
 +    if (!session || !IHS_SessionInputEnabled(session)) return false;
 +    IHS_HIDManagedDevice *managed = IHS_HIDManagerDeviceByJoystickID(session->hidManager, joystickId);
@@ -4399,7 +4530,7 @@ index 4281047..ffcd079 100644
 +    return SDL_CondWaitTimeout((SDL_cond *) cond, (SDL_mutex *) mutex, ms) == 0;
 +}
 diff --git a/src/platforms/ihs_udp_posix.c b/src/platforms/ihs_udp_posix.c
-index 06565eb..f1c7bf6 100644
+index 06565eb..c7a35d2 100644
 --- a/src/platforms/ihs_udp_posix.c
 +++ b/src/platforms/ihs_udp_posix.c
 @@ -1,27 +1,3 @@
@@ -4430,7 +4561,7 @@ index 06565eb..f1c7bf6 100644
  #include "ihs_udp.h"
  #include "ihs_buffer.h"
  #include "ihs_thread.h"
-@@ -32,18 +8,23 @@
+@@ -32,52 +8,127 @@
  
  #include <arpa/inet.h>
  #include <sys/socket.h>
@@ -4442,6 +4573,9 @@ index 06565eb..f1c7bf6 100644
  
 +#ifdef __SWITCH__
 +#include <switch.h>
++#else
++#include <ifaddrs.h>
++#include <net/if.h>
 +#endif
 +
  struct IHS_UDPSocket {
@@ -4456,10 +4590,21 @@ index 06565eb..f1c7bf6 100644
  static size_t AddressToSys(const IHS_SocketAddress *ihs, struct sockaddr_storage *sys);
  
  IHS_UDPSocket *IHS_UDPSocketOpen(bool broadcast) {
-@@ -52,10 +33,37 @@ IHS_UDPSocket *IHS_UDPSocketOpen(bool broadcast) {
-     assert(s->fd >= 0);
+     IHS_UDPSocket *s = calloc(1, sizeof(IHS_UDPSocket));
++    if (!s) return NULL;
+     s->fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+-    assert(s->fd >= 0);
++    if (s->fd < 0) {
++        free(s);
++        return NULL;
++    }
      s->mutex = IHS_MutexCreate();
-     assert(s->mutex != NULL);
+-    assert(s->mutex != NULL);
++    if (s->mutex == NULL) {
++        close(s->fd);
++        free(s);
++        return NULL;
++    }
 +    s->blocking = true;
 +    s->timeout_ms = 10;
 +
@@ -4472,6 +4617,10 @@ index 06565eb..f1c7bf6 100644
 +        setsockopt(s->fd, SOL_SOCKET, SO_RCVBUF, (const char *) &rcvbuf, sizeof(rcvbuf));
 +        int opt = 1;
 +        setsockopt(s->fd, SOL_SOCKET, SO_BROADCAST, (const char *) &opt, sizeof(opt));
++        setsockopt(s->fd, SOL_SOCKET, SO_REUSEADDR, (const char *) &opt, sizeof(opt));
++#ifdef SO_REUSEPORT
++        setsockopt(s->fd, SOL_SOCKET, SO_REUSEPORT, (const char *) &opt, sizeof(opt));
++#endif
 +    } else {
 +#ifdef __SWITCH__
 +        static const int rcvbufCandidates[] = {1024 * 1024, 512 * 1024, 256 * 1024};
@@ -4490,13 +4639,27 @@ index 06565eb..f1c7bf6 100644
 +    memset(&bind_addr, 0, sizeof(bind_addr));
 +    bind_addr.sin_family = AF_INET;
 +    bind_addr.sin_addr.s_addr = htonl(INADDR_ANY);
++#ifdef __SWITCH__
++    if (broadcast) {
++        // Bind UDP 27036 on Switch so periodic CMsgRemoteClientBroadcastStatus packets
++        // sent by both Steam and AnySteamLink to <broadcast>:27036 are received passively.
++        bind_addr.sin_port = htons(27036);
++        if (bind(s->fd, (struct sockaddr *) &bind_addr, sizeof(bind_addr)) == 0) {
++            return s;
++        }
++    }
++#endif
 +    bind_addr.sin_port = htons(0);
 +    bind(s->fd, (struct sockaddr *) &bind_addr, sizeof(bind_addr));
 +
      return s;
  }
  
-@@ -66,18 +74,35 @@ void IHS_UDPSocketClose(IHS_UDPSocket *s) {
+ void IHS_UDPSocketClose(IHS_UDPSocket *s) {
++    if (!s) return;
+     IHS_MutexDestroy(s->mutex);
+     close(s->fd);
+     free(s);
  }
  
  int IHS_UDPSocketReceive(IHS_UDPSocket *s, IHS_UDPPacket *packet) {
@@ -4534,7 +4697,7 @@ index 06565eb..f1c7bf6 100644
      AddressFromSys(&packet->address, &sender);
      return 1;
  }
-@@ -86,6 +111,22 @@ bool IHS_UDPSocketSend(IHS_UDPSocket *s, const IHS_UDPPacket *packet) {
+@@ -86,6 +137,47 @@ bool IHS_UDPSocketSend(IHS_UDPSocket *s, const IHS_UDPPacket *packet) {
      struct sockaddr_storage addr;
      size_t addr_len = AddressToSys(&packet->address, &addr);
      IHS_MutexLock(s->mutex);
@@ -4552,12 +4715,37 @@ index 06565eb..f1c7bf6 100644
 +            }
 +        }
 +    }
++#else
++    if (packet->address.ip.family == IHS_IPAddressFamilyIPv4) {
++        struct sockaddr_in *sin = (struct sockaddr_in *) &addr;
++        if (sin->sin_addr.s_addr == htonl(INADDR_BROADCAST)) {
++            struct ifaddrs *ifap = NULL;
++            if (getifaddrs(&ifap) == 0) {
++                for (struct ifaddrs *ifa = ifap; ifa != NULL; ifa = ifa->ifa_next) {
++                    if ((ifa->ifa_flags & (IFF_UP | IFF_BROADCAST)) != (IFF_UP | IFF_BROADCAST) ||
++                        (ifa->ifa_flags & (IFF_LOOPBACK | IFF_POINTOPOINT)) != 0 ||
++                        ifa->ifa_addr == NULL || ifa->ifa_addr->sa_family != AF_INET ||
++                        ifa->ifa_broadaddr == NULL || ifa->ifa_broadaddr->sa_family != AF_INET) {
++                        continue;
++                    }
++                    struct sockaddr_in sub_addr = *(const struct sockaddr_in *) ifa->ifa_broadaddr;
++                    if (sub_addr.sin_addr.s_addr == 0 || sub_addr.sin_addr.s_addr == htonl(INADDR_BROADCAST)) {
++                        continue;
++                    }
++                    sub_addr.sin_port = sin->sin_port;
++                    sendto(s->fd, IHS_BufferPointer(&packet->buffer), packet->buffer.size, 0,
++                           (struct sockaddr *) &sub_addr, sizeof(sub_addr));
++                }
++                freeifaddrs(ifap);
++            }
++        }
++    }
 +#endif
 +
      bool ret = sendto(s->fd, IHS_BufferPointer(&packet->buffer), packet->buffer.size, 0,
                        (struct sockaddr *) &addr, addr_len) > 0;
      IHS_MutexUnlock(s->mutex);
-@@ -93,14 +134,13 @@ bool IHS_UDPSocketSend(IHS_UDPSocket *s, const IHS_UDPPacket *packet) {
+@@ -93,14 +185,13 @@ bool IHS_UDPSocketSend(IHS_UDPSocket *s, const IHS_UDPPacket *packet) {
  }
  
  bool IHS_UDPSocketSetBlocking(IHS_UDPSocket *s, bool blocking) {
@@ -4575,7 +4763,16 @@ index 06565eb..f1c7bf6 100644
  }
  
  static void AddressFromSys(IHS_SocketAddress *ihs, const struct sockaddr_storage *sys) {
-@@ -149,4 +189,4 @@ static size_t AddressToSys(const IHS_SocketAddress *ihs, struct sockaddr_storage
+@@ -120,7 +211,7 @@ static void AddressFromSys(IHS_SocketAddress *ihs, const struct sockaddr_storage
+             break;
+         }
+         default: {
+-            assert(sys->ss_family == AF_INET || sys->ss_family == AF_INET6);
++            memset(ihs, 0, sizeof(*ihs));
+             break;
+         }
+     }
+@@ -149,4 +240,4 @@ static size_t AddressToSys(const IHS_SocketAddress *ihs, struct sockaddr_storage
              return -1;
          }
      }
@@ -8730,10 +8927,10 @@ index 2032223..8992fd0 100644
          ch_data_microphone.c
          ch_stats.c)
 diff --git a/src/session/channels/ch_control.c b/src/session/channels/ch_control.c
-index 0961e4a..899d635 100644
+index 0961e4a..f8869d0 100644
 --- a/src/session/channels/ch_control.c
 +++ b/src/session/channels/ch_control.c
-@@ -90,6 +90,8 @@ bool IHS_SessionChannelControlSend(IHS_SessionChannel *channel, EStreamControlMe
+@@ -90,10 +90,12 @@ bool IHS_SessionChannelControlSend(IHS_SessionChannel *channel, EStreamControlMe
              logLevel = IHS_LogLevelDebug;
              break;
      }
@@ -8741,7 +8938,13 @@ index 0961e4a..899d635 100644
 +    IHS_MutexLock(channel->session->controlSendMutex);
      IHS_SessionFrame frame;
      IHS_SessionChannelInitializeFrame(channel, &frame, IHS_SessionPacketTypeReliable, true, packetId);
-     IHS_SessionLog(channel->session, logLevel, "Control", "Send control message: %s, id=%u", value->name,
+-    IHS_SessionLog(channel->session, logLevel, "Control", "Send control message: %s, id=%u", value->name,
+-                   frame.header.packetId);
++    IHS_SessionLog(channel->session, logLevel, "Control", "Send control message: %s, id=%u",
++                   value ? value->name : "Unknown", frame.header.packetId);
+     IHS_BufferAppendUInt8(&frame.body, type);
+     if (IsMessageEncrypted(type)) {
+         size_t cipherSize = EncryptedMessageCapacity(messageCapacity);
 @@ -104,6 +106,7 @@ bool IHS_SessionChannelControlSend(IHS_SessionChannel *channel, EStreamControlMe
                                      control->sendEncryptSequence++) != 0) {
              free(serialized);
@@ -8891,12 +9094,12 @@ index 0961e4a..899d635 100644
 +                   IHS_SessionInputEnabled(session), session->state.streamingAudio,
                     session->state.streamingVideo, config->enable_video_hevc);
  }
-
+ 
  bool IHS_SessionInputEnabled(IHS_Session *session) {
 -    return session->state.streamingInput;
 +    return __atomic_load_n(&session->state.streamingInput, __ATOMIC_RELAXED);
  }
-
+ 
  static void OnSetSpectatorMode(IHS_SessionChannel *channel, const CSetSpectatorModeMsg *message) {
 diff --git a/src/session/channels/ch_control.h b/src/session/channels/ch_control.h
 index 3a5603d..e5e280a 100644
@@ -8911,6 +9114,20 @@ index 3a5603d..e5e280a 100644
  } IHS_SessionChannelControl;
  
  IHS_SessionChannel *IHS_SessionChannelControlCreate(IHS_Session *session);
+diff --git a/src/session/channels/ch_control_audio.c b/src/session/channels/ch_control_audio.c
+index 97b4d5b..a0f4484 100644
+--- a/src/session/channels/ch_control_audio.c
++++ b/src/session/channels/ch_control_audio.c
+@@ -60,7 +60,8 @@ void IHS_SessionChannelControlOnAudio(IHS_SessionChannel *channel, EStreamContro
+             break;
+         }
+         default: {
+-            abort();
++            IHS_SessionLog(session, IHS_LogLevelWarn, "Audio", "Unhandled audio control message %d", (int) type);
++            break;
+         }
+     }
+ }
 diff --git a/src/session/channels/ch_control_authentication.c b/src/session/channels/ch_control_authentication.c
 index fba00b5..4a7d4ca 100644
 --- a/src/session/channels/ch_control_authentication.c
@@ -8954,8 +9171,23 @@ index fba00b5..4a7d4ca 100644
 +        }
 +    }
  }
+diff --git a/src/session/channels/ch_control_microphone.c b/src/session/channels/ch_control_microphone.c
+index e5d8b1a..6536a99 100644
+--- a/src/session/channels/ch_control_microphone.c
++++ b/src/session/channels/ch_control_microphone.c
+@@ -60,7 +60,9 @@ void IHS_SessionChannelControlOnMicrophone(IHS_SessionChannel *channel, EStreamC
+             break;
+         }
+         default: {
+-            abort();
++            IHS_SessionLog(session, IHS_LogLevelWarn, "Microphone",
++                           "Unhandled microphone control message %d", (int) type);
++            break;
+         }
+     }
+ }
 diff --git a/src/session/channels/ch_control_negotiation.c b/src/session/channels/ch_control_negotiation.c
-index a943e46..728904c 100644
+index a943e46..7208614 100644
 --- a/src/session/channels/ch_control_negotiation.c
 +++ b/src/session/channels/ch_control_negotiation.c
 @@ -1,49 +1,17 @@
@@ -9009,7 +9241,16 @@ index a943e46..728904c 100644
      if (channel->session->state.connectionState != IHS_SessionConnectionStateNegotiating) {
          return;
      }
-@@ -75,9 +43,15 @@ void IHS_SessionChannelControlOnNegotiation(IHS_SessionChannel *channel, EStream
+@@ -69,15 +37,23 @@ void IHS_SessionChannelControlOnNegotiation(IHS_SessionChannel *channel, EStream
+             break;
+         }
+         default: {
+-            abort();
++            IHS_SessionLog(channel->session, IHS_LogLevelWarn, "Control",
++                           "Unhandled negotiation control message %d", (int) type);
++            break;
+         }
+     }
  }
  
  static void OnNegotiationInit(IHS_SessionChannel *channel, const CNegotiationInitMsg *message, uint16_t packetId) {
@@ -9026,7 +9267,7 @@ index a943e46..728904c 100644
      };
  
      IHS_Session *session = channel->session;
-@@ -85,18 +59,27 @@ static void OnNegotiationInit(IHS_SessionChannel *channel, const CNegotiationIni
+@@ -85,18 +61,27 @@ static void OnNegotiationInit(IHS_SessionChannel *channel, const CNegotiationIni
          session->callbacks.session->configuring(session, &ihsConf, session->callbackContexts.session);
      }
  
@@ -9056,7 +9297,7 @@ index a943e46..728904c 100644
              EStreamVideoCodec codec = message->supported_video_codecs[i];
              if (codec == k_EStreamVideoCodecHEVC) {
                  videoCodec = codec;
-@@ -104,8 +87,8 @@ static void OnNegotiationInit(IHS_SessionChannel *channel, const CNegotiationIni
+@@ -104,8 +89,8 @@ static void OnNegotiationInit(IHS_SessionChannel *channel, const CNegotiationIni
              }
          }
      }
@@ -9067,7 +9308,7 @@ index a943e46..728904c 100644
              EStreamVideoCodec codec = message->supported_video_codecs[i];
              if (codec == k_EStreamVideoCodecH264) {
                  videoCodec = codec;
-@@ -114,72 +97,81 @@ static void OnNegotiationInit(IHS_SessionChannel *channel, const CNegotiationIni
+@@ -114,72 +99,81 @@ static void OnNegotiationInit(IHS_SessionChannel *channel, const CNegotiationIni
          }
      }
  
@@ -9099,14 +9340,14 @@ index a943e46..728904c 100644
 +    const EStreamQualityPreference quality = (ihsConf.quality >= 1 && ihsConf.quality <= 3)
 +                                             ? (EStreamQualityPreference)ihsConf.quality
 +                                             : k_EStreamQualityBalanced;
-
+ 
 -    CStreamVideoMode *availableVideoModes[] = {&availableVideoMode};
 -    config.n_available_video_modes = 1;
 -    config.available_video_modes = availableVideoModes;
 +    IHS_SessionLog(session, IHS_LogLevelInfo, "Negotiation",
 +                   "Requesting codec=%d (enableHevc=%d) %ux%u@%u bitrate=%d kbps cap=%u kbps quality=%d",
 +                   (int)videoCodec, (int)ihsConf.enableHevc, width, height, fps, bitrate, capsBitrate, (int)quality);
-
+ 
 -    PROTOBUF_C_SET_VALUE(config, enable_remote_hid, 0);
 +    CNegotiatedConfig config = CNEGOTIATED_CONFIG__INIT;
 +    PROTOBUF_C_SET_VALUE(config, reliable_data, false);
@@ -9197,7 +9438,7 @@ index a943e46..728904c 100644
  
      CNegotiationSetConfigMsg response = CNEGOTIATION_SET_CONFIG_MSG__INIT;
      response.config = &config;
-@@ -192,6 +184,11 @@ static void OnNegotiationInit(IHS_SessionChannel *channel, const CNegotiationIni
+@@ -192,6 +186,11 @@ static void OnNegotiationInit(IHS_SessionChannel *channel, const CNegotiationIni
  
  static void OnNegotiationSetConfig(IHS_SessionChannel *channel, const CNegotiationSetConfigMsg *message,
                                     uint16_t packetId) {
@@ -9210,7 +9451,7 @@ index a943e46..728904c 100644
      IHS_SessionChannelControlSend(channel, k_EStreamControlNegotiationComplete,
                                    (const ProtobufCMessage *) &response, IHS_PACKET_ID_NEXT);
 diff --git a/src/session/channels/ch_control_video.c b/src/session/channels/ch_control_video.c
-index def1319..0168853 100644
+index def1319..f0d68ac 100644
 --- a/src/session/channels/ch_control_video.c
 +++ b/src/session/channels/ch_control_video.c
 @@ -1,33 +1,7 @@
@@ -9284,16 +9525,17 @@ index def1319..0168853 100644
              IHS_SessionChannelRemove(session, video->id);
              break;
          }
-@@ -63,7 +50,7 @@ void IHS_SessionChannelControlOnVideo(IHS_SessionChannel *channel, EStreamContro
+@@ -63,7 +50,8 @@ void IHS_SessionChannelControlOnVideo(IHS_SessionChannel *channel, EStreamContro
                  IHS_SessionLog(session, IHS_LogLevelWarn, "Video", "Malformed CVideoEncoderInfoMsg");
                  break;
              }
 -            IHS_SessionLog(session, IHS_LogLevelDebug, "Video", "VideoEncoderInfo(%s)", message->info);
-+            IHS_SessionLog(session, IHS_LogLevelInfo, "Video", "VideoEncoderInfo(%s)", message->info);
++            IHS_SessionLog(session, IHS_LogLevelInfo, "Video", "VideoEncoderInfo(%s)",
++                           message->info ? message->info : "");
              cvideo_encoder_info_msg__free_unpacked(message, NULL);
              break;
          }
-@@ -74,7 +61,7 @@ void IHS_SessionChannelControlOnVideo(IHS_SessionChannel *channel, EStreamContro
+@@ -74,7 +62,7 @@ void IHS_SessionChannelControlOnVideo(IHS_SessionChannel *channel, EStreamContro
                  IHS_SessionLog(session, IHS_LogLevelWarn, "Video", "Malformed CSetCaptureSizeMsg");
                  break;
              }
@@ -9302,7 +9544,7 @@ index def1319..0168853 100644
                             message->width, message->height);
              const IHS_StreamVideoCallbacks *callbacks = session->callbacks.video;
              if (callbacks && callbacks->setCaptureSize) {
-@@ -90,10 +77,6 @@ void IHS_SessionChannelControlOnVideo(IHS_SessionChannel *channel, EStreamContro
+@@ -90,10 +78,6 @@ void IHS_SessionChannelControlOnVideo(IHS_SessionChannel *channel, EStreamContro
                  IHS_SessionLog(session, IHS_LogLevelWarn, "Video", "Malformed CSetTargetFramerateMsg");
                  break;
              }
@@ -9313,7 +9555,7 @@ index def1319..0168853 100644
              uint32_t num, denom;
              if (message->has_framerate_numerator && message->has_framerate_denominator
                      && message->framerate_denominator != 0) {
-@@ -104,9 +87,6 @@ void IHS_SessionChannelControlOnVideo(IHS_SessionChannel *channel, EStreamContro
+@@ -104,9 +88,6 @@ void IHS_SessionChannelControlOnVideo(IHS_SessionChannel *channel, EStreamContro
                  denom = 1;
              }
              uint32_t reasons = message->has_reasons ? (message->reasons & ~0x20u) : 0;
@@ -9323,7 +9565,7 @@ index def1319..0168853 100644
              const IHS_StreamVideoCallbacks *callbacks = session->callbacks.video;
              if (callbacks && callbacks->setTargetFramerate) {
                  callbacks->setTargetFramerate(session, num, denom, reasons,
-@@ -116,13 +96,22 @@ void IHS_SessionChannelControlOnVideo(IHS_SessionChannel *channel, EStreamContro
+@@ -116,13 +97,22 @@ void IHS_SessionChannelControlOnVideo(IHS_SessionChannel *channel, EStreamContro
              break;
          }
          case k_EStreamControlSetTargetBitrate: {
@@ -9347,7 +9589,7 @@ index def1319..0168853 100644
              const IHS_StreamVideoCallbacks *callbacks = session->callbacks.video;
              if (callbacks && callbacks->setTargetBitrate) {
                  callbacks->setTargetBitrate(session, message->bitrate, session->callbackContexts.video);
-@@ -138,7 +127,6 @@ void IHS_SessionChannelControlOnVideo(IHS_SessionChannel *channel, EStreamContro
+@@ -138,7 +128,6 @@ void IHS_SessionChannelControlOnVideo(IHS_SessionChannel *channel, EStreamContro
                  break;
              }
              int32_t value = message->has_value ? message->value : 0;
@@ -9355,7 +9597,7 @@ index def1319..0168853 100644
              const IHS_StreamVideoCallbacks *callbacks = session->callbacks.video;
              if (callbacks && callbacks->setQualityOverride) {
                  callbacks->setQualityOverride(session, value, session->callbackContexts.video);
-@@ -154,7 +142,6 @@ void IHS_SessionChannelControlOnVideo(IHS_SessionChannel *channel, EStreamContro
+@@ -154,7 +143,6 @@ void IHS_SessionChannelControlOnVideo(IHS_SessionChannel *channel, EStreamContro
                  break;
              }
              int32_t value = message->has_value ? message->value : 0;
@@ -9363,7 +9605,7 @@ index def1319..0168853 100644
              const IHS_StreamVideoCallbacks *callbacks = session->callbacks.video;
              if (callbacks && callbacks->setBitrateOverride) {
                  callbacks->setBitrateOverride(session, value, session->callbackContexts.video);
-@@ -164,13 +151,6 @@ void IHS_SessionChannelControlOnVideo(IHS_SessionChannel *channel, EStreamContro
+@@ -164,17 +152,11 @@ void IHS_SessionChannelControlOnVideo(IHS_SessionChannel *channel, EStreamContro
          }
          case k_EStreamControlEnableHighResCapture:
          case k_EStreamControlDisableHighResCapture: {
@@ -9377,6 +9619,12 @@ index def1319..0168853 100644
              break;
          }
          default: {
+-            abort();
++            IHS_SessionLog(session, IHS_LogLevelWarn, "Video", "Unhandled video control message %d", (int) type);
++            break;
+         }
+     }
+ }
 diff --git a/src/session/channels/ch_data.c b/src/session/channels/ch_data.c
 index 20b34cb..9876bbd 100644
 --- a/src/session/channels/ch_data.c
@@ -9737,7 +9985,7 @@ index 09a81d6..8ac63bf 100644
      }
 +    session->channels[--session->numChannels] = NULL;
  }
-
+ 
  void IHS_SessionChannelReceivedPacket(IHS_SessionChannel *channel, IHS_SessionPacket *packet) {
 @@ -198,26 +197,34 @@ bool IHS_SessionChannelQueueFrame(IHS_SessionChannel *channel, IHS_SessionFrame
  }
@@ -9797,7 +10045,7 @@ index ec72707..e4ec9a0 100644
 @@ -217,6 +217,8 @@ bool IHS_SessionHIDSendReport(IHS_Session *session) {
      CHIDMessageFromRemote__DeviceInputReports reports = CHIDMESSAGE_FROM_REMOTE__DEVICE_INPUT_REPORTS__INIT;
      outMessage.reports = &reports;
-
+ 
 +    // Timer, input events and full-report requests share the same report list.
 +    IHS_MutexLock(session->hidReportMutex);
      // Snapshot the open device list once under devicesLock. The snapshot pointers stay
@@ -9810,7 +10058,7 @@ index ec72707..e4ec9a0 100644
 +    IHS_MutexUnlock(session->hidReportMutex);
      return ret;
  }
-
+ 
 @@ -288,7 +291,7 @@ static void HandleDeviceOpen(IHS_SessionChannel *channel, IHS_HIDManager *manage
      IHS_HIDManagedDevice *managed = IHS_HIDManagerOpenDevice(manager, cmd->info->path);
      if (managed == NULL) {
@@ -9828,7 +10076,7 @@ index ec72707..e4ec9a0 100644
 +    IHS_SessionLog(channel->session, IHS_LogLevelInfo, "HID", "Message %u: Open(path=%s, product_string=%s) => id=%u",
                     message->request_id, cmd->info->path, cmd->info->product_string, managed->id);
  }
-
+ 
 @@ -306,7 +309,7 @@ static void HandleDeviceClose(IHS_SessionChannel *channel, IHS_HIDManager *manag
                                const CHIDMessageToRemote *message) {
      CHIDMessageToRemote__DeviceClose *cmd = message->device_close;
@@ -9869,7 +10117,7 @@ index ec72707..e4ec9a0 100644
 @@ -507,8 +517,9 @@ static void HandleDeviceStartInputReports(IHS_SessionChannel *channel, IHS_HIDMa
          return;
      }
-
+ 
 -    IHS_HIDReportHolderSetReportLength(&managed->reportHolder, cmd->length);
      if (IHS_HIDDeviceStartInputReports(managed->device, cmd->length) == 0) {
 +        IHS_SessionLog(channel->session, IHS_LogLevelInfo, "HID",
@@ -9887,8 +10135,233 @@ index ec72707..e4ec9a0 100644
      PROTOBUF_C_P_SET_VALUE(info, caps_bits, capsBits);
  }
 \ No newline at end of file
+diff --git a/src/session/channels/fec_decoder.c b/src/session/channels/fec_decoder.c
+new file mode 100644
+index 0000000..67b39e9
+--- /dev/null
++++ b/src/session/channels/fec_decoder.c
+@@ -0,0 +1,185 @@
++#include "fec_decoder.h"
++#include <stdlib.h>
++#include <string.h>
++
++static bool g_gfInit = false;
++static uint8_t g_gfExp[512];
++static uint8_t g_gfLog[256];
++static uint8_t g_gfInv[256];
++
++static void GfInit(void) {
++    if (g_gfInit) return;
++    unsigned x = 1;
++    for (unsigned i = 0; i < 255; ++i) {
++        g_gfExp[i] = (uint8_t)x;
++        g_gfLog[x] = (uint8_t)i;
++        x <<= 1;
++        if (x & 0x100u) x ^= 0x11du;
++    }
++    for (unsigned i = 255; i < 512; ++i) g_gfExp[i] = g_gfExp[i - 255];
++    g_gfInv[0] = 0;
++    for (unsigned i = 1; i < 256; ++i) g_gfInv[i] = g_gfExp[255 - g_gfLog[i]];
++    g_gfInit = true;
++}
++
++static inline uint8_t GfMul(uint8_t a, uint8_t b) {
++    return (a && b) ? g_gfExp[(unsigned)g_gfLog[a] + (unsigned)g_gfLog[b]] : 0;
++}
++
++static void FecResetGroup(IHS_FecDecoder *dec) {
++    for (unsigned i = 0; i < IHS_FEC_MAX_SHARDS; ++i) {
++        if (dec->shards[i]) {
++            free(dec->shards[i]);
++            dec->shards[i] = NULL;
++        }
++        dec->present[i] = false;
++    }
++    dec->active = false;
++    dec->receivedCount = 0;
++}
++
++void IHS_FecDecoderInit(IHS_FecDecoder *dec) {
++    GfInit();
++    memset(dec, 0, sizeof(*dec));
++}
++
++void IHS_FecDecoderDeinit(IHS_FecDecoder *dec) {
++    FecResetGroup(dec);
++}
++
++static bool FecReconstruct(IHS_FecDecoder *dec) {
++    const unsigned k = dec->dataCount;
++    const unsigned m = dec->parityCount;
++    const unsigned S = dec->shardSize;
++    unsigned miss[IHS_FEC_MAX_PARITY];
++    unsigned par[IHS_FEC_MAX_PARITY];
++    unsigned r = 0, pN = 0;
++    for (unsigned j = 0; j < k; ++j) {
++        if (!dec->present[j]) {
++            if (r >= IHS_FEC_MAX_PARITY) return false;
++            miss[r++] = j;
++        }
++    }
++    if (r == 0) return true;
++    for (unsigned i = 0; i < m && pN < r; ++i) {
++        if (dec->present[k + i]) par[pN++] = i;
++    }
++    if (pN < r) return false;
++
++    uint8_t *rhs[IHS_FEC_MAX_PARITY] = {0};
++    for (unsigned a = 0; a < r; ++a) {
++        rhs[a] = malloc(S);
++        if (!rhs[a]) {
++            for (unsigned t = 0; t < a; ++t) free(rhs[t]);
++            return false;
++        }
++        memcpy(rhs[a], dec->shards[k + par[a]], S);
++        for (unsigned j = 0; j < k; ++j) {
++            if (!dec->present[j]) continue;
++            uint8_t coef = g_gfInv[(m + j) ^ par[a]];
++            const uint8_t *src = dec->shards[j];
++            for (unsigned b = 0; b < S; ++b) rhs[a][b] ^= GfMul(coef, src[b]);
++        }
++    }
++
++    uint8_t mat[IHS_FEC_MAX_PARITY][IHS_FEC_MAX_PARITY * 2];
++    for (unsigned a = 0; a < r; ++a) {
++        for (unsigned c = 0; c < r; ++c) {
++            mat[a][c] = g_gfInv[(m + miss[c]) ^ par[a]];
++            mat[a][r + c] = (a == c) ? 1 : 0;
++        }
++    }
++    for (unsigned col = 0; col < r; ++col) {
++        unsigned piv = col;
++        while (piv < r && mat[piv][col] == 0) ++piv;
++        if (piv == r) {
++            for (unsigned t = 0; t < r; ++t) free(rhs[t]);
++            return false;
++        }
++        if (piv != col) {
++            for (unsigned c = 0; c < 2 * r; ++c) {
++                uint8_t tmp = mat[col][c]; mat[col][c] = mat[piv][c]; mat[piv][c] = tmp;
++            }
++        }
++        uint8_t invPiv = g_gfInv[mat[col][col]];
++        for (unsigned c = 0; c < 2 * r; ++c) mat[col][c] = GfMul(mat[col][c], invPiv);
++        for (unsigned row = 0; row < r; ++row) {
++            if (row == col || mat[row][col] == 0) continue;
++            uint8_t f = mat[row][col];
++            for (unsigned c = 0; c < 2 * r; ++c) mat[row][c] ^= GfMul(f, mat[col][c]);
++        }
++    }
++
++    for (unsigned c = 0; c < r; ++c) {
++        uint8_t *dst = calloc(1, S);
++        if (!dst) {
++            for (unsigned t = 0; t < r; ++t) free(rhs[t]);
++            return false;
++        }
++        for (unsigned a = 0; a < r; ++a) {
++            uint8_t coef = mat[c][r + a];
++            for (unsigned b = 0; b < S; ++b) dst[b] ^= GfMul(coef, rhs[a][b]);
++        }
++        dec->shards[miss[c]] = dst;
++        dec->present[miss[c]] = true;
++    }
++    for (unsigned t = 0; t < r; ++t) free(rhs[t]);
++    return true;
++}
++
++bool IHS_FecDecoderAddPacket(IHS_FecDecoder *dec, uint16_t groupId, uint16_t shardIdx,
++                             const uint8_t *body, size_t bodyLen,
++                             uint8_t **outBuf, size_t *outLen) {
++    if (!dec || !body || bodyLen < 9 || !outBuf || !outLen) return false;
++    if (dec->hasDelivered && (int16_t)(groupId - dec->lastDeliveredGroup) <= 0) return false;
++
++    uint32_t L = (uint32_t)body[0] | ((uint32_t)body[1] << 8) | ((uint32_t)body[2] << 16) | ((uint32_t)body[3] << 24);
++    uint16_t S = (uint16_t)body[4] | ((uint16_t)body[5] << 8);
++    uint16_t m = (uint16_t)body[6] | ((uint16_t)body[7] << 8);
++    if (L == 0 || S == 0 || S > IHS_FEC_MAX_SHARD_SIZE || bodyLen != (size_t)S + 8u) return false;
++    uint32_t k = (L + S - 1u) / S;
++    if (k == 0 || k + m > IHS_FEC_MAX_SHARDS || shardIdx >= k + m || m > IHS_FEC_MAX_PARITY) return false;
++
++    if (!dec->active || dec->activeGroup != groupId) {
++        FecResetGroup(dec);
++        dec->active = true;
++        dec->activeGroup = groupId;
++        dec->msgLen = L;
++        dec->shardSize = S;
++        dec->dataCount = (uint16_t)k;
++        dec->parityCount = m;
++    } else if (dec->msgLen != L || dec->shardSize != S || dec->dataCount != k || dec->parityCount != m) {
++        return false;
++    }
++    if (dec->present[shardIdx]) return false;
++
++    dec->shards[shardIdx] = malloc(S);
++    if (!dec->shards[shardIdx]) return false;
++    memcpy(dec->shards[shardIdx], body + 8, S);
++    dec->present[shardIdx] = true;
++    dec->receivedCount++;
++
++    if (dec->receivedCount < dec->dataCount) return false;
++    if (!FecReconstruct(dec)) {
++        FecResetGroup(dec);
++        return false;
++    }
++
++    uint8_t *assembled = malloc(L);
++    if (!assembled) {
++        FecResetGroup(dec);
++        return false;
++    }
++    size_t pos = 0;
++    for (unsigned j = 0; j < k && pos < L; ++j) {
++        size_t chunk = (L - pos < S) ? (L - pos) : S;
++        memcpy(assembled + pos, dec->shards[j], chunk);
++        pos += chunk;
++    }
++    dec->hasDelivered = true;
++    dec->lastDeliveredGroup = groupId;
++    FecResetGroup(dec);
++    *outBuf = assembled;
++    *outLen = L;
++    return true;
++}
+diff --git a/src/session/channels/fec_decoder.h b/src/session/channels/fec_decoder.h
+new file mode 100644
+index 0000000..59b8269
+--- /dev/null
++++ b/src/session/channels/fec_decoder.h
+@@ -0,0 +1,28 @@
++#pragma once
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#define IHS_FEC_MAX_SHARDS 255u
++#define IHS_FEC_MAX_PARITY 64u
++#define IHS_FEC_MAX_SHARD_SIZE 2048u
++
++typedef struct IHS_FecDecoder {
++    bool hasDelivered;
++    uint16_t lastDeliveredGroup;
++    bool active;
++    uint16_t activeGroup;
++    uint32_t msgLen;
++    uint16_t shardSize;
++    uint16_t dataCount;
++    uint16_t parityCount;
++    uint16_t receivedCount;
++    bool present[IHS_FEC_MAX_SHARDS];
++    uint8_t *shards[IHS_FEC_MAX_SHARDS];
++} IHS_FecDecoder;
++
++void IHS_FecDecoderInit(IHS_FecDecoder *dec);
++void IHS_FecDecoderDeinit(IHS_FecDecoder *dec);
++bool IHS_FecDecoderAddPacket(IHS_FecDecoder *dec, uint16_t groupId, uint16_t shardIdx,
++                             const uint8_t *body, size_t bodyLen,
++                             uint8_t **outBuf, size_t *outLen);
 diff --git a/src/session/channels/video/ch_data_video.c b/src/session/channels/video/ch_data_video.c
-index d90ee90..e9e05f5 100644
+index d90ee90..5067c9f 100644
 --- a/src/session/channels/video/ch_data_video.c
 +++ b/src/session/channels/video/ch_data_video.c
 @@ -56,7 +56,7 @@ typedef struct IHS_SessionChannelVideo {
@@ -9963,7 +10436,7 @@ index d90ee90..e9e05f5 100644
      }
 @@ -276,6 +271,11 @@ static void DataReceived(IHS_SessionChannel *channel, const IHS_SessionDataFrame
      }
-
+ 
      if (AssembleFrame(channel)) {
 +        // Report the completed frame's ID, which can differ from the fragment
 +        // that unblocked assembly. The receive sample starts at assembly.
@@ -10042,7 +10515,20 @@ index d90ee90..e9e05f5 100644
      size_t clearedCount = IHS_VideoPartialFramesClear(&channel->frame.partial);
      if (clearedCount > 0) {
          IHS_SessionLog(((IHS_SessionChannel *) channel)->session, IHS_LogLevelWarn, "Video",
-@@ -439,12 +454,14 @@ static IHS_StreamVideoSubmitResult SubmitFrame(IHS_SessionChannel *channel, IHS_
+@@ -421,9 +436,10 @@ static void AppendToFrameBuffer(IHS_SessionChannelVideo *channel, const IHS_Buff
+             IHS_SessionVideoFrameAppendHEVC(&channel->frame.buffer, IHS_BufferPointer(data), data->size, header);
+             break;
+         default: {
+-            IHS_SessionLog(((IHS_SessionChannel *) channel)->session, IHS_LogLevelFatal, "Video",
++            IHS_SessionLog(((IHS_SessionChannel *) channel)->session, IHS_LogLevelError, "Video",
+                            "Unsupported codec %u", channel->config.codec);
+-            abort();
++            IHS_SessionDisconnect(((IHS_SessionChannel *) channel)->session);
++            return;
+         }
+     }
+     if (header->flags & VideoFrameFlagKeyFrame) {
+@@ -439,12 +455,14 @@ static IHS_StreamVideoSubmitResult SubmitFrame(IHS_SessionChannel *channel, IHS_
          return IHS_StreamVideoSubmitOK;
      }
      void *context = session->callbackContexts.video;
@@ -10060,7 +10546,7 @@ index d90ee90..e9e05f5 100644
      } else if (result == IHS_StreamVideoSubmitError) {
          IHS_SessionLog(session, IHS_LogLevelError, "Video", "Decoder reported unrecoverable error.");
          IHS_SessionDisconnect(session);
-@@ -493,6 +510,7 @@ static uint64_t ReportVideoStats(int runCount, void *data) {
+@@ -493,6 +511,7 @@ static uint64_t ReportVideoStats(int runCount, void *data) {
      /* Pull the accumulator snapshot under the aggregator's lock by walking it
       * directly; the drain already populated it. Build the repeated
       * accumulated_stats field with one row per non-empty slot. */
@@ -10068,7 +10554,7 @@ index d90ee90..e9e05f5 100644
      IHS_FrameStatsAccumulator *accum = &session->frameStats->accumulator;
      CFrameStatAccumulatedValue accumRows[IHS_FRAME_STATS_ACCUM_SLOTS];
      CFrameStatAccumulatedValue *accumPtrs[IHS_FRAME_STATS_ACCUM_SLOTS];
-@@ -523,8 +541,9 @@ static uint64_t ReportVideoStats(int runCount, void *data) {
+@@ -523,8 +542,9 @@ static uint64_t ReportVideoStats(int runCount, void *data) {
      message.n_accumulated_stats = rowCount;
      message.accumulated_stats = accumPtrs;
  
@@ -10607,7 +11093,7 @@ index 2cd889e..c42eb96 100644
  }
 @@ -113,15 +143,22 @@ void IHS_SessionThreadedJoin(IHS_Session *session) {
  }
-
+ 
  void IHS_SessionDestroy(IHS_Session *session) {
 +    // Join media workers while their control and statistics channels are alive.
 +    while (session->numChannels > 3) {
@@ -10769,7 +11255,7 @@ index 2cd889e..c42eb96 100644
 +            return;
          }
          IHS_MutexUnlock(session->sendQueueMutex);
-
+ 
 diff --git a/src/session/session_pri.h b/src/session/session_pri.h
 index b96f171..29be47f 100644
 --- a/src/session/session_pri.h
@@ -11399,231 +11885,6 @@ index 71e9352..5e9d4e6 100644
 +uint16_t IHS_SessionPacketsWindowContiguousId(const IHS_SessionPacketsWindow *window);
 +
 +bool IHS_SessionPacketsWindowMediaFeedback(const IHS_SessionPacketsWindow *window, IHS_MediaFeedback *feedback);
-diff --git a/src/session/channels/fec_decoder.c b/src/session/channels/fec_decoder.c
-new file mode 100644
-index 0000000..67b39e9
---- /dev/null
-+++ b/src/session/channels/fec_decoder.c
-@@ -0,0 +1,185 @@
-+#include "fec_decoder.h"
-+#include <stdlib.h>
-+#include <string.h>
-+
-+static bool g_gfInit = false;
-+static uint8_t g_gfExp[512];
-+static uint8_t g_gfLog[256];
-+static uint8_t g_gfInv[256];
-+
-+static void GfInit(void) {
-+    if (g_gfInit) return;
-+    unsigned x = 1;
-+    for (unsigned i = 0; i < 255; ++i) {
-+        g_gfExp[i] = (uint8_t)x;
-+        g_gfLog[x] = (uint8_t)i;
-+        x <<= 1;
-+        if (x & 0x100u) x ^= 0x11du;
-+    }
-+    for (unsigned i = 255; i < 512; ++i) g_gfExp[i] = g_gfExp[i - 255];
-+    g_gfInv[0] = 0;
-+    for (unsigned i = 1; i < 256; ++i) g_gfInv[i] = g_gfExp[255 - g_gfLog[i]];
-+    g_gfInit = true;
-+}
-+
-+static inline uint8_t GfMul(uint8_t a, uint8_t b) {
-+    return (a && b) ? g_gfExp[(unsigned)g_gfLog[a] + (unsigned)g_gfLog[b]] : 0;
-+}
-+
-+static void FecResetGroup(IHS_FecDecoder *dec) {
-+    for (unsigned i = 0; i < IHS_FEC_MAX_SHARDS; ++i) {
-+        if (dec->shards[i]) {
-+            free(dec->shards[i]);
-+            dec->shards[i] = NULL;
-+        }
-+        dec->present[i] = false;
-+    }
-+    dec->active = false;
-+    dec->receivedCount = 0;
-+}
-+
-+void IHS_FecDecoderInit(IHS_FecDecoder *dec) {
-+    GfInit();
-+    memset(dec, 0, sizeof(*dec));
-+}
-+
-+void IHS_FecDecoderDeinit(IHS_FecDecoder *dec) {
-+    FecResetGroup(dec);
-+}
-+
-+static bool FecReconstruct(IHS_FecDecoder *dec) {
-+    const unsigned k = dec->dataCount;
-+    const unsigned m = dec->parityCount;
-+    const unsigned S = dec->shardSize;
-+    unsigned miss[IHS_FEC_MAX_PARITY];
-+    unsigned par[IHS_FEC_MAX_PARITY];
-+    unsigned r = 0, pN = 0;
-+    for (unsigned j = 0; j < k; ++j) {
-+        if (!dec->present[j]) {
-+            if (r >= IHS_FEC_MAX_PARITY) return false;
-+            miss[r++] = j;
-+        }
-+    }
-+    if (r == 0) return true;
-+    for (unsigned i = 0; i < m && pN < r; ++i) {
-+        if (dec->present[k + i]) par[pN++] = i;
-+    }
-+    if (pN < r) return false;
-+
-+    uint8_t *rhs[IHS_FEC_MAX_PARITY] = {0};
-+    for (unsigned a = 0; a < r; ++a) {
-+        rhs[a] = malloc(S);
-+        if (!rhs[a]) {
-+            for (unsigned t = 0; t < a; ++t) free(rhs[t]);
-+            return false;
-+        }
-+        memcpy(rhs[a], dec->shards[k + par[a]], S);
-+        for (unsigned j = 0; j < k; ++j) {
-+            if (!dec->present[j]) continue;
-+            uint8_t coef = g_gfInv[(m + j) ^ par[a]];
-+            const uint8_t *src = dec->shards[j];
-+            for (unsigned b = 0; b < S; ++b) rhs[a][b] ^= GfMul(coef, src[b]);
-+        }
-+    }
-+
-+    uint8_t mat[IHS_FEC_MAX_PARITY][IHS_FEC_MAX_PARITY * 2];
-+    for (unsigned a = 0; a < r; ++a) {
-+        for (unsigned c = 0; c < r; ++c) {
-+            mat[a][c] = g_gfInv[(m + miss[c]) ^ par[a]];
-+            mat[a][r + c] = (a == c) ? 1 : 0;
-+        }
-+    }
-+    for (unsigned col = 0; col < r; ++col) {
-+        unsigned piv = col;
-+        while (piv < r && mat[piv][col] == 0) ++piv;
-+        if (piv == r) {
-+            for (unsigned t = 0; t < r; ++t) free(rhs[t]);
-+            return false;
-+        }
-+        if (piv != col) {
-+            for (unsigned c = 0; c < 2 * r; ++c) {
-+                uint8_t tmp = mat[col][c]; mat[col][c] = mat[piv][c]; mat[piv][c] = tmp;
-+            }
-+        }
-+        uint8_t invPiv = g_gfInv[mat[col][col]];
-+        for (unsigned c = 0; c < 2 * r; ++c) mat[col][c] = GfMul(mat[col][c], invPiv);
-+        for (unsigned row = 0; row < r; ++row) {
-+            if (row == col || mat[row][col] == 0) continue;
-+            uint8_t f = mat[row][col];
-+            for (unsigned c = 0; c < 2 * r; ++c) mat[row][c] ^= GfMul(f, mat[col][c]);
-+        }
-+    }
-+
-+    for (unsigned c = 0; c < r; ++c) {
-+        uint8_t *dst = calloc(1, S);
-+        if (!dst) {
-+            for (unsigned t = 0; t < r; ++t) free(rhs[t]);
-+            return false;
-+        }
-+        for (unsigned a = 0; a < r; ++a) {
-+            uint8_t coef = mat[c][r + a];
-+            for (unsigned b = 0; b < S; ++b) dst[b] ^= GfMul(coef, rhs[a][b]);
-+        }
-+        dec->shards[miss[c]] = dst;
-+        dec->present[miss[c]] = true;
-+    }
-+    for (unsigned t = 0; t < r; ++t) free(rhs[t]);
-+    return true;
-+}
-+
-+bool IHS_FecDecoderAddPacket(IHS_FecDecoder *dec, uint16_t groupId, uint16_t shardIdx,
-+                             const uint8_t *body, size_t bodyLen,
-+                             uint8_t **outBuf, size_t *outLen) {
-+    if (!dec || !body || bodyLen < 9 || !outBuf || !outLen) return false;
-+    if (dec->hasDelivered && (int16_t)(groupId - dec->lastDeliveredGroup) <= 0) return false;
-+
-+    uint32_t L = (uint32_t)body[0] | ((uint32_t)body[1] << 8) | ((uint32_t)body[2] << 16) | ((uint32_t)body[3] << 24);
-+    uint16_t S = (uint16_t)body[4] | ((uint16_t)body[5] << 8);
-+    uint16_t m = (uint16_t)body[6] | ((uint16_t)body[7] << 8);
-+    if (L == 0 || S == 0 || S > IHS_FEC_MAX_SHARD_SIZE || bodyLen != (size_t)S + 8u) return false;
-+    uint32_t k = (L + S - 1u) / S;
-+    if (k == 0 || k + m > IHS_FEC_MAX_SHARDS || shardIdx >= k + m || m > IHS_FEC_MAX_PARITY) return false;
-+
-+    if (!dec->active || dec->activeGroup != groupId) {
-+        FecResetGroup(dec);
-+        dec->active = true;
-+        dec->activeGroup = groupId;
-+        dec->msgLen = L;
-+        dec->shardSize = S;
-+        dec->dataCount = (uint16_t)k;
-+        dec->parityCount = m;
-+    } else if (dec->msgLen != L || dec->shardSize != S || dec->dataCount != k || dec->parityCount != m) {
-+        return false;
-+    }
-+    if (dec->present[shardIdx]) return false;
-+
-+    dec->shards[shardIdx] = malloc(S);
-+    if (!dec->shards[shardIdx]) return false;
-+    memcpy(dec->shards[shardIdx], body + 8, S);
-+    dec->present[shardIdx] = true;
-+    dec->receivedCount++;
-+
-+    if (dec->receivedCount < dec->dataCount) return false;
-+    if (!FecReconstruct(dec)) {
-+        FecResetGroup(dec);
-+        return false;
-+    }
-+
-+    uint8_t *assembled = malloc(L);
-+    if (!assembled) {
-+        FecResetGroup(dec);
-+        return false;
-+    }
-+    size_t pos = 0;
-+    for (unsigned j = 0; j < k && pos < L; ++j) {
-+        size_t chunk = (L - pos < S) ? (L - pos) : S;
-+        memcpy(assembled + pos, dec->shards[j], chunk);
-+        pos += chunk;
-+    }
-+    dec->hasDelivered = true;
-+    dec->lastDeliveredGroup = groupId;
-+    FecResetGroup(dec);
-+    *outBuf = assembled;
-+    *outLen = L;
-+    return true;
-+}
-diff --git a/src/session/channels/fec_decoder.h b/src/session/channels/fec_decoder.h
-new file mode 100644
-index 0000000..59b8269
---- /dev/null
-+++ b/src/session/channels/fec_decoder.h
-@@ -0,0 +1,28 @@
-+#pragma once
-+#include <stdbool.h>
-+#include <stddef.h>
-+#include <stdint.h>
-+
-+#define IHS_FEC_MAX_SHARDS 255u
-+#define IHS_FEC_MAX_PARITY 64u
-+#define IHS_FEC_MAX_SHARD_SIZE 2048u
-+
-+typedef struct IHS_FecDecoder {
-+    bool hasDelivered;
-+    uint16_t lastDeliveredGroup;
-+    bool active;
-+    uint16_t activeGroup;
-+    uint32_t msgLen;
-+    uint16_t shardSize;
-+    uint16_t dataCount;
-+    uint16_t parityCount;
-+    uint16_t receivedCount;
-+    bool present[IHS_FEC_MAX_SHARDS];
-+    uint8_t *shards[IHS_FEC_MAX_SHARDS];
-+} IHS_FecDecoder;
-+
-+void IHS_FecDecoderInit(IHS_FecDecoder *dec);
-+void IHS_FecDecoderDeinit(IHS_FecDecoder *dec);
-+bool IHS_FecDecoderAddPacket(IHS_FecDecoder *dec, uint16_t groupId, uint16_t shardIdx,
-+                             const uint8_t *body, size_t bodyLen,
-+                             uint8_t **outBuf, size_t *outLen);
 diff --git a/tests/session/test_frame_stats.c b/tests/session/test_frame_stats.c
 index 3220801..fbc9e1f 100644
 --- a/tests/session/test_frame_stats.c

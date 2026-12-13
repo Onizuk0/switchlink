@@ -54,6 +54,9 @@ public:
 
     void set_connect_callback(std::function<void(uint64_t)> cb) { on_connect_ = std::move(cb); }
     void set_scan_hosts_callback(std::function<void()> cb) { on_scan_hosts_ = std::move(cb); }
+    void set_resume_discovery_callback(std::function<void()> cb) { on_resume_discovery_ = std::move(cb); }
+    void set_stream_pin_requester(std::function<bool(bool&, std::string&)> cb) { on_take_pin_prompt_ = std::move(cb); }
+    void set_stream_pin_submitter(std::function<void(const std::string&)> cb) { on_submit_stream_pin_ = std::move(cb); }
     void set_forget_host_callback(std::function<bool(const SavedHost&)> cb) { on_forget_host_ = std::move(cb); }
     void set_net_test_callback(std::function<void()> cb) { on_net_test_ = std::move(cb); }
     void set_disconnect_callback(std::function<void()> cb) { on_disconnect_ = std::move(cb); }
@@ -111,6 +114,7 @@ private:
     const FontGroup& fonts_for_lang(int lang_idx) const;
 
     int current_tab_row_count() const;
+    int main_host_tile_count() const;
     int main_tile_count() const;
     void switch_settings_tab(int delta);
     void apply_net_test_recommendations();
@@ -141,6 +145,7 @@ private:
     std::string filter_display_name(VideoFilter f) const;
     std::string bitrate_display_name(int kbps) const;
     void open_manual_ip_keyboard();
+    void prompt_host_stream_pin(bool rejected, const std::string& host_name);
     bool poll_stream_sdl_events();
     void handle_side_menu_action(int btn);
     void render_side_menu();
@@ -248,6 +253,9 @@ private:
 
     std::function<void(uint64_t)> on_connect_;
     std::function<void()> on_scan_hosts_;
+    std::function<void()> on_resume_discovery_;
+    std::function<bool(bool&, std::string&)> on_take_pin_prompt_;
+    std::function<void(const std::string&)> on_submit_stream_pin_;
     std::function<bool(const SavedHost&)> on_forget_host_;
     std::function<void()> on_net_test_;
     std::function<void()> on_disconnect_;

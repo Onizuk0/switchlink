@@ -72,6 +72,15 @@ int main(int argc, char* argv[]) {
     ui.set_scan_hosts_callback([&]() {
         steam_client.start_discovery_only(true);
     });
+    ui.set_resume_discovery_callback([&]() {
+        steam_client.start_discovery_only(false);
+    });
+    ui.set_stream_pin_requester([&](bool& rejected, std::string& host_name) {
+        return steam_client.take_stream_pin_prompt(rejected, host_name);
+    });
+    ui.set_stream_pin_submitter([&](const std::string& pin) {
+        steam_client.submit_stream_pin(pin);
+    });
     ui.set_forget_host_callback([&](const SavedHost& host) { return steam_client.forget_host(host); });
     ui.set_net_test_callback([&]() {
         steam_client.start_network_test();

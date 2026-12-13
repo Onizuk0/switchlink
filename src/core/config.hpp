@@ -83,6 +83,7 @@ struct SavedHost {
     bool paired = false;
     bool connected_once = false;
     std::string wake_mac = {};
+    uint16_t port = 0;
 };
 
 struct GameProfile {
@@ -167,7 +168,8 @@ struct AppConfig {
     const GameProfile* find_game_profile(uint64_t game_id) const;
     void save_game_profile(const GameProfile& profile);
     void remove_game_profile(uint64_t game_id);
-    bool mark_host_connected_once(const std::string& ip);
+    bool mark_host_connected_once(const std::string& ip, uint64_t client_id = 0);
+    static bool is_valid_stream_pin(const std::string& pin);
 
     bool save(const std::string& path) const;
     bool load(const std::string& path);

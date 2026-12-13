@@ -303,6 +303,7 @@ void AppConfig::upsert_saved_host(const SavedHost& host) {
             existing.paired = existing.paired || host.paired;
             existing.connected_once = existing.connected_once || host.connected_once;
             if (!host.wake_mac.empty()) existing.wake_mac = host.wake_mac;
+            if (host.port != 0) existing.port = host.port;
             return;
         }
     }
@@ -359,15 +360,22 @@ std::vector<RecentGame> AppConfig::recent_games_for_selected() const {
 }
 
 
-bool AppConfig::mark_host_connected_once(const std::string& ip) {
+bool AppConfig::mark_host_connected_once(const std::string& ip, uint64_t client_id) {
     for (auto& h : saved_hosts) {
-        if (h.ip == ip && (ip != selected_host_ip || matches_selection(h))) {
+        const bool match = client_id ? (h.client_id == client_id)
+                                     : (h.ip == ip && (ip != selected_host_ip || matches_selection(h)));
+        if (match) {
             const bool first_time = !h.connected_once;
             h.connected_once = true;
             return first_time;
         }
     }
     return true;
+}
+
+bool AppConfig::is_valid_stream_pin(const std::string& pin) {
+    if (pin.size() < 4 || pin.size() > 8) return false;
+    return std::all_of(pin.begin(), pin.end(), [](unsigned char c) { return c >= '0' && c <= '9'; });
 }
 
 const SavedHost* AppConfig::find_saved_host(const std::string& ip, uint64_t id) const {
@@ -404,7 +412,8 @@ bool AppConfig::save(const std::string& path) const {
         std::filesystem::create_directories(p.parent_path(), ec);
     }
 
-    std::ofstream out(path, std::ios::trunc);
+    const std::string tmp_path = path + ".tmp";
+    std::ofstream out(tmp_path, std::ios::trunc);
     if (!out.is_open()) {
         return false;
     }
@@ -450,6 +459,9 @@ bool AppConfig::save(const std::string& path) const {
                   << saved_hosts[i].client_id << "|"
                   << (saved_hosts[i].paired ? "1" : "0") << "|" << (saved_hosts[i].connected_once ? "1" : "0")
                   << "|" << sanitize_field(saved_hosts[i].wake_mac);
+        if (saved_hosts[i].port != 0) {
+            hosts_oss << "|" << saved_hosts[i].port;
+        }
     }
     out << "saved_hosts=" << hosts_oss.str() << "\n";
 
@@ -466,8 +478,27 @@ bool AppConfig::save(const std::string& path) const {
         write_game_mode(out, profile.docked);
         out << '\n';
     }
+    out.flush();
+    const bool ok = out.good();
     out.close();
-    return out.good();
+    if (!ok) {
+        std::error_code ec;
+        std::filesystem::remove(tmp_path, ec);
+        return false;
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp_path, path, ec);
+    if (ec) {
+        ec.clear();
+        std::filesystem::remove(path, ec);
+        ec.clear();
+        std::filesystem::rename(tmp_path, path, ec);
+        if (ec) {
+            std::filesystem::remove(tmp_path, ec);
+            return false;
+        }
+    }
+    return true;
 }
 
 bool AppConfig::load(const std::string& path) {
@@ -583,13 +614,14 @@ bool AppConfig::load(const std::string& path) {
                 item = trim(item);
                 if (item.empty()) continue;
                 std::stringstream iss(item);
-                std::string h_name, h_ip, h_id, h_paired, h_conn, h_mac;
+                std::string h_name, h_ip, h_id, h_paired, h_conn, h_mac, h_port;
                 std::getline(iss, h_name, '|');
                 std::getline(iss, h_ip, '|');
                 std::getline(iss, h_id, '|');
                 std::getline(iss, h_paired, '|');
                 std::getline(iss, h_conn, '|');
                 std::getline(iss, h_mac, '|');
+                std::getline(iss, h_port, '|');
                 SavedHost sh;
                 sh.hostname = trim(h_name);
                 sh.ip = trim(h_ip);
@@ -598,6 +630,14 @@ bool AppConfig::load(const std::string& path) {
                 sh.connected_once = (trim(h_conn) == "1");
                 std::array<uint8_t, 6> mac;
                 if (parse_mac_address(h_mac, mac)) sh.wake_mac = h_mac;
+                if (!h_port.empty()) {
+                    try {
+                        const int port_num = std::stoi(trim(h_port));
+                        if (port_num > 0 && port_num <= 65535) {
+                            sh.port = static_cast<uint16_t>(port_num);
+                        }
+                    } catch (...) {}
+                }
                 if (!sh.ip.empty()) {
                     saved_hosts.push_back(sh);
                 }

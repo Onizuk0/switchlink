@@ -77,7 +77,8 @@ bool I18n::save(const std::string& json_path) const {
         std::error_code ec;
         std::filesystem::create_directories(p.parent_path(), ec);
     }
-    std::ofstream out(json_path, std::ios::trunc);
+    const std::string tmp_path = json_path + ".tmp";
+    std::ofstream out(tmp_path, std::ios::trunc);
     if (!out.is_open()) return false;
 
     out << "{\n";
@@ -93,7 +94,27 @@ bool I18n::save(const std::string& json_path) const {
         out << "]" << (k + 1 < key_order_.size() ? "," : "") << "\n";
     }
     out << "}\n";
-    return out.good();
+    out.flush();
+    const bool ok = out.good();
+    out.close();
+    if (!ok) {
+        std::error_code ec;
+        std::filesystem::remove(tmp_path, ec);
+        return false;
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp_path, json_path, ec);
+    if (ec) {
+        ec.clear();
+        std::filesystem::remove(json_path, ec);
+        ec.clear();
+        std::filesystem::rename(tmp_path, json_path, ec);
+        if (ec) {
+            std::filesystem::remove(tmp_path, ec);
+            return false;
+        }
+    }
+    return true;
 }
 
 bool I18n::parse_json(const std::string& content, size_t& out_keys_loaded) {
@@ -191,7 +212,15 @@ bool I18n::load_or_create(const std::string& json_path) {
         ss << in.rdbuf();
         in.close();
         size_t loaded_keys = 0;
-        if (parse_json(ss.str(), loaded_keys) && loaded_keys >= builtin_count) {
+        const bool parsed = parse_json(ss.str(), loaded_keys);
+        bool migrated = false;
+        auto users_it = table_.find("tab_main_users");
+        if (users_it != table_.end() && users_it->second[0] == "Computers" &&
+            users_it->second[1] == "Пользователи") {
+            users_it->second[1] = "Компьютеры";
+            migrated = true;
+        }
+        if (parsed && loaded_keys >= builtin_count && !migrated) {
             return true;
         }
     }

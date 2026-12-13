@@ -622,7 +622,10 @@ DekoTexture* DekoRenderer::create_rgba_texture(const void* rgba, int width, int 
 }
 
 bool DekoRenderer::update_rgba_texture(DekoTexture* tex, const void* rgba, int width, int height, int src_pitch) {
-    if (!device_ || !tex || !rgba || width <= 0 || height <= 0) return false;
+    if (!device_ || !tex || !rgba || width <= 0 || height <= 0 || width > 4096 || height > 4096 ||
+        src_pitch < width * 4) {
+        return false;
+    }
     const uint32_t stride = align_up(static_cast<uint32_t>(width) * 4u, 64u);
     DkImageLayoutMaker maker;
     dkImageLayoutMakerDefaults(&maker, device_);

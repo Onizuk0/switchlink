@@ -27,10 +27,33 @@ inline bool write_host_key(const std::filesystem::path& dir, uint64_t host, uint
     if (!host) return false;
     uint8_t previous[32]{};
     if (read_host_key(dir, host, device, previous) && !std::memcmp(key, previous, sizeof(key))) return true;
-    std::ofstream out(host_key_path(dir, host), std::ios::binary | std::ios::trunc);
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    const auto target = host_key_path(dir, host);
+    const auto tmp = std::filesystem::path(target.string() + ".tmp");
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) return false;
     out.write(reinterpret_cast<const char*>(&device), sizeof(device));
     out.write(reinterpret_cast<const char*>(key), sizeof(key));
+    out.flush();
+    const bool ok = out.good();
     out.close();
-    return out.good();
+    if (!ok) {
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    ec.clear();
+    std::filesystem::rename(tmp, target, ec);
+    if (ec) {
+        ec.clear();
+        std::filesystem::remove(target, ec);
+        ec.clear();
+        std::filesystem::rename(tmp, target, ec);
+        if (ec) {
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
+    }
+    return true;
 }
 } // namespace switchlink

@@ -34,8 +34,6 @@ size_t curl_write_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
 }
 
 bool download_https_url(const std::string& url, CurlBuf& out, const std::atomic<bool>& cancelled) {
-    static bool curl_inited = false;
-    if (!curl_inited) { curl_global_init(CURL_GLOBAL_DEFAULT); curl_inited = true; }
     CURL* c = curl_easy_init();
     if (!c) return false;
     curl_easy_setopt(c, CURLOPT_URL, url.c_str());
@@ -43,7 +41,11 @@ bool download_https_url(const std::string& url, CurlBuf& out, const std::atomic<
     curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS, 3000L);
     curl_easy_setopt(c, CURLOPT_TIMEOUT_MS, 7000L);
     curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 0L);
+    curl_easy_setopt(c, CURLOPT_MAXREDIRS, 4L);
+    curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L);
+    curl_easy_setopt(c, CURLOPT_PROTOCOLS, static_cast<long>(CURLPROTO_HTTPS));
+    curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS, static_cast<long>(CURLPROTO_HTTPS));
     curl_easy_setopt(c, CURLOPT_USERAGENT, "SwitchLink/1.0");
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, curl_write_cb);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &out);
@@ -94,9 +96,24 @@ bool CoverLoader::ensure_cover_cached(uint64_t game_id, const std::atomic<bool>&
         if (download_https_url(u, buf, cancelled)) { ok = true; break; }
     }
     if (ok) {
-        if (FILE* f = std::fopen(path.c_str(), "wb")) {
-            std::fwrite(buf.data, 1, buf.size, f);
+        const std::string tmp_path = path + ".tmp";
+        bool wrote = false;
+        if (FILE* f = std::fopen(tmp_path.c_str(), "wb")) {
+            wrote = (std::fwrite(buf.data, 1, buf.size, f) == buf.size) && (std::fflush(f) == 0);
             std::fclose(f);
+        }
+        if (wrote) {
+            std::filesystem::rename(tmp_path, path, ec);
+            if (ec) {
+                ec.clear();
+                std::filesystem::remove(path, ec);
+                ec.clear();
+                std::filesystem::rename(tmp_path, path, ec);
+            }
+        }
+        if (!wrote || ec) {
+            std::filesystem::remove(tmp_path, ec);
+            ok = false;
         }
     }
     std::free(buf.data);
@@ -128,11 +145,17 @@ bool CoverLoader::load_and_decode_cover(uint64_t game_id, int target_w, int targ
     }
     jpeg_create_decompress(&cinfo);
     jpeg_mem_src(&cinfo, jpg, static_cast<unsigned long>(fsz));
-    if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK || !cinfo.image_width || !cinfo.image_height) {
+    if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK ||
+        cinfo.image_width == 0 || cinfo.image_height == 0 ||
+        cinfo.image_width > 4096 || cinfo.image_height > 4096) {
         jpeg_destroy_decompress(&cinfo); std::free(jpg); return false;
     }
     cinfo.out_color_space = JCS_RGB;
     jpeg_start_decompress(&cinfo);
+    if (cinfo.output_width == 0 || cinfo.output_height == 0 ||
+        cinfo.output_width > 4096 || cinfo.output_height > 4096) {
+        jpeg_destroy_decompress(&cinfo); std::free(jpg); return false;
+    }
     const int src_w = static_cast<int>(cinfo.output_width), src_h = static_cast<int>(cinfo.output_height);
     const size_t row_stride = static_cast<size_t>(src_w) * 3u;
     rgb = static_cast<uint8_t*>(std::malloc(row_stride * static_cast<size_t>(src_h)));
@@ -145,7 +168,8 @@ bool CoverLoader::load_and_decode_cover(uint64_t game_id, int target_w, int targ
     jpeg_destroy_decompress(&cinfo);
     std::free(jpg);
 
-    const int dst_w = (target_w > 0) ? target_w : src_w, dst_h = (target_h > 0) ? target_h : src_h;
+    const int dst_w = (target_w > 0) ? std::min(target_w, 2048) : src_w;
+    const int dst_h = (target_h > 0) ? std::min(target_h, 2048) : src_h;
     out.width = dst_w; out.height = dst_h;
     std::vector<uint8_t> tmp(static_cast<size_t>(dst_w) * static_cast<size_t>(dst_h) * 4u);
     out.pixels.resize(tmp.size());

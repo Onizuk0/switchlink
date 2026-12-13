@@ -4,6 +4,7 @@
 #include "core/shortcut_installer.hpp"
 
 #include <algorithm>
+#include <csetjmp>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -70,10 +71,13 @@ struct CachedTextEntry {
     int w = 0;
     int h = 0;
     uint64_t last_use = 0;
+    uint64_t last_frame = 0;
 };
 
+constexpr size_t kMaxTextCacheEntries = 192;
 std::vector<CachedTextEntry> g_text_cache;
 uint64_t g_text_cache_tick = 0;
+uint64_t g_text_frame_id = 1;
 
 void clear_text_cache_for(DekoRenderer* owner) {
     for (auto it = g_text_cache.begin(); it != g_text_cache.end();) {
@@ -86,21 +90,44 @@ void clear_text_cache_for(DekoRenderer* owner) {
     }
 }
 
+struct UiJpegErr {
+    jpeg_error_mgr pub;
+    jmp_buf env;
+};
+
+void ui_jpeg_error_exit(j_common_ptr cinfo) {
+    longjmp(reinterpret_cast<UiJpegErr*>(cinfo->err)->env, 1);
+}
+
 DekoTexture* load_jpeg_file_to_tex(DekoRenderer& deko, const char* path) {
     FILE* f = std::fopen(path, "rb");
     if (!f) return nullptr;
     jpeg_decompress_struct cinfo{};
-    jpeg_error_mgr jerr{};
-    cinfo.err = jpeg_std_error(&jerr);
+    UiJpegErr jerr{};
+    cinfo.err = jpeg_std_error(&jerr.pub);
+    jerr.pub.error_exit = ui_jpeg_error_exit;
+    if (setjmp(jerr.env)) {
+        jpeg_destroy_decompress(&cinfo);
+        std::fclose(f);
+        return nullptr;
+    }
     jpeg_create_decompress(&cinfo);
     jpeg_stdio_src(&cinfo, f);
-    if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
+    if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK ||
+        cinfo.image_width == 0 || cinfo.image_height == 0 ||
+        cinfo.image_width > 4096 || cinfo.image_height > 4096) {
         jpeg_destroy_decompress(&cinfo);
         std::fclose(f);
         return nullptr;
     }
     cinfo.out_color_space = JCS_RGB;
     jpeg_start_decompress(&cinfo);
+    if (cinfo.output_width == 0 || cinfo.output_height == 0 ||
+        cinfo.output_width > 4096 || cinfo.output_height > 4096) {
+        jpeg_destroy_decompress(&cinfo);
+        std::fclose(f);
+        return nullptr;
+    }
     const int w = static_cast<int>(cinfo.output_width);
     const int h = static_cast<int>(cinfo.output_height);
     std::vector<uint8_t> rgb(static_cast<size_t>(w) * 3u);
@@ -439,10 +466,14 @@ DekoTexture* AppUI::get_or_load_cover(uint64_t game_id) {
     return nullptr;
 }
 
+int AppUI::main_host_tile_count() const {
+    return config_.saved_hosts.empty() ? 1 : static_cast<int>(config_.saved_hosts.size());
+}
+
 int AppUI::main_tile_count() const {
     if (main_tab_ == 0) {
         if (config_.saved_hosts.empty()) return 1;
-        return 1 + static_cast<int>(config_.recent_games_for_selected().size());
+        return static_cast<int>(config_.saved_hosts.size() + config_.recent_games_for_selected().size());
     }
     return 1 + static_cast<int>(config_.saved_hosts.size());
 }
@@ -471,7 +502,7 @@ void AppUI::begin_connect_to_host(const std::string& ip, uint64_t game_id, bool 
         config_.selected_host_ip = ip;
         config_.last_host_ip = ip;
     }
-    const bool first_time_for_pc = config_.mark_host_connected_once(config_.selected_host_ip);
+    const bool first_time_for_pc = config_.mark_host_connected_once(config_.selected_host_ip, config_.selected_host_id);
     config_.save(Platform::config_path());
     if (check_first_time_offer && first_time_for_pc && game_id == 0) {
         net_offer_focus_ = 0;
@@ -585,6 +616,16 @@ bool AppUI::poll_and_render() {
             screen_ = UiScreen::MainMenu;
             fade_alpha_ = 1.0f;
             fade_dir_ = -1;
+            if (on_resume_discovery_) on_resume_discovery_();
+        }
+    }
+
+    if (fade_dir_ == 0 && (screen_ == UiScreen::Streaming || screen_ == UiScreen::NetworkTest) &&
+        on_take_pin_prompt_) {
+        bool pin_rejected = false;
+        std::string pin_host;
+        if (on_take_pin_prompt_(pin_rejected, pin_host)) {
+            prompt_host_stream_pin(pin_rejected, pin_host);
         }
     }
 
@@ -778,6 +819,7 @@ bool AppUI::poll_and_render() {
                     if (side_menu_open_) {
                         side_menu_focus_ = 0;
                         if (on_focus_lost_) on_focus_lost_();
+                        prev_stream_touch_ = HidTouchScreenState{};
                     } else {
                         config_.save(Platform::config_path());
                     }
@@ -886,6 +928,7 @@ bool AppUI::poll_and_render() {
                          : kBgColor;
     bool keep_running = true;
     if (deko_.begin_frame(bg.r, bg.g, bg.b)) {
+        ++g_text_frame_id;
         if (screen_ != UiScreen::Streaming) {
             update_and_draw_background(dt);
         }
@@ -1054,33 +1097,73 @@ void AppUI::open_manual_ip_keyboard() {
     swkbdClose(&kbd);
 }
 
+void AppUI::prompt_host_stream_pin(bool rejected, const std::string& host_name) {
+    SwkbdConfig kbd;
+    if (R_FAILED(swkbdCreate(&kbd, 0))) {
+        handle_action_back();
+        return;
+    }
+    swkbdConfigMakePresetPassword(&kbd);
+    swkbdConfigSetType(&kbd, SwkbdType_NumPad);
+    swkbdConfigSetHeaderText(&kbd, i18n_.tr(rejected ? "host_pin_retry" : "host_pin_prompt").c_str());
+    if (!host_name.empty()) {
+        swkbdConfigSetSubText(&kbd, host_name.c_str());
+    }
+    swkbdConfigSetGuideText(&kbd, "1234");
+    swkbdConfigSetStringLenMin(&kbd, 4);
+    swkbdConfigSetStringLenMax(&kbd, 8);
+    char out_buf[32]{};
+    const Result rc = swkbdShow(&kbd, out_buf, sizeof(out_buf));
+    swkbdClose(&kbd);
+    if (R_SUCCEEDED(rc)) {
+        const std::string pin(out_buf);
+        if (AppConfig::is_valid_stream_pin(pin)) {
+            if (on_submit_stream_pin_) on_submit_stream_pin_(pin);
+            return;
+        }
+        toast_text_ = i18n_.tr("host_pin_invalid");
+        toast_until_ms_ = SDL_GetTicks64() + 3800;
+    }
+    handle_action_back();
+}
+
 std::string AppUI::main_secondary_label() const {
+    if (main_tab_ == 0) {
+        return (tile_focus_ < main_host_tile_count()) ? "IP" : i18n_.tr("act_game_profile");
+    }
     if (tile_focus_ == 0) return "IP";
-    return i18n_.tr(main_tab_ == 0 ? "act_game_profile" : "act_wake_pc");
+    return i18n_.tr("act_wake_pc");
 }
 
 void AppUI::handle_main_secondary() {
+    if (main_tab_ == 0) {
+        const int host_tiles = main_host_tile_count();
+        if (tile_focus_ < host_tiles) {
+            sounds_.play(UiSfx::Confirm);
+            open_manual_ip_keyboard();
+            return;
+        }
+        const auto index = static_cast<size_t>(tile_focus_ - host_tiles);
+        const auto recent = config_.recent_games_for_selected();
+        if (index >= recent.size()) return;
+        const auto& game = recent[index];
+        const auto* profile = config_.find_game_profile(game.game_id);
+        game_profile_draft_ = profile ? *profile : GameProfile{game.game_id, config_.handheld, config_.docked};
+        game_profile_title_ = game.title;
+        game_profile_dirty_ = false;
+        settings_tab_ = AppConfig::is_docked_now() ? SettingsTab::Docked : SettingsTab::Handheld;
+        settings_focus_ = 0;
+        screen_ = UiScreen::Settings;
+        sounds_.play(UiSfx::Confirm);
+        return;
+    }
     if (tile_focus_ == 0) {
         sounds_.play(UiSfx::Confirm);
         open_manual_ip_keyboard();
         return;
     }
     const auto index = static_cast<size_t>(tile_focus_ - 1);
-    if (main_tab_ != 0) {
-        if (index < config_.saved_hosts.size()) wake_selected_host(config_.saved_hosts[index]);
-        return;
-    }
-    const auto recent = config_.recent_games_for_selected();
-    if (index >= recent.size()) return;
-    const auto& game = recent[index];
-    const auto* profile = config_.find_game_profile(game.game_id);
-    game_profile_draft_ = profile ? *profile : GameProfile{game.game_id, config_.handheld, config_.docked};
-    game_profile_title_ = game.title;
-    game_profile_dirty_ = false;
-    settings_tab_ = AppConfig::is_docked_now() ? SettingsTab::Docked : SettingsTab::Handheld;
-    settings_focus_ = 0;
-    screen_ = UiScreen::Settings;
-    sounds_.play(UiSfx::Confirm);
+    if (index < config_.saved_hosts.size()) wake_selected_host(config_.saved_hosts[index]);
 }
 
 bool AppUI::edit_wake_mac(SavedHost& host) {
@@ -1351,18 +1434,17 @@ void AppUI::handle_action_confirm() {
     }
     if (screen_ == UiScreen::MainMenu) {
         if (main_tab_ == 0) {
-            if (config_.saved_hosts.empty() || tile_focus_ == 0) {
-                if (config_.saved_hosts.empty()) {
-                    sounds_.play(UiSfx::Confirm);
-                    scan_hosts();
-                } else {
-                    if (config_.selected_host_ip.empty()) config_.select_host(config_.saved_hosts.front());
-                    begin_connect_to_host(config_.selected_host_ip, 0, true);
-                }
+            if (config_.saved_hosts.empty()) {
+                sounds_.play(UiSfx::Confirm);
+                scan_hosts();
+            } else if (tile_focus_ < static_cast<int>(config_.saved_hosts.size())) {
+                config_.select_host(config_.saved_hosts[static_cast<size_t>(tile_focus_)]);
+                begin_connect_to_host(config_.selected_host_ip, 0, true);
             } else {
                 const auto recent_list = config_.recent_games_for_selected();
-                const size_t g_idx = static_cast<size_t>(tile_focus_ - 1);
+                const size_t g_idx = static_cast<size_t>(tile_focus_) - config_.saved_hosts.size();
                 if (g_idx < recent_list.size()) {
+                    if (config_.selected_host_ip.empty()) config_.select_host(config_.saved_hosts.front());
                     begin_connect_to_host(config_.selected_host_ip, recent_list[g_idx].game_id, false);
                 }
             }
@@ -1412,6 +1494,7 @@ void AppUI::handle_action_back() {
     } else if (screen_ == UiScreen::NetworkTest) {
         if (on_disconnect_) on_disconnect_();
         screen_ = net_test_return_screen_;
+        if (on_resume_discovery_) on_resume_discovery_();
     } else if (screen_ == UiScreen::Settings) {
         if (game_profile_draft_.game_id && game_profile_dirty_) config_.save_game_profile(game_profile_draft_);
         game_profile_draft_ = {};
@@ -1429,6 +1512,7 @@ void AppUI::handle_action_back() {
         screen_ = UiScreen::MainMenu;
         fade_alpha_ = 1.0f;
         fade_dir_ = -1;
+        if (on_resume_discovery_) on_resume_discovery_();
     }
 }
 
@@ -1673,8 +1757,6 @@ void AppUI::render_applet_warning_popup() {
 void AppUI::render_main_menu() {
     const auto& fg = active_fonts();
     const StreamProfile& prof = config_.active_profile();
-    const SavedHost* sh = config_.selected_host();
-    if (!sh && !config_.saved_hosts.empty()) sh = &config_.saved_hosts.front();
 
     // 1. Top 10% Header: smooth black vertical gradient, wide spacing, underline only, dynamic [L]/[R] placement
     draw_vgradient(0.0f, 0.0f, 1280.0f, 96.0f, 0, 0, 0, 215, 0, 18);
@@ -1724,19 +1806,27 @@ void AppUI::render_main_menu() {
                           foc ? kBorderFocus : kBorderNormal, 16, foc ? 4 : 2);
 
         if (main_tab_ == 0) {
-            if (config_.saved_hosts.empty() || i == 0) {
-                const bool is_new = config_.saved_hosts.empty();
+            if (config_.saved_hosts.empty()) {
                 const float isz = foc ? 156.0f : 140.0f;
-                draw_icon("icons", is_new ? "add" : "desktop",
+                draw_icon("icons", "add",
                           tile.x + (tile.w - isz) * 0.5f, tile.y + 58.0f, isz, isz);
-                draw_text_wrapped(fg.body, is_new ? i18n_.tr("tile_add_pc") : i18n_.tr("tile_connect_pc"),
+                draw_text_wrapped(fg.body, i18n_.tr("tile_add_pc"),
                                   tile.x + 24, tile.y + 236, tile.w - 48, 28, kTextPrimary, true);
-                if (!is_new && sh) {
-                    draw_text(fg.small, sh->hostname.empty() ? sh->ip : sh->hostname,
-                              tile.x + tile.w / 2, tile.y + tile.h - 36, kGoodGreen, true, true);
+            } else if (i < static_cast<int>(config_.saved_hosts.size())) {
+                const auto& h = config_.saved_hosts[static_cast<size_t>(i)];
+                const bool is_sel = config_.matches_selection(h);
+                const float isz = foc ? 156.0f : 140.0f;
+                draw_icon("icons", "desktop",
+                          tile.x + (tile.w - isz) * 0.5f, tile.y + 58.0f, isz, isz);
+                draw_text_wrapped(fg.body, i18n_.tr("tile_connect_pc"),
+                                  tile.x + 24, tile.y + 232, tile.w - 48, 28, kTextPrimary, true);
+                draw_text(fg.small, h.hostname.empty() ? h.ip : h.hostname,
+                          tile.x + tile.w / 2, tile.y + tile.h - 36, kGoodGreen, true, true);
+                if (config_.saved_hosts.size() > 1 && is_sel) {
+                    draw_icon("icons", "check", tile.x + tile.w - 52.0f, tile.y + 16.0f, 36.0f, 36.0f);
                 }
             } else {
-                const auto& g = recent_list[static_cast<size_t>(i - 1)];
+                const auto& g = recent_list[static_cast<size_t>(i) - config_.saved_hosts.size()];
                 DekoTexture* cov = get_or_load_cover(g.game_id);
                 const int pad = foc ? 6 : 4;
                 const int cw = tile.w - pad * 2;
@@ -1780,7 +1870,10 @@ void AppUI::render_main_menu() {
     deko_.draw_rect(0.0f, 652.0f, 1280.0f, 68.0f, 6, 8, 14, 248);
     deko_.draw_rect(0.0f, 652.0f, 1280.0f, 1.0f, 64, 92, 138, 150);
 
-    const std::string act_a = (main_tab_ == 0 && tile_focus_ > 0) ? i18n_.tr("act_launch") : i18n_.tr("act_select");
+    const std::string act_a = (main_tab_ == 0 && !config_.saved_hosts.empty() &&
+                               tile_focus_ >= static_cast<int>(config_.saved_hosts.size()))
+                              ? i18n_.tr("act_launch")
+                              : i18n_.tr("act_select");
     int lx = 28;
     lx += draw_button_hint("a", act_a, lx, 686, false);
     draw_button_hint("x", main_secondary_label(), lx, 686, false);
@@ -1834,8 +1927,11 @@ void AppUI::render_host_picker() {
                               foc ? kBorderFocus : kBorderNormal, 12, foc ? 3 : 1);
             draw_icon("icons", h.paired ? "wifi-4-bar" : "wifi-2-bar", r.x + 20.0f, r.y + 16.0f, 40.0f, 40.0f);
             const std::string title = h.hostname.empty() ? h.ip : h.hostname;
+            const std::string addr_label = (h.port != 0 && h.port != 27036)
+                                           ? (h.ip + ":" + std::to_string(h.port))
+                                           : h.ip;
             draw_text(fg.body, title, r.x + 76, r.y + 36, kTextPrimary, false, true);
-            draw_text(fg.body, h.ip, r.x + r.w - 240, r.y + 36, foc ? kGoodGreen : kTextMuted, false, true);
+            draw_text(fg.body, addr_label, r.x + r.w - 280, r.y + 36, foc ? kGoodGreen : kTextMuted, false, true);
         }
     }
 
@@ -2387,6 +2483,7 @@ void AppUI::handle_side_menu_action(int btn) {
                     if (on_quit_game_) on_quit_game_();
                     sounds_.resume();
                     screen_ = UiScreen::MainMenu;
+                    if (on_resume_discovery_) on_resume_discovery_();
                 }
                 break;
             case 7:
@@ -2514,6 +2611,7 @@ void AppUI::draw_text(TTF_Font* font, const std::string& text, int x, int y, SDL
         if (e.owner == &deko_ && e.font == font && e.text == text &&
             e.color.r == color.r && e.color.g == color.g && e.color.b == color.b && e.color.a == color.a) {
             e.last_use = g_text_cache_tick;
+            e.last_frame = g_text_frame_id;
             float dx = static_cast<float>(x), dy = static_cast<float>(y);
             if (center_x) dx -= e.w * 0.5f;
             if (center_y) dy -= e.h * 0.5f;
@@ -2530,27 +2628,44 @@ void AppUI::draw_text(TTF_Font* font, const std::string& text, int x, int y, SDL
 
     const int w = rgba->w, h = rgba->h;
     DekoTexture* tex = nullptr;
-    if (g_text_cache.size() >= 64) {
-        size_t lru = 0;
-        for (size_t i = 1; i < g_text_cache.size(); ++i)
-            if (g_text_cache[i].last_use < g_text_cache[lru].last_use) lru = i;
-        CachedTextEntry& slot = g_text_cache[lru];
-        if (slot.tex && slot.owner == &deko_ &&
-            deko_.update_rgba_texture(slot.tex, rgba->pixels, w, h, rgba->pitch)) {
-            SDL_FreeSurface(rgba);
-            slot.font = font; slot.text = text; slot.color = color;
-            slot.w = w; slot.h = h; slot.last_use = g_text_cache_tick;
-            tex = slot.tex;
+    if (g_text_cache.size() >= kMaxTextCacheEntries) {
+        size_t lru = g_text_cache.size();
+        size_t oldest_any = 0;
+        for (size_t i = 0; i < g_text_cache.size(); ++i) {
+            if (g_text_cache[i].last_use < g_text_cache[oldest_any].last_use) oldest_any = i;
+            if (g_text_cache[i].last_frame + 2 <= g_text_frame_id) {
+                if (lru == g_text_cache.size() || g_text_cache[i].last_use < g_text_cache[lru].last_use) {
+                    lru = i;
+                }
+            }
+        }
+        if (lru < g_text_cache.size()) {
+            // Fence-proven idle GPU memory: safe in-place reuse with zero nvMap churn
+            CachedTextEntry& slot = g_text_cache[lru];
+            if (slot.tex && slot.owner == &deko_ &&
+                deko_.update_rgba_texture(slot.tex, rgba->pixels, w, h, rgba->pitch)) {
+                SDL_FreeSurface(rgba);
+                slot.font = font; slot.text = text; slot.color = color;
+                slot.w = w; slot.h = h;
+                slot.last_use = g_text_cache_tick;
+                slot.last_frame = g_text_frame_id;
+                tex = slot.tex;
+            } else {
+                if (slot.tex && slot.owner) slot.owner->destroy_texture(slot.tex);
+                g_text_cache.erase(g_text_cache.begin() + static_cast<long>(lru));
+            }
         } else {
+            // All cached entries were drawn in the current or previous batch: retire behind GPU fence
+            CachedTextEntry& slot = g_text_cache[oldest_any];
             if (slot.tex && slot.owner) slot.owner->destroy_texture(slot.tex);
-            g_text_cache.erase(g_text_cache.begin() + static_cast<long>(lru));
+            g_text_cache.erase(g_text_cache.begin() + static_cast<long>(oldest_any));
         }
     }
     if (!tex) {
         tex = deko_.create_rgba_texture(rgba->pixels, w, h, rgba->pitch);
         SDL_FreeSurface(rgba);
         if (!tex) return;
-        g_text_cache.push_back(CachedTextEntry{&deko_, font, text, color, tex, w, h, g_text_cache_tick});
+        g_text_cache.push_back(CachedTextEntry{&deko_, font, text, color, tex, w, h, g_text_cache_tick, g_text_frame_id});
     }
     float dx = static_cast<float>(x), dy = static_cast<float>(y);
     if (center_x) dx -= w * 0.5f;
