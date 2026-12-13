@@ -1,3 +1,5 @@
+#include <chrono>
+
 #ifdef __SWITCH__
 #include <sys/socket.h>
 #include <unistd.h>
@@ -68,8 +70,9 @@ int main(int argc, char* argv[]) {
         steam_client.start_connect(game_id);
     });
     ui.set_scan_hosts_callback([&]() {
-        steam_client.start_discovery_only();
+        steam_client.start_discovery_only(true);
     });
+    ui.set_forget_host_callback([&](const SavedHost& host) { return steam_client.forget_host(host); });
     ui.set_net_test_callback([&]() {
         steam_client.start_network_test();
     });
@@ -84,6 +87,9 @@ int main(int argc, char* argv[]) {
     });
     ui.set_focus_lost_callback([&]() {
         steam_client.on_focus_lost();
+    });
+    ui.set_focus_gained_callback([&]() {
+        steam_client.on_focus_gained();
     });
     ui.set_fast_input_callback([&]() {
         steam_client.poll_fast_input();
@@ -115,6 +121,8 @@ int main(int argc, char* argv[]) {
     ui.set_host_disconnected_checker([&]() {
         return steam_client.take_host_disconnected();
     });
+    ui.set_reconnect_checker([&]() { return steam_client.take_reconnect_started(); });
+    ui.set_wake_callback([&](const SavedHost& host) { return steam_client.wake_host(host); });
     ui.set_desktop_failed_checker([&]() {
         return steam_client.take_desktop_capture_failed();
     });
@@ -123,10 +131,17 @@ int main(int argc, char* argv[]) {
         if (!config.first_run) {
             steam_client.start_discovery_only();
         }
+        const auto log_flush_interval = std::chrono::seconds(1);
+        auto next_log_flush = std::chrono::steady_clock::now() + log_flush_interval;
         while (true) {
             steam_client.tick();
             if (!ui.poll_and_render()) {
                 break;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= next_log_flush) {
+                logger.flush();
+                next_log_flush = now + log_flush_interval;
             }
         }
         steam_client.stop();
@@ -134,6 +149,7 @@ int main(int argc, char* argv[]) {
     }
 
     logger.info("=== SwitchLink exited cleanly ===");
+    logger.flush();
     Platform::shutdown();
     return 0;
 }

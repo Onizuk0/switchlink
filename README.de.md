@@ -17,7 +17,7 @@
 
 # SwitchLink
 
-**SwitchLink** ist ein hochperformanter, nativer Nintendo-Switch-Homebrew-Client (`.nro`) für **Steam Remote Play (In-Home Streaming)**, der von Grund auf um hardwarebeschleunigte **HEVC-(H.265)**-Dekodierung, direktes **Zero-Copy-`deko3d`**-GPU-Rendering, **Late Latching**, **16-Tap-Lanczos2- + AMD-FidelityFX-CAS**-Upscaling, **Cauchy-Reed-Solomon-FEC** und eine moderne Dashboard-Oberfläche im Konsolenstil herum aufgebaut ist.
+**SwitchLink** ist ein hochperformanter, nativer Nintendo-Switch-Homebrew-Client (`.nro`) für **Steam Remote Play (In-Home Streaming)**, der von Grund auf um hardwarebeschleunigte **HEVC-(H.265)**-Dekodierung, direktes **Zero-Copy-`deko3d`**-GPU-Rendering, **Late Latching**, **16-Tap-Lanczos2- + AMD-FidelityFX-CAS**-Upscaling, **Cauchy-Reed-Solomon-FEC** und eine moderne Dashboard-Oberfläche im Konsolenstil herum aufgebaut ist. Mit [AnySteamLink](https://github.com/Onizuk0/anysteamlink) lassen sich auch Spiele und Anwendungen außerhalb von Steam streamen.
 
 > **Hinweis zur Entwicklung (KI-/Vibe-Coded-Projekt):**
 > SwitchLink ist ein vibe-codiertes Projekt, das iterativ mit Unterstützung von KI entwickelt, durch Profiling auf echter Nintendo-Switch-Hardware (Tegra X1) begleitet und durch eine automatisierte Host-Testsuite mit **200 strengen Unit- und Binary-Contract-Tests** abgesichert wird, die bei jedem Build ausgeführt wird.
@@ -76,6 +76,9 @@ Gemessen auf Serien-Hardware der Nintendo Switch (Horizon OS, Tegra X1 + BCM4356
 | Funktion | **SwitchLink** | **nsteamlink** | **Moonlight-NX** |
 | :--- | :--- | :--- | :--- |
 | **Streaming-Protokoll** | **Natives Steam Remote Play** (keine zusätzliche Host-Software) | **Natives Steam Remote Play** (keine zusätzliche Host-Software) | **GameStream / Sunshine** (erfordert die Installation von Sunshine/Apollo auf dem PC) |
+| **Spiele außerhalb von Steam** | **Ja, mit [AnySteamLink](https://github.com/Onizuk0/anysteamlink)** | Keine integrierte Unterstützung | Ja, mit Sunshine/Apollo |
+| **Host-Kompatibilität** | Steam und **AnySteamLink** für Spiele und Apps außerhalb von Steam | Steam | Sunshine/Apollo |
+| **Kopplung verwalten** | Gekoppelten PC vergessen und per PIN erneut koppeln | Versionsabhängig | Kopplung wird in Sunshine/Apollo verwaltet |
 | **Video-Codecs** | **HEVC (H.265)** & **H.264 (AVC)** via Tegra NVDEC | nur H.264 (AVC) | HEVC (H.265) & H.264 (AVC) via Tegra NVDEC |
 | **GPU-Renderer** | **Direktes Zero-Copy-`deko3d`** (`AV_PIX_FMT_NVTEGRA`) | Zero-Copy-`deko3d` | OpenGL / `deko3d` (branch-abhängig) |
 | **Upscaling-/Downsampling-Shader** | **3 Modi:** Bilinear, **16-Tap Lanczos2**, **Lanczos2 + AMD CAS + TPDF-Dithering** | nur Bilinear | Bilinear |

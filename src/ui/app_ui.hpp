@@ -4,6 +4,7 @@
 #include "core/cover_loader.hpp"
 #include "core/i18n.hpp"
 #include "core/logger.hpp"
+#include "core/release_updater.hpp"
 #include "core/telemetry.hpp"
 #include "core/ui_sounds.hpp"
 #include "ui/deko_renderer.hpp"
@@ -14,6 +15,7 @@
 #include <switch.h>
 
 #include <atomic>
+#include <array>
 #include <cstdint>
 #include <pthread.h>
 #include <functional>
@@ -52,6 +54,7 @@ public:
 
     void set_connect_callback(std::function<void(uint64_t)> cb) { on_connect_ = std::move(cb); }
     void set_scan_hosts_callback(std::function<void()> cb) { on_scan_hosts_ = std::move(cb); }
+    void set_forget_host_callback(std::function<bool(const SavedHost&)> cb) { on_forget_host_ = std::move(cb); }
     void set_net_test_callback(std::function<void()> cb) { on_net_test_ = std::move(cb); }
     void set_disconnect_callback(std::function<void()> cb) { on_disconnect_ = std::move(cb); }
     void set_quit_game_callback(std::function<void()> cb) { on_quit_game_ = std::move(cb); }
@@ -62,14 +65,17 @@ public:
     void set_frame_waiter(std::function<bool(int)> cb) { on_wait_frame_ = std::move(cb); }
     void set_guide_pulse_callback(std::function<void()> cb) { on_guide_pulse_ = std::move(cb); }
     void set_focus_lost_callback(std::function<void()> cb) { on_focus_lost_ = std::move(cb); }
+    void set_focus_gained_callback(std::function<void()> cb) { on_focus_gained_ = std::move(cb); }
     void set_fast_input_callback(std::function<void()> cb) { on_fast_input_ = std::move(cb); }
     void set_touch_callback(std::function<void(int, uint64_t, float, float)> cb) { on_touch_ = std::move(cb); }
     void set_manual_ip_callback(std::function<void(const std::string&)> cb) { on_manual_ip_ = std::move(cb); }
     void set_host_disconnected_checker(std::function<bool()> cb) { on_check_host_disc_ = std::move(cb); }
+    void set_reconnect_checker(std::function<bool()> cb) { on_reconnect_started_ = std::move(cb); }
+    void set_wake_callback(std::function<bool(const SavedHost&)> cb) { on_wake_ = std::move(cb); }
     void set_desktop_failed_checker(std::function<bool()> cb) { on_check_desktop_fail_ = std::move(cb); }
 
     void upload_video_frame(DecodedFrameNV12& frame);
-    void clear_video_frame();
+    void clear_video_frame(bool report_pending = true);
     void set_screen(UiScreen screen) { screen_ = screen; }
     UiScreen screen() const { return screen_; }
     SDL_GameController* controller() const { return controller_; }
@@ -108,6 +114,14 @@ private:
     int main_tile_count() const;
     void switch_settings_tab(int delta);
     void apply_net_test_recommendations();
+    void handle_main_secondary();
+    bool edit_wake_mac(SavedHost& host);
+    void wake_selected_host(SavedHost& host);
+    void prompt_forget_host();
+    void confirm_forget_host();
+    StreamProfile& settings_profile(bool docked);
+    StreamProfile& stream_profile();
+    std::string main_secondary_label() const;
     DekoTexture* get_or_load_cover(uint64_t game_id);
     void clear_cover_cache();
 
@@ -133,10 +147,12 @@ private:
     void render_hotkeys_tutorial_popup();
     void render_applet_warning_popup();
     void render_desktop_fail_popup();
+    void render_forget_host_popup();
 
     void render_first_run();
     void render_first_run_net_offer();
     void render_main_menu();
+    void scan_hosts();
     void render_host_picker();
     void render_settings();
     void render_network_test();
@@ -157,6 +173,7 @@ private:
     Logger& logger_;
     TelemetryStore& telemetry_;
     I18n& i18n_;
+    ReleaseUpdater updater_;
 
     DekoRenderer deko_;
     UiSounds sounds_;
@@ -193,6 +210,9 @@ private:
     UiScreen screen_ = UiScreen::MainMenu;
     UiScreen net_test_return_screen_ = UiScreen::Settings;
     SettingsTab settings_tab_ = SettingsTab::Handheld;
+    GameProfile game_profile_draft_;
+    std::string game_profile_title_;
+    bool game_profile_dirty_ = false;
 
     int main_tab_ = 0; // 0: Games, 1: Users (PCs)
     int tile_focus_ = 0;
@@ -206,6 +226,7 @@ private:
     bool show_hotkeys_popup_ = false;
     bool show_applet_popup_ = false;
     bool show_desktop_fail_popup_ = false;
+    SavedHost host_to_forget_;
     uint64_t pending_stream_game_id_ = 0;
     std::string log_clear_status_;
     std::string toast_text_;
@@ -223,9 +244,11 @@ private:
     SDL_Rect btn_first_run_ok_{460, 560, 360, 64};
     SDL_Rect btn_offer_run_{260, 440, 350, 68};
     SDL_Rect btn_offer_skip_{670, 440, 350, 68};
+    SDL_Rect btn_forget_host_{};
 
     std::function<void(uint64_t)> on_connect_;
     std::function<void()> on_scan_hosts_;
+    std::function<bool(const SavedHost&)> on_forget_host_;
     std::function<void()> on_net_test_;
     std::function<void()> on_disconnect_;
     std::function<void()> on_quit_game_;
@@ -235,15 +258,28 @@ private:
     std::function<bool(DecodedFrameNV12&)> on_consume_frame_;
     std::function<bool(int)> on_wait_frame_;
     double late_latch_wait_ms_ = 0.0;
+    uint64_t render_start_tick_ = 0;
+    double render_cpu_ms_ = 0.0;
+    uint64_t last_decoded_tick_ = 0;
+    double decoded_interval_ms_ = 0.0;
+    std::array<double, 96> queue_samples_{};
+    std::array<double, 96> submit_samples_{};
+    size_t latency_samples_ = 0;
+    double queue_p95_ms_ = -1.0;
+    double submit_p95_ms_ = -1.0;
+    uint64_t last_latency_log_ms_ = 0;
     uint64_t presentation_window_ms_ = 0;
     uint32_t presentation_count_ = 0;
     double presentation_fps_ = 0.0;
     std::function<void()> on_guide_pulse_;
     std::function<void()> on_focus_lost_;
+    std::function<void()> on_focus_gained_;
     std::function<void()> on_fast_input_;
     std::function<void(int, uint64_t, float, float)> on_touch_;
     std::function<void(const std::string&)> on_manual_ip_;
     std::function<bool()> on_check_host_disc_;
+    std::function<bool()> on_reconnect_started_;
+    std::function<bool(const SavedHost&)> on_wake_;
     std::function<bool()> on_check_desktop_fail_;
 };
 

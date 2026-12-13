@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <utility>
 
 extern "C" {
@@ -66,6 +67,8 @@ void DecodedFrameNV12::swap(DecodedFrameNV12& other) noexcept {
     std::swap(hw_frame, other.hw_frame);
     std::swap(decode_ms, other.decode_ms);
     std::swap(steam_frame_id, other.steam_frame_id);
+    std::swap(timing, other.timing);
+    std::swap(decoded_tick, other.decoded_tick);
     std::swap(wire_codec, other.wire_codec);
 }
 
@@ -152,6 +155,7 @@ bool VideoDecoder::init(WireCodec codec, int width, int height,
         ctx_->thread_type = FF_THREAD_SLICE;
     }
 
+    ctx_->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
     if (avcodec_open2(ctx_, decoder, nullptr) < 0) {
         if (logger_) logger_->error("VideoDecoder: avcodec_open2 failed");
         shutdown();
@@ -214,7 +218,22 @@ void VideoDecoder::shutdown() {
     active_sps_.clear();
 }
 
-DecodeStatus VideoDecoder::decode(const uint8_t* data, size_t size, DecodedFrameNV12& out_frame, FrameInspection* out_inspect) {
+void VideoPacketDeleter::operator()(AVPacket* packet) const {
+    av_packet_free(&packet);
+}
+
+VideoPacket VideoDecoder::make_packet(const uint8_t* data, size_t size) {
+    if (size == 0 || size > static_cast<size_t>(std::numeric_limits<int>::max())) return {};
+    VideoPacket packet(av_packet_alloc());
+    if (!packet || av_new_packet(packet.get(), static_cast<int>(size)) < 0) return {};
+    std::memcpy(packet->data, data, size);
+    return packet;
+}
+
+DecodeStatus VideoDecoder::decode(AVPacket& input, const VideoFrameTiming& timing,
+                                  DecodedFrameNV12& out_frame, FrameInspection* out_inspect) {
+    const auto* data = input.data;
+    const size_t size = static_cast<size_t>(input.size);
     if (!ctx_ || !data || size == 0) {
         return DecodeStatus::NeedMoreData;
     }
@@ -275,21 +294,28 @@ DecodeStatus VideoDecoder::decode(const uint8_t* data, size_t size, DecodedFrame
         send_size = parsed_size;
     }
 
-    av_packet_unref(packet_);
-    if (av_new_packet(packet_, send_size) < 0) {
+    AVPacket* packet = &input;
+    if (send_ptr != input.data || send_size != input.size) {
+        if (av_new_packet(packet_, send_size) < 0) return DecodeStatus::Corrupt;
+        std::memcpy(packet_->data, send_ptr, static_cast<size_t>(send_size));
+        packet = packet_;
+    }
+    packet->opaque_ref = av_buffer_alloc(sizeof(timing));
+    if (!packet->opaque_ref) {
+        if (packet == packet_) av_packet_unref(packet_);
         return DecodeStatus::Corrupt;
     }
-    std::memcpy(packet_->data, send_ptr, static_cast<size_t>(send_size));
+    std::memcpy(packet->opaque_ref->data, &timing, sizeof(timing));
 
-    int send_ret = avcodec_send_packet(ctx_, packet_);
+    int send_ret = avcodec_send_packet(ctx_, packet);
     if (send_ret == AVERROR(EAGAIN)) {
         av_frame_unref(frame_);
         while (avcodec_receive_frame(ctx_, frame_) == 0) {
             av_frame_unref(frame_);
         }
-        send_ret = avcodec_send_packet(ctx_, packet_);
+        send_ret = avcodec_send_packet(ctx_, packet);
     }
-    av_packet_unref(packet_);
+    if (packet == packet_) av_packet_unref(packet_);
     if (send_ret < 0) {
         if (logger_ && decode_errors_logged_ < 10) {
             ++decode_errors_logged_;
@@ -326,6 +352,10 @@ DecodeStatus VideoDecoder::decode(const uint8_t* data, size_t size, DecodedFrame
         return DecodeStatus::Corrupt;
     }
 
+    out_frame.timing = {};
+    if (frame_->opaque_ref && frame_->opaque_ref->size == sizeof(VideoFrameTiming)) {
+        std::memcpy(&out_frame.timing, frame_->opaque_ref->data, sizeof(out_frame.timing));
+    }
     bool ok = false;
     const bool is_nvtegra = (frame_->format == AV_PIX_FMT_NVTEGRA && frame_->hw_frames_ctx != nullptr);
     if (is_nvtegra) {

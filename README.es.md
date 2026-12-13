@@ -17,7 +17,7 @@
 
 # SwitchLink
 
-**SwitchLink** es un cliente homebrew nativo de alto rendimiento para Nintendo Switch (`.nro`) para **Steam Remote Play (In-Home Streaming)**, construido desde cero en torno a la decodificación **HEVC (H.265)** acelerada por hardware, el renderizado GPU **directo de copia cero con `deko3d`**, **Late Latching**, el escalado **Lanczos2 de 16 taps + AMD FidelityFX CAS**, **FEC Cauchy Reed-Solomon** y una moderna interfaz de panel con calidad de consola.
+**SwitchLink** es un cliente homebrew nativo de alto rendimiento para Nintendo Switch (`.nro`) para **Steam Remote Play (In-Home Streaming)**, construido desde cero en torno a la decodificación **HEVC (H.265)** acelerada por hardware, el renderizado GPU **directo de copia cero con `deko3d`**, **Late Latching**, el escalado **Lanczos2 de 16 taps + AMD FidelityFX CAS**, **FEC Cauchy Reed-Solomon** y una moderna interfaz de panel con calidad de consola. Con [AnySteamLink](https://github.com/Onizuk0/anysteamlink), también puede transmitir juegos y aplicaciones que no están en Steam.
 
 > **Nota sobre el desarrollo (proyecto con IA / Vibe-Coded):**
 > SwitchLink es un proyecto vibe-coded, desarrollado de forma iterativa con la ayuda de IA, combinado con la elaboración de perfiles en hardware real de la Nintendo Switch (Tegra X1) y respaldado por una suite automatizada de pruebas en el host de **200 pruebas unitarias y de contrato binario** estrictas que se ejecutan en cada compilación.
@@ -76,6 +76,9 @@ Medido en hardware comercial de Nintendo Switch (Horizon OS, Tegra X1 + Wi-Fi BC
 | Función | **SwitchLink** | **nsteamlink** | **Moonlight-NX** |
 | :--- | :--- | :--- | :--- |
 | **Protocolo de streaming** | **Steam Remote Play nativo** (sin software adicional en el host) | **Steam Remote Play nativo** (sin software adicional en el host) | **GameStream / Sunshine** (requiere instalar Sunshine/Apollo en el PC) |
+| **Juegos que no son de Steam** | **Sí, mediante [AnySteamLink](https://github.com/Onizuk0/anysteamlink)** | Sin soporte integrado | Sí, mediante Sunshine/Apollo |
+| **Compatibilidad del host** | Steam y **AnySteamLink** para juegos y aplicaciones ajenos a Steam | Steam | Sunshine/Apollo |
+| **Gestión del emparejamiento** | Permite olvidar un PC emparejado y volver a vincularlo con un PIN | Depende de la versión | Se gestiona en Sunshine/Apollo |
 | **Códecs de vídeo** | **HEVC (H.265)** y **H.264 (AVC)** mediante NVDEC de Tegra | Solo H.264 (AVC) | HEVC (H.265) y H.264 (AVC) mediante NVDEC de Tegra |
 | **Renderizador GPU** | **`deko3d` directo de copia cero** (`AV_PIX_FMT_NVTEGRA`) | `deko3d` de copia cero | OpenGL / `deko3d` (según la rama) |
 | **Shaders de escalado / reducción** | **3 modos:** Bilinear, **Lanczos2 de 16 taps**, **Lanczos2 + AMD CAS + dithering TPDF** | Solo Bilinear | Bilinear |

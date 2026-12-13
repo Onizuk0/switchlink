@@ -17,7 +17,7 @@
 
 # SwitchLink
 
-**SwitchLink**는 하드웨어 가속 **HEVC (H.265)** 디코딩, 직접적인 **제로 카피 `deko3d`** GPU 렌더링, **Late Latching**, **16-tap Lanczos2 + AMD FidelityFX CAS** 업스케일링, **Cauchy Reed-Solomon FEC**, 그리고 콘솔급의 현대적인 대시보드 UI를 중심으로 처음부터 설계된 **Steam Remote Play (In-Home Streaming)**용 고성능 네이티브 Nintendo Switch 홈브루 클라이언트(`.nro`)입니다.
+**SwitchLink**는 하드웨어 가속 **HEVC (H.265)** 디코딩, 직접적인 **제로 카피 `deko3d`** GPU 렌더링, **Late Latching**, **16-tap Lanczos2 + AMD FidelityFX CAS** 업스케일링, **Cauchy Reed-Solomon FEC**, 그리고 콘솔급의 현대적인 대시보드 UI를 중심으로 처음부터 설계된 **Steam Remote Play (In-Home Streaming)**용 고성능 네이티브 Nintendo Switch 홈브루 클라이언트(`.nro`)입니다. [AnySteamLink](https://github.com/Onizuk0/anysteamlink)를 사용하면 Steam 외 게임과 앱도 스트리밍할 수 있습니다.
 
 > **개발 관련 참고 사항 (AI / Vibe-Coded 프로젝트):**
 > SwitchLink는 AI의 도움을 받아 반복적으로 개발된 바이브 코딩 프로젝트이며, Nintendo Switch(Tegra X1) 실기 프로파일링과 함께 매 빌드마다 실행되는 **200개의 엄격한 단위 및 바이너리 계약 테스트**로 구성된 자동화된 호스트 테스트 스위트로 검증됩니다.
@@ -76,6 +76,9 @@
 | 기능 | **SwitchLink** | **nsteamlink** | **Moonlight-NX** |
 | :--- | :--- | :--- | :--- |
 | **스트리밍 프로토콜** | **네이티브 Steam Remote Play** (추가 호스트 소프트웨어 불필요) | **네이티브 Steam Remote Play** (추가 호스트 소프트웨어 불필요) | **GameStream / Sunshine** (PC에 Sunshine/Apollo 설치 필요) |
+| **Steam 외 게임** | **지원, [AnySteamLink](https://github.com/Onizuk0/anysteamlink) 사용** | 기본 지원 없음 | 지원, Sunshine/Apollo 사용 |
+| **호스트 호환성** | Steam 및 Steam 외 게임과 앱을 위한 **AnySteamLink** | Steam | Sunshine/Apollo |
+| **PC 페어링 관리** | 페어링한 PC를 삭제하고 PIN으로 다시 페어링 가능 | 버전에 따라 다름 | Sunshine/Apollo에서 관리 |
 | **비디오 코덱** | Tegra NVDEC를 통한 **HEVC (H.265)** & **H.264 (AVC)** | H.264 (AVC) 전용 | Tegra NVDEC를 통한 HEVC (H.265) & H.264 (AVC) |
 | **GPU 렌더러** | **직접 제로 카피 `deko3d`** (`AV_PIX_FMT_NVTEGRA`) | 제로 카피 `deko3d` | OpenGL / `deko3d` (브랜치에 따라 다름) |
 | **업스케일링 / 다운샘플링 셰이더** | **3가지 모드:** Bilinear, **16-tap Lanczos2**, **Lanczos2 + AMD CAS + TPDF 디더링** | Bilinear 전용 | Bilinear |

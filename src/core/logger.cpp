@@ -85,11 +85,17 @@ void Logger::log(LogLevel level, const std::string& message) {
     }
 
     stream_ << "[" << format_time(now) << "] " << prefix << message << "\n";
-    stream_.flush();
-    if (++writes_since_size_check_ >= 200) {
+    const bool check_size = ++writes_since_size_check_ >= 200;
+    if (level != LogLevel::Info || check_size) stream_.flush();
+    if (check_size) {
         writes_since_size_check_ = 0;
         trim_if_too_large_locked();
     }
+}
+
+void Logger::flush() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (stream_.is_open()) stream_.flush();
 }
 
 bool Logger::clear() {
@@ -151,6 +157,7 @@ bool Logger::reset_file_locked(std::time_t now) {
     }
 
     start_epoch_ = now;
+    writes_since_size_check_ = 0;
     stream_ << kEpochHeaderPrefix << static_cast<long long>(start_epoch_) << "\n";
     stream_.flush();
     return stream_.good();

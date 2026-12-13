@@ -38,7 +38,7 @@ public:
     bool draw_video(const DecodedFrameNV12& frame, int filter_mode, bool align_left = false);
     void draw_rect(float x, float y, float w, float h, uint8_t r, uint8_t g, uint8_t b, uint8_t a);
     void draw_texture(const DekoTexture* tex, float x, float y, float w, float h, uint8_t a = 255);
-    void end_frame();
+    uint64_t end_frame();
 
     DekoTexture* create_rgba_texture(const void* rgba, int width, int height, int src_pitch);
     bool update_rgba_texture(DekoTexture* tex, const void* rgba, int width, int height, int src_pitch);

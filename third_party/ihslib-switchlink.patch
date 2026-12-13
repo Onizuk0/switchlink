@@ -131,7 +131,7 @@ index 2567f17..c92e2ce 100644
 -
  bool IHS_ClientStreamingRequest(IHS_Client *client, const IHS_HostInfo *host, const IHS_StreamingRequest *request);
 diff --git a/include/ihslib/session.h b/include/ihslib/session.h
-index 2ffd244..feb4ead 100644
+index 2ffd244..fd024bf 100644
 --- a/include/ihslib/session.h
 +++ b/include/ihslib/session.h
 @@ -1,28 +1,3 @@
@@ -163,7 +163,7 @@ index 2ffd244..feb4ead 100644
  #pragma once
  
  #include "common.h"
-@@ -43,115 +18,49 @@ typedef struct IHS_SessionInfo {
+@@ -43,115 +18,50 @@ typedef struct IHS_SessionInfo {
  typedef struct IHS_SessionConfig {
      bool enableAudio;
      bool enableHevc;
@@ -174,6 +174,7 @@ index 2ffd244..feb4ead 100644
 +    int32_t maxFps;
 +    bool enableFec;
 +    bool lowLatencyVideo;
++    uint32_t autoBitrateLimitKbps; // Optional cap advertised only with host autodetection.
  } IHS_SessionConfig;
  
  typedef struct IHS_StreamSessionCallbacks {
@@ -291,7 +292,7 @@ index 2ffd244..feb4ead 100644
  typedef enum IHS_VideoFrameResult {
      IHS_VideoFrameResultPending = 0,
      IHS_VideoFrameResultDisplayed = 1,
-@@ -163,36 +72,13 @@ typedef enum IHS_VideoFrameResult {
+@@ -163,36 +73,16 @@ typedef enum IHS_VideoFrameResult {
      IHS_VideoFrameResultDroppedReset = 7,
  } IHS_VideoFrameResult;
  
@@ -325,6 +326,9 @@ index 2ffd244..feb4ead 100644
 - */
  void IHS_SessionStatsSetFullReporting(IHS_Session *session, bool enabled);
 -
++// Includes control and audio so a static desktop does not look like a lost link.
++uint64_t IHS_SessionReceiveIdleMs(IHS_Session *session);
++bool IHS_SessionPeerDisconnected(IHS_Session *session);
 +uint16_t IHS_SessionLastVideoFrameId(IHS_Session *session);
 +void IHS_SessionReportVideoFrameStageNow(IHS_Session *session, uint16_t frameId, IHS_VideoFrameStage stage);
 +bool IHS_SessionSendQuitGame(IHS_Session *session);
@@ -1435,7 +1439,7 @@ index a63b953..3d9b0a6 100644
 +    return ret;
 +}
 diff --git a/src/hid/device.c b/src/hid/device.c
-index adf987a..b10e7f6 100644
+index adf987a..f29f09b 100644
 --- a/src/hid/device.c
 +++ b/src/hid/device.c
 @@ -1,39 +1,16 @@
@@ -1501,17 +1505,15 @@ index adf987a..b10e7f6 100644
  }
  
  int IHS_HIDDeviceWrite(IHS_HIDDevice *device, const uint8_t *data, size_t dataLen) {
-@@ -83,6 +64,9 @@ int IHS_HIDDeviceGetSerialNumberString(IHS_HIDDevice *device, IHS_Buffer *out) {
+@@ -83,6 +64,7 @@ int IHS_HIDDeviceGetSerialNumberString(IHS_HIDDevice *device, IHS_Buffer *out) {
  }
  
  int IHS_HIDDeviceStartInputReports(IHS_HIDDevice *device, size_t length) {
-+    if (device->managed) {
-+        IHS_HIDReportHolderSetReportLength(&device->managed->reportHolder, length);
-+    }
++    // The SDL provider sets the length under its device lock with the initial report.
      return device->cls->startInputReports(device, length);
  }
  
-@@ -95,10 +79,12 @@ int IHS_HIDDeviceRequestDisconnect(IHS_HIDDevice *device, int method, const uint
+@@ -95,10 +77,12 @@ int IHS_HIDDeviceRequestDisconnect(IHS_HIDDevice *device, int method, const uint
  }
  
  void IHS_HIDDeviceReportAddFull(IHS_HIDDevice *device, const uint8_t *current, size_t len) {
@@ -1524,7 +1526,7 @@ index adf987a..b10e7f6 100644
      IHS_HIDReportHolderAddDelta(&device->managed->reportHolder, previous, current, len);
  }
  
-@@ -111,7 +97,3 @@ void IHS_HIDDeviceUnlock(IHS_HIDDevice *device) {
+@@ -111,7 +95,3 @@ void IHS_HIDDeviceUnlock(IHS_HIDDevice *device) {
      assert(device->managed != NULL);
      IHS_MutexUnlock(device->managed->lock);
  }
@@ -1944,7 +1946,7 @@ index 97ec564..289e985 100644
 \ No newline at end of file
 +void IHS_HIDReportHolderResetMessage(IHS_HIDReportHolder *holder);
 diff --git a/src/hid/sdl/include/ihslib/hid/sdl.h b/src/hid/sdl/include/ihslib/hid/sdl.h
-index 47e90bd..53f410f 100644
+index 47e90bd..77ab489 100644
 --- a/src/hid/sdl/include/ihslib/hid/sdl.h
 +++ b/src/hid/sdl/include/ihslib/hid/sdl.h
 @@ -1,51 +1,22 @@
@@ -2004,7 +2006,7 @@ index 47e90bd..53f410f 100644
      SDL_GameController *(*controller)(int index, void *context);
  } IHS_HIDProviderSDLDeviceList;
  
-@@ -55,17 +26,13 @@ IHS_HIDProvider *IHS_HIDProviderSDLCreateUnmanaged(const IHS_HIDProviderSDLDevic
+@@ -55,17 +26,16 @@ IHS_HIDProvider *IHS_HIDProviderSDLCreateUnmanaged(const IHS_HIDProviderSDLDevic
  
  void IHS_HIDProviderSDLDestroy(IHS_HIDProvider *provider);
  
@@ -2024,6 +2026,9 @@ index 47e90bd..53f410f 100644
 -bool IHS_HIDResetSDLGameControllers(IHS_Session *session);
 \ No newline at end of file
 +bool IHS_HIDResetSDLGameControllers(IHS_Session *session);
++
++// Queue a full report with the current SDL HID state if Steam started reading the device.
++bool IHS_HIDSDLResendInput(IHS_Session *session, SDL_JoystickID joystickId);
 +
 +bool IHS_HIDSDLInjectSensor(IHS_Session *session, SDL_JoystickID joystickId,
 +                            const float gyro[3], const float accel[3]);
@@ -2183,7 +2188,7 @@ index 93c664d..3c2e5c0 100644
 \ No newline at end of file
 +IHS_HIDManagedDevice *IHS_HIDManagerDeviceByJoystickID(IHS_HIDManager *manager, SDL_JoystickID joystickId);
 diff --git a/src/hid/sdl/src/sdl_hid_device.c b/src/hid/sdl/src/sdl_hid_device.c
-index 93e5966..805f967 100644
+index 93e5966..3134ae3 100644
 --- a/src/hid/sdl/src/sdl_hid_device.c
 +++ b/src/hid/sdl/src/sdl_hid_device.c
 @@ -1,100 +1,53 @@
@@ -2419,11 +2424,15 @@ index 93e5966..805f967 100644
      sdl->states.previous = sdl->states.current;
      IHS_HIDDeviceUnlock(device);
      return 0;
-@@ -189,12 +151,19 @@ static int DeviceStartInputReports(IHS_HIDDevice *device, size_t length) {
+@@ -189,12 +151,23 @@ static int DeviceStartInputReports(IHS_HIDDevice *device, size_t length) {
  static int DeviceRequestFullReport(IHS_HIDDevice *device) {
      IHS_HIDDeviceSDL *sdl = (IHS_HIDDeviceSDL *) device;
      IHS_HIDDeviceLock(device);
 -    IHS_HIDDeviceReportAddFull(device, (const uint8_t *) &sdl->states.current, 48);
++    if (device->managed->closed) {
++        IHS_HIDDeviceUnlock(device);
++        return -1;
++    }
 +    uint8_t current[IHS_HID_SDL_WIRE_REPORT_MAX];
 +    size_t reportLen = IHS_HIDDeviceSDLWireReportLength(device->managed);
 +    IHS_HIDReportSDLPackWire(current, reportLen, &sdl->states.current);
@@ -2606,10 +2615,10 @@ index 43d3312..5a9ad05 100644
      info->product_string = gce->temp.product_string;
      return true;
 diff --git a/src/hid/sdl/src/sdl_hid_event.c b/src/hid/sdl/src/sdl_hid_event.c
-index 230ee4f..2d494cb 100644
+index 230ee4f..a82dfe0 100644
 --- a/src/hid/sdl/src/sdl_hid_event.c
 +++ b/src/hid/sdl/src/sdl_hid_event.c
-@@ -1,44 +1,26 @@
+@@ -1,44 +1,27 @@
 -/*
 - *  _____  _   _  _____  _  _  _     
 - * |_   _|| | | |/  ___|| |(_)| |     Steam    
@@ -2644,6 +2653,7 @@ index 230ee4f..2d494cb 100644
 +#include "hid/manager.h"
  #include "sdl_hid_common.h"
  #include "session/session_pri.h"
++#include "session/channels/ch_control.h"
  
  static bool HandleRemoveEvent(IHS_HIDManager *manager, const SDL_ControllerDeviceEvent *event);
 -
@@ -2665,7 +2675,7 @@ index 230ee4f..2d494cb 100644
      switch (event->type) {
          case SDL_CONTROLLERDEVICEADDED: {
              IHS_SessionHIDNotifyDeviceChange(session);
-@@ -57,20 +39,10 @@ bool IHS_HIDHandleSDLEvent(IHS_Session *session, const SDL_Event *event) {
+@@ -57,20 +40,10 @@ bool IHS_HIDHandleSDLEvent(IHS_Session *session, const SDL_Event *event) {
              }
              return changed;
          }
@@ -2690,7 +2700,7 @@ index 230ee4f..2d494cb 100644
      }
      return false;
  }
-@@ -87,10 +59,14 @@ bool IHS_HIDResetSDLGameControllers(IHS_Session *session) {
+@@ -87,10 +60,14 @@ bool IHS_HIDResetSDLGameControllers(IHS_Session *session) {
          }
          IHS_HIDDeviceSDL *device = (IHS_HIDDeviceSDL *) managed->device;
          IHS_HIDDeviceLock(managed->device);
@@ -2708,7 +2718,30 @@ index 230ee4f..2d494cb 100644
              device->states.previous = device->states.current;
          }
          IHS_HIDDeviceUnlock(managed->device);
-@@ -117,14 +93,16 @@ static bool HandleCButtonEvent(IHS_HIDManager *manager, const SDL_ControllerButt
+@@ -102,6 +79,22 @@ bool IHS_HIDResetSDLGameControllers(IHS_Session *session) {
+     return true;
+ }
+
++bool IHS_HIDSDLResendInput(IHS_Session *session, SDL_JoystickID joystickId) {
++    if (!session || !IHS_SessionInputEnabled(session)) return false;
++    IHS_HIDManagedDevice *managed = IHS_HIDManagerDeviceByJoystickID(session->hidManager, joystickId);
++    if (!managed) return false;
++
++    IHS_HIDDevice *device = managed->device;
++    IHS_HIDDeviceLock(device);
++    const bool ready = !managed->closed && managed->reportHolder.reportLength > 0;
++    IHS_HIDDeviceUnlock(device);
++    if (!ready || IHS_HIDDeviceRequestFullReport(device) != 0) return false;
++
++    // The poll thread can flush this report before we get here.
++    IHS_SessionHIDSendReport(session);
++    return true;
++}
++
+ static bool HandleRemoveEvent(IHS_HIDManager *manager, const SDL_ControllerDeviceEvent *event) {
+     IHS_HIDManagedDevice *managed = IHS_HIDManagerDeviceByJoystickID(manager, event->which);
+     if (managed == NULL) {
+@@ -117,14 +110,19 @@ static bool HandleCButtonEvent(IHS_HIDManager *manager, const SDL_ControllerButt
          return false;
      }
      IHS_HIDDeviceSDL *device = (IHS_HIDDeviceSDL *) managed->device;
@@ -2727,10 +2760,13 @@ index 230ee4f..2d494cb 100644
 -                                    (const uint8_t *) &device->states.current, 48);
 -        device->states.previous = device->states.current;
 +        IHS_HIDReportSDLBeginInput(&device->states.current, &device->states.previous);
++        // Capture each button edge while locked. A press and release between
++        // timer ticks otherwise cancel each other before the report is built.
++        if (IHS_SessionInputEnabled(manager->session)) managed->device->cls->poll(managed->device);
      }
      IHS_HIDDeviceUnlock(managed->device);
      return changed;
-@@ -136,13 +114,16 @@ static bool HandleCAxisEvent(IHS_HIDManager *manager, const SDL_ControllerAxisEv
+@@ -136,13 +134,16 @@ static bool HandleCAxisEvent(IHS_HIDManager *manager, const SDL_ControllerAxisEv
          return false;
      }
      IHS_HIDDeviceSDL *device = (IHS_HIDDeviceSDL *) managed->device;
@@ -2752,7 +2788,7 @@ index 230ee4f..2d494cb 100644
      }
      IHS_HIDDeviceUnlock(managed->device);
      return changed;
-@@ -154,19 +135,71 @@ static bool HandleSensorEvent(IHS_HIDManager *manager, const SDL_ControllerSenso
+@@ -154,19 +155,71 @@ static bool HandleSensorEvent(IHS_HIDManager *manager, const SDL_ControllerSenso
          return false;
      }
      IHS_HIDDeviceSDL *device = (IHS_HIDDeviceSDL *) managed->device;
@@ -8694,10 +8730,35 @@ index 2032223..8992fd0 100644
          ch_data_microphone.c
          ch_stats.c)
 diff --git a/src/session/channels/ch_control.c b/src/session/channels/ch_control.c
-index 0961e4a..e4a4fc4 100644
+index 0961e4a..899d635 100644
 --- a/src/session/channels/ch_control.c
 +++ b/src/session/channels/ch_control.c
-@@ -138,7 +138,9 @@ void IHS_SessionChannelControlHandshake(IHS_SessionChannel *channel, bool networ
+@@ -90,6 +90,8 @@ bool IHS_SessionChannelControlSend(IHS_SessionChannel *channel, EStreamControlMe
+             logLevel = IHS_LogLevelDebug;
+             break;
+     }
++    // Packet IDs, encryption sequence and queue order must agree across senders.
++    IHS_MutexLock(channel->session->controlSendMutex);
+     IHS_SessionFrame frame;
+     IHS_SessionChannelInitializeFrame(channel, &frame, IHS_SessionPacketTypeReliable, true, packetId);
+     IHS_SessionLog(channel->session, logLevel, "Control", "Send control message: %s, id=%u", value->name,
+@@ -104,6 +106,7 @@ bool IHS_SessionChannelControlSend(IHS_SessionChannel *channel, EStreamControlMe
+                                     control->sendEncryptSequence++) != 0) {
+             free(serialized);
+             IHS_SessionFrameClear(&frame, true);
++            IHS_MutexUnlock(channel->session->controlSendMutex);
+             IHS_SessionLog(channel->session, IHS_LogLevelError, "Control", "Failed to encrypt payload\n");
+             IHS_SessionDisconnect(channel->session);
+             return false;
+@@ -114,6 +117,7 @@ bool IHS_SessionChannelControlSend(IHS_SessionChannel *channel, EStreamControlMe
+         IHS_BufferAppendMessage(&frame.body, message);
+     }
+     ret = IHS_SessionChannelQueueFrame(channel, &frame, true);
++    IHS_MutexUnlock(channel->session->controlSendMutex);
+     IHS_SessionFrameClear(&frame, true);
+     return ret;
+ }
+@@ -138,7 +142,9 @@ void IHS_SessionChannelControlHandshake(IHS_SessionChannel *channel, bool networ
  static void OnControlInit(IHS_SessionChannel *channel, const void *data) {
      IHS_UNUSED(data);
      IHS_SessionChannelControl *control = (IHS_SessionChannelControl *) channel;
@@ -8708,7 +8769,7 @@ index 0961e4a..e4a4fc4 100644
  }
  
  static void OnControlDeinit(IHS_SessionChannel *channel) {
-@@ -149,25 +151,28 @@ static void OnControlDeinit(IHS_SessionChannel *channel) {
+@@ -149,25 +155,28 @@ static void OnControlDeinit(IHS_SessionChannel *channel) {
  static void OnControlReceived(IHS_SessionChannel *channel, IHS_SessionPacket *packet) {
      IHS_SessionChannelControl *control = (IHS_SessionChannelControl *) channel;
      IHS_SessionPacketsWindow *window = control->framePacketWindow;
@@ -8746,7 +8807,7 @@ index 0961e4a..e4a4fc4 100644
      }
      IHS_SessionFrame frame;
      IHS_BufferInit(&frame.body, 1024, 1024 * 1024);
-@@ -211,6 +216,27 @@ static void OnControlReceived(IHS_SessionChannel *channel, IHS_SessionPacket *pa
+@@ -211,6 +220,27 @@ static void OnControlReceived(IHS_SessionChannel *channel, IHS_SessionPacket *pa
      }
  
      IHS_BufferClear(&frame.body, true);
@@ -8774,7 +8835,7 @@ index 0961e4a..e4a4fc4 100644
  }
  
  void IHS_SessionChannelControlOnMessageReceived(IHS_SessionChannel *channel, EStreamControlMessage type,
-@@ -363,8 +389,23 @@ void IHS_SessionChannelControlOnMessageReceived(IHS_SessionChannel *channel, ESt
+@@ -363,8 +393,23 @@ void IHS_SessionChannelControlOnMessageReceived(IHS_SessionChannel *channel, ESt
              break;
          }
          case k_EStreamControlSetIcon:
@@ -8799,7 +8860,7 @@ index 0961e4a..e4a4fc4 100644
          case k_EStreamControlRemoteHID: {
              CRemoteHIDMsg *message = IHS_UNPACK_BUFFER(cremote_hidmsg__unpack, payload);
              if (message == NULL) {
-@@ -404,6 +445,8 @@ void IHS_SessionChannelControlOnMessageReceived(IHS_SessionChannel *channel, ESt
+@@ -404,6 +449,8 @@ void IHS_SessionChannelControlOnMessageReceived(IHS_SessionChannel *channel, ESt
              ccontroller_personalization_update_msg__free_unpacked(message, NULL);
              break;
          }
@@ -8808,6 +8869,35 @@ index 0961e4a..e4a4fc4 100644
          default: {
              IHS_SessionLog(channel->session, IHS_LogLevelInfo, "Control", "Unhandled control message: %s",
                             ControlMessageTypeName(type));
+@@ -442,7 +489,12 @@ static void OnSetClientConfig(IHS_SessionChannel *channel, const CSetStreamingCl
+     // Each flag is only updated if the server actually included it; absent fields keep the
+     // current value (which started at true at session creation).
+     if (config->has_enable_input_streaming) {
+-        session->state.streamingInput = config->enable_input_streaming;
++        const bool enabled = config->enable_input_streaming;
++        const bool previous = __atomic_exchange_n(&session->state.streamingInput, enabled, __ATOMIC_RELAXED);
++        if (previous != enabled) {
++            IHS_SessionLog(session, IHS_LogLevelInfo, "HID", "Steam %s input streaming",
++                           enabled ? "enabled" : "disabled");
++        }
+     }
+     if (config->has_enable_audio_streaming) {
+         session->state.streamingAudio = config->enable_audio_streaming;
+@@ -452,12 +504,12 @@ static void OnSetClientConfig(IHS_SessionChannel *channel, const CSetStreamingCl
+     }
+     IHS_SessionLog(session, IHS_LogLevelDebug, "Control",
+                    "Set client config. input=%u audio=%u video=%u enable_video_hevc=%u",
+-                   session->state.streamingInput, session->state.streamingAudio,
++                   IHS_SessionInputEnabled(session), session->state.streamingAudio,
+                    session->state.streamingVideo, config->enable_video_hevc);
+ }
+
+ bool IHS_SessionInputEnabled(IHS_Session *session) {
+-    return session->state.streamingInput;
++    return __atomic_load_n(&session->state.streamingInput, __ATOMIC_RELAXED);
+ }
+
+ static void OnSetSpectatorMode(IHS_SessionChannel *channel, const CSetSpectatorModeMsg *message) {
 diff --git a/src/session/channels/ch_control.h b/src/session/channels/ch_control.h
 index 3a5603d..e5e280a 100644
 --- a/src/session/channels/ch_control.h
@@ -8865,7 +8955,7 @@ index fba00b5..4a7d4ca 100644
 +    }
  }
 diff --git a/src/session/channels/ch_control_negotiation.c b/src/session/channels/ch_control_negotiation.c
-index a943e46..71da088 100644
+index a943e46..728904c 100644
 --- a/src/session/channels/ch_control_negotiation.c
 +++ b/src/session/channels/ch_control_negotiation.c
 @@ -1,49 +1,17 @@
@@ -8977,27 +9067,12 @@ index a943e46..71da088 100644
              EStreamVideoCodec codec = message->supported_video_codecs[i];
              if (codec == k_EStreamVideoCodecH264) {
                  videoCodec = codec;
-@@ -114,72 +97,77 @@ static void OnNegotiationInit(IHS_SessionChannel *channel, const CNegotiationIni
+@@ -114,72 +97,81 @@ static void OnNegotiationInit(IHS_SessionChannel *channel, const CNegotiationIni
          }
      }
  
-+    const uint32_t width = ihsConf.maxWidth > 0 ? (uint32_t)ihsConf.maxWidth : 1280;
-+    const uint32_t height = ihsConf.maxHeight > 0 ? (uint32_t)ihsConf.maxHeight : 720;
-+    session->state.enableFec = ihsConf.enableFec;
-+    session->state.lowLatencyVideo = ihsConf.lowLatencyVideo;
-+    const int32_t bitrate = (ihsConf.maxBitrateKbps == -1 || ihsConf.maxBitrateKbps == 0) ? ihsConf.maxBitrateKbps : (ihsConf.maxBitrateKbps > 0 ? ihsConf.maxBitrateKbps : 15000);
-+    const uint32_t capsBitrate = (bitrate > 0) ? (uint32_t)bitrate : 45000u;
-+    const uint32_t fps = (ihsConf.maxFps == 30 || ihsConf.maxFps == 60) ? (uint32_t)ihsConf.maxFps : 60;
-+    const EStreamQualityPreference quality = (ihsConf.quality >= 1 && ihsConf.quality <= 3)
-+                                             ? (EStreamQualityPreference)ihsConf.quality
-+                                             : k_EStreamQualityBalanced;
-+
-+    IHS_SessionLog(session, IHS_LogLevelInfo, "Negotiation",
-+                   "Requesting codec=%d (enableHevc=%d) %ux%u@%u bitrate=%d kbps quality=%d",
-+                   (int)videoCodec, (int)ihsConf.enableHevc, width, height, fps, bitrate, (int)quality);
-+
-     CNegotiatedConfig config = CNEGOTIATED_CONFIG__INIT;
-     PROTOBUF_C_SET_VALUE(config, reliable_data, false);
+-    CNegotiatedConfig config = CNEGOTIATED_CONFIG__INIT;
+-    PROTOBUF_C_SET_VALUE(config, reliable_data, false);
 -
 -    config.has_selected_audio_codec = audioCodec != k_EStreamAudioCodecNone;
 -    config.selected_audio_codec = audioCodec;
@@ -9010,12 +9085,31 @@ index a943e46..71da088 100644
 -    availableVideoMode.height = 1080;
 -    PROTOBUF_C_SET_VALUE(availableVideoMode, refresh_rate_numerator, 5994);
 -    PROTOBUF_C_SET_VALUE(availableVideoMode, refresh_rate_denominator, 100);
--
++    const uint32_t width = ihsConf.maxWidth > 0 ? (uint32_t)ihsConf.maxWidth : 1280;
++    const uint32_t height = ihsConf.maxHeight > 0 ? (uint32_t)ihsConf.maxHeight : 720;
++    session->state.enableFec = ihsConf.enableFec;
++    session->state.lowLatencyVideo = ihsConf.lowLatencyVideo;
++    const int32_t bitrate = (ihsConf.maxBitrateKbps == -1 || ihsConf.maxBitrateKbps == 0) ? ihsConf.maxBitrateKbps : (ihsConf.maxBitrateKbps > 0 ? ihsConf.maxBitrateKbps : 15000);
++    uint32_t capsBitrate = (bitrate > 0) ? (uint32_t)bitrate : 45000u;
++    if (bitrate == k_EStreamBitrateAutodetect && ihsConf.autoBitrateLimitKbps > 0 &&
++        ihsConf.autoBitrateLimitKbps < capsBitrate) {
++        capsBitrate = ihsConf.autoBitrateLimitKbps;
++    }
++    const uint32_t fps = (ihsConf.maxFps == 30 || ihsConf.maxFps == 60) ? (uint32_t)ihsConf.maxFps : 60;
++    const EStreamQualityPreference quality = (ihsConf.quality >= 1 && ihsConf.quality <= 3)
++                                             ? (EStreamQualityPreference)ihsConf.quality
++                                             : k_EStreamQualityBalanced;
+
 -    CStreamVideoMode *availableVideoModes[] = {&availableVideoMode};
 -    config.n_available_video_modes = 1;
 -    config.available_video_modes = availableVideoModes;
--
++    IHS_SessionLog(session, IHS_LogLevelInfo, "Negotiation",
++                   "Requesting codec=%d (enableHevc=%d) %ux%u@%u bitrate=%d kbps cap=%u kbps quality=%d",
++                   (int)videoCodec, (int)ihsConf.enableHevc, width, height, fps, bitrate, capsBitrate, (int)quality);
+
 -    PROTOBUF_C_SET_VALUE(config, enable_remote_hid, 0);
++    CNegotiatedConfig config = CNEGOTIATED_CONFIG__INIT;
++    PROTOBUF_C_SET_VALUE(config, reliable_data, false);
 +    PROTOBUF_C_SET_VALUE(config, selected_audio_codec, audioCodec);
 +    PROTOBUF_C_SET_VALUE(config, selected_video_codec, videoCodec);
 +    if (message->supports_remote_hid) {
@@ -9103,7 +9197,7 @@ index a943e46..71da088 100644
  
      CNegotiationSetConfigMsg response = CNEGOTIATION_SET_CONFIG_MSG__INIT;
      response.config = &config;
-@@ -192,6 +180,11 @@ static void OnNegotiationInit(IHS_SessionChannel *channel, const CNegotiationIni
+@@ -192,6 +184,11 @@ static void OnNegotiationInit(IHS_SessionChannel *channel, const CNegotiationIni
  
  static void OnNegotiationSetConfig(IHS_SessionChannel *channel, const CNegotiationSetConfigMsg *message,
                                     uint16_t packetId) {
@@ -9284,7 +9378,7 @@ index def1319..0168853 100644
          }
          default: {
 diff --git a/src/session/channels/ch_data.c b/src/session/channels/ch_data.c
-index 20b34cb..b798dad 100644
+index 20b34cb..9876bbd 100644
 --- a/src/session/channels/ch_data.c
 +++ b/src/session/channels/ch_data.c
 @@ -1,44 +1,22 @@
@@ -9466,7 +9560,13 @@ index 20b34cb..b798dad 100644
      const IHS_SessionChannelDataClass *cls = (const IHS_SessionChannelDataClass *) channel->base.cls;
      IHS_SessionFrame frame;
      IHS_BufferInit(&frame.body, 1024, 1024 * 1024);
-@@ -125,21 +172,79 @@ static void DataThreadWorker(IHS_SessionChannelData *channel) {
+@@ -121,25 +168,85 @@ static void DataThreadWorker(IHS_SessionChannelData *channel) {
+     IHS_SessionLog(channel->base.session, IHS_LogLevelInfo, "Data", "Starting %s channel", channelName);
+     if (!cls->start((IHS_SessionChannel *) channel)) {
+         IHS_SessionLog(channel->base.session, IHS_LogLevelError, "Data", "Failed to start %s channel", channelName);
++        IHS_BufferClear(&frame.body, true);
++        cls->stop((IHS_SessionChannel *) channel);
+         IHS_SessionDisconnect(channel->base.session);
          return;
      }
      IHS_SessionLog(channel->base.session, IHS_LogLevelInfo, "Data", "%s channel started", channelName);
@@ -9555,7 +9655,7 @@ index 20b34cb..b798dad 100644
              ReceivedFrame(channel, &frame);
              IHS_SessionPacketsWindowReleaseFrame(&frame);
          }
-@@ -189,4 +294,4 @@ static const char *DataChannelName(IHS_SessionChannelType type) {
+@@ -189,4 +296,4 @@ static const char *DataChannelName(IHS_SessionChannelType type) {
          default:
              return "Data";
      }
@@ -9594,10 +9694,21 @@ index fdc154c..4685d0b 100644
  
  typedef struct IHS_SessionChannelDataClass {
 diff --git a/src/session/channels/ch_discovery.c b/src/session/channels/ch_discovery.c
-index c2eb966..8fa1ea4 100644
+index c2eb966..701afad 100644
 --- a/src/session/channels/ch_discovery.c
 +++ b/src/session/channels/ch_discovery.c
-@@ -110,10 +110,14 @@ static void OnConnectACK(IHS_SessionChannel *channel, const IHS_SessionPacket *p
+@@ -96,7 +96,9 @@ static void OnDiscoveryReceived(IHS_SessionChannel *channel, IHS_SessionPacket *
+             OnUnconnected(channel, packet);
+             break;
+         case IHS_SessionPacketTypeDisconnect:
+-            /* It's not possible to get packet after interruption, so we can safely call OnDisconnect. */
++            // A response to our own shutdown is not a peer-initiated quit.
++            if (!__atomic_exchange_n(&channel->session->disconnectStarted, true, __ATOMIC_ACQ_REL))
++                __atomic_store_n(&channel->session->peerDisconnected, true, __ATOMIC_RELEASE);
+             OnDisconnect(channel);
+             break;
+         default:
+@@ -110,10 +112,14 @@ static void OnConnectACK(IHS_SessionChannel *channel, const IHS_SessionPacket *p
      // Drop stale / replayed ACKs that arrive after the handshake has progressed.
      if (session->state.connectionState != IHS_SessionConnectionStateConnecting) return;
      session->state.hostConnectionId = packet->header.srcConnectionId;
@@ -9614,10 +9725,21 @@ index c2eb966..8fa1ea4 100644
  
  static void OnUnconnected(IHS_SessionChannel *channel, const IHS_SessionPacket *packet) {
 diff --git a/src/session/channels/channel.c b/src/session/channels/channel.c
-index 09a81d6..f4b5642 100644
+index 09a81d6..8ac63bf 100644
 --- a/src/session/channels/channel.c
 +++ b/src/session/channels/channel.c
-@@ -198,26 +198,34 @@ bool IHS_SessionChannelQueueFrame(IHS_SessionChannel *channel, IHS_SessionFrame
+@@ -119,9 +119,8 @@ void IHS_SessionChannelRemove(IHS_Session *session, IHS_SessionChannelId channel
+     if (remaining > 0) {
+         memmove(&session->channels[channelIndex], &session->channels[channelIndex + 1],
+                 remaining * sizeof(IHS_SessionChannel *));
+-    } else {
+-        session->numChannels--;
+     }
++    session->channels[--session->numChannels] = NULL;
+ }
+
+ void IHS_SessionChannelReceivedPacket(IHS_SessionChannel *channel, IHS_SessionPacket *packet) {
+@@ -198,26 +197,34 @@ bool IHS_SessionChannelQueueFrame(IHS_SessionChannel *channel, IHS_SessionFrame
  }
  
  void IHS_SessionChannelPacketAck(IHS_SessionChannel *channel, int32_t packetId, bool ok) {
@@ -9669,10 +9791,54 @@ index 9197dc6..96ee755 100644
 +void IHS_SessionChannelPacketAckEx(IHS_SessionChannel *channel, int32_t packetId, int16_t fragmentId,
 +                                   bool ok, uint32_t echoedTimestamp);
 diff --git a/src/session/channels/control/control_hid.c b/src/session/channels/control/control_hid.c
-index ec72707..2bd678a 100644
+index ec72707..e4ec9a0 100644
 --- a/src/session/channels/control/control_hid.c
 +++ b/src/session/channels/control/control_hid.c
-@@ -392,17 +392,24 @@ static void HandleDeviceGetFeatureReport(IHS_SessionChannel *channel, IHS_HIDMan
+@@ -217,6 +217,8 @@ bool IHS_SessionHIDSendReport(IHS_Session *session) {
+     CHIDMessageFromRemote__DeviceInputReports reports = CHIDMESSAGE_FROM_REMOTE__DEVICE_INPUT_REPORTS__INIT;
+     outMessage.reports = &reports;
+
++    // Timer, input events and full-report requests share the same report list.
++    IHS_MutexLock(session->hidReportMutex);
+     // Snapshot the open device list once under devicesLock. The snapshot pointers stay
+     // valid for the rest of this function: closed slots are kept alive in the manager,
+     // and even devices that flip to closed mid-send still have a live struct (the inner
+@@ -279,6 +281,7 @@ bool IHS_SessionHIDSendReport(IHS_Session *session) {
+                                             (const ProtobufCMessage *) &wrapped, IHS_PACKET_ID_NEXT);
+         free(packed);
+     }
++    IHS_MutexUnlock(session->hidReportMutex);
+     return ret;
+ }
+
+@@ -288,7 +291,7 @@ static void HandleDeviceOpen(IHS_SessionChannel *channel, IHS_HIDManager *manage
+     IHS_HIDManagedDevice *managed = IHS_HIDManagerOpenDevice(manager, cmd->info->path);
+     if (managed == NULL) {
+         SendRequestCodeResponse(channel, message->request_id, -1);
+-        IHS_SessionLog(channel->session, IHS_LogLevelDebug, "HID",
++        IHS_SessionLog(channel->session, IHS_LogLevelWarn, "HID",
+                        "Message %u: Open(path=%s, product_string=%s) => (nil)",
+                        message->request_id, cmd->info->path, cmd->info->product_string);
+         return;
+@@ -298,7 +301,7 @@ static void HandleDeviceOpen(IHS_SessionChannel *channel, IHS_HIDManager *manage
+     PROTOBUF_C_SET_VALUE(response, request_id, message->request_id);
+     PROTOBUF_C_SET_VALUE(response, result, managed->id);
+     SendRequestResponse(channel, &response);
+-    IHS_SessionLog(channel->session, IHS_LogLevelDebug, "HID", "Message %u: Open(path=%s, product_string=%s) => id=%u",
++    IHS_SessionLog(channel->session, IHS_LogLevelInfo, "HID", "Message %u: Open(path=%s, product_string=%s) => id=%u",
+                    message->request_id, cmd->info->path, cmd->info->product_string, managed->id);
+ }
+
+@@ -306,7 +309,7 @@ static void HandleDeviceClose(IHS_SessionChannel *channel, IHS_HIDManager *manag
+                               const CHIDMessageToRemote *message) {
+     CHIDMessageToRemote__DeviceClose *cmd = message->device_close;
+     IHS_HIDManagedDevice *managed = IHS_HIDManagerFindDeviceByID(manager, cmd->device);
+-    IHS_SessionLog(channel->session, IHS_LogLevelDebug, "HID", "Message %u: Close(id=%u), found=%u",
++    IHS_SessionLog(channel->session, IHS_LogLevelInfo, "HID", "Message %u: Close(id=%u), found=%u",
+                    message->request_id, cmd->device, managed != NULL);
+     // If the device got closed on client side, it should be NULL here.
+     if (managed != NULL) {
+@@ -392,17 +395,24 @@ static void HandleDeviceGetFeatureReport(IHS_SessionChannel *channel, IHS_HIDMan
          return;
      }
  
@@ -9700,7 +9866,18 @@ index ec72707..2bd678a 100644
      }
      SendRequestResponse(channel, &response);
      IHS_SessionLog(channel->session, IHS_LogLevelVerbose, "HID",
-@@ -584,6 +591,7 @@ static void InfoFromHID(CHIDDeviceInfo *info, const IHS_HIDDeviceInfo *hid) {
+@@ -507,8 +517,9 @@ static void HandleDeviceStartInputReports(IHS_SessionChannel *channel, IHS_HIDMa
+         return;
+     }
+
+-    IHS_HIDReportHolderSetReportLength(&managed->reportHolder, cmd->length);
+     if (IHS_HIDDeviceStartInputReports(managed->device, cmd->length) == 0) {
++        IHS_SessionLog(channel->session, IHS_LogLevelInfo, "HID",
++                       "Steam started controller reports (id=%u, size=%u)", managed->id, (unsigned)cmd->length);
+         // Here we assume this managed has generated one full report, and send it right away.
+         // This design may require change later...
+         IHS_SessionHIDSendReport(channel->session);
+@@ -584,6 +595,7 @@ static void InfoFromHID(CHIDDeviceInfo *info, const IHS_HIDDeviceInfo *hid) {
      IHS_HIDDeviceCaps capsBits = IHS_HID_CAP_ABXY | IHS_HID_CAP_DPAD | IHS_HID_CAP_LSTICK | IHS_HID_CAP_RSTICK |
                                   IHS_HID_CAP_STICKBTNS | IHS_HID_CAP_SHOULDERS | IHS_HID_CAP_TRIGGERS |
                                   IHS_HID_CAP_BACK | IHS_HID_CAP_START | IHS_HID_CAP_GUIDE | IHS_HID_CAP_MISC_1 |
@@ -9711,7 +9888,7 @@ index ec72707..2bd678a 100644
  }
 \ No newline at end of file
 diff --git a/src/session/channels/video/ch_data_video.c b/src/session/channels/video/ch_data_video.c
-index d90ee90..623dd97 100644
+index d90ee90..e9e05f5 100644
 --- a/src/session/channels/video/ch_data_video.c
 +++ b/src/session/channels/video/ch_data_video.c
 @@ -56,7 +56,7 @@ typedef struct IHS_SessionChannelVideo {
@@ -9732,7 +9909,7 @@ index d90ee90..623dd97 100644
      PROTOBUF_C_SET_VALUE(message, threads, 1);
  
      videoCh->states.lastStatsTime = IHS_TimerNow();
-@@ -202,31 +202,31 @@ static bool DataStart(IHS_SessionChannel *channel) {
+@@ -202,31 +202,27 @@ static bool DataStart(IHS_SessionChannel *channel) {
  }
  
  static void DataReceived(IHS_SessionChannel *channel, const IHS_SessionDataFrameHeader *header, IHS_Buffer *body) {
@@ -9754,10 +9931,7 @@ index d90ee90..623dd97 100644
 -                                     IHS_SessionPacketTimestamp(), 0 /* frameSize unknown until assembly */,
 -                                     0 /* inputMark — not yet on the wire here */);
 -    }
-+    /* Receive and completion share the client's clock. One-way network timing
-+     * requires a sender timestamp converted to that clock. */
-+    IHS_SessionReportVideoFrameStageNow(channel->session, header->id, IHS_VideoFrameStageReceive);
- 
+-
      IHS_MutexLock(videoCh->stateMutex);
  
      if (vhead.flags & VideoFrameFlagKeyFrame) {
@@ -9779,14 +9953,34 @@ index d90ee90..623dd97 100644
      }
      if (videoCh->states.waitingKeyFrame > 0) {
          // Wait for 200ms after requesting keyframe. Then request again.
-@@ -247,6 +247,7 @@ static void DataReceived(IHS_SessionChannel *channel, const IHS_SessionDataFrame
+@@ -246,7 +242,6 @@ static void DataReceived(IHS_SessionChannel *channel, const IHS_SessionDataFrame
+         }
      }
      videoCh->states.expectedSequence = vhead.sequence + 1;
-     videoCh->states.lastFrameId = header->id;
-+    channel->session->lastVideoFrameId = header->id;
+-    videoCh->states.lastFrameId = header->id;
      if (videoCh->states.waitingKeyFrame > 0) {
          goto unlock;
      }
+@@ -276,6 +271,11 @@ static void DataReceived(IHS_SessionChannel *channel, const IHS_SessionDataFrame
+     }
+
+     if (AssembleFrame(channel)) {
++        // Report the completed frame's ID, which can differ from the fragment
++        // that unblocked assembly. The receive sample starts at assembly.
++        channel->session->lastVideoFrameId = videoCh->states.lastFrameId;
++        IHS_SessionReportVideoFrameStageNow(channel->session,
++                                           videoCh->states.lastFrameId, IHS_VideoFrameStageReceive);
+         IHS_StreamVideoSubmitResult result = SubmitFrame(channel, &videoCh->frame.buffer, videoCh->frame.flags);
+         IHS_BufferClear(&videoCh->frame.buffer, false);
+         videoCh->frame.flags = 0;
+@@ -334,6 +334,7 @@ static bool AssembleFrame(IHS_SessionChannel *channel) {
+         // append buffer
+         AppendToFrameBuffer(videoCh, &partial->data, &partial->header);
+         if (partial->header.flags & VideoFrameFlagFrameFinish) {
++            videoCh->states.lastFrameId = partial->frameId;
+             videoCh->states.frameFinished = true;
+         }
+         IHS_BufferClear(&partial->data, true);
 @@ -345,6 +346,22 @@ static bool AssembleFrame(IHS_SessionChannel *channel) {
  
  static void AddPartialFrame(IHS_SessionChannelVideo *channel, uint16_t frameId, uint32_t timestamp,
@@ -9828,7 +10022,18 @@ index d90ee90..623dd97 100644
      IHS_SessionChannelDataLost(channel);
      videoCh->states.waitingKeyFrame = IHS_TimerNow();
  }
-@@ -402,6 +420,8 @@ static void ApplyDecoderReset(IHS_SessionChannel *channel) {
+@@ -391,17 +409,14 @@ static void ApplyDecoderReset(IHS_SessionChannel *channel) {
+     // does not reset it across a decoder reset.
+     IHS_SessionLog(channel->session, IHS_LogLevelWarn, "Video", "Decoder reset, request keyframe");
+     DiscardPending(videoCh);
+-    videoCh->states.frameFinished = false;
+-    videoCh->states.frameStarted = false;
+     videoCh->states.waitingKeyFrame = IHS_TimerNow();
+-    // Second request of the pair. HandlePendingResets sends one once the reset completes, on top of
+-    // the one FinalDecode @ 0x203844 already sent from the decoder thread; this is the one that
+-    // arms the retry window above, so it must come after waitingKeyFrame is set.
+     IHS_SessionChannelDataLost(channel);
+ }
  
  static void DiscardPending(IHS_SessionChannelVideo *channel) {
      IHS_BufferClear(&channel->frame.buffer, 0);
@@ -9837,20 +10042,25 @@ index d90ee90..623dd97 100644
      size_t clearedCount = IHS_VideoPartialFramesClear(&channel->frame.partial);
      if (clearedCount > 0) {
          IHS_SessionLog(((IHS_SessionChannel *) channel)->session, IHS_LogLevelWarn, "Video",
-@@ -439,7 +459,12 @@ static IHS_StreamVideoSubmitResult SubmitFrame(IHS_SessionChannel *channel, IHS_
+@@ -439,12 +454,14 @@ static IHS_StreamVideoSubmitResult SubmitFrame(IHS_SessionChannel *channel, IHS_
          return IHS_StreamVideoSubmitOK;
      }
      void *context = session->callbackContexts.video;
 +    IHS_SessionChannelVideo *videoCh = (IHS_SessionChannelVideo *) channel;
 +    uint16_t frameId = videoCh->states.lastFrameId;
      IHS_StreamVideoSubmitResult result = callbacks->submit(session, data, flags, context);
-+    if (result == IHS_StreamVideoSubmitReportLost) {
+     if (result == IHS_StreamVideoSubmitReportLost) {
+-        // The immediate request of the pair, as FinalDecode sends one at 0x203844 before the reset
+-        // it asked for has run. The caller applies the reset, which sends the second.
 +        IHS_SessionReportVideoFrameComplete(session, frameId, IHS_VideoFrameResultDroppedReset);
 +    }
-     if (result == IHS_StreamVideoSubmitReportLost) {
-         // The immediate request of the pair, as FinalDecode sends one at 0x203844 before the reset
-         // it asked for has run. The caller applies the reset, which sends the second.
-@@ -493,6 +518,7 @@ static uint64_t ReportVideoStats(int runCount, void *data) {
++    if (result == IHS_StreamVideoSubmitReportLost) {
+         IHS_SessionLog(session, IHS_LogLevelInfo, "Video", "Decoder reported frame lost.");
+-        IHS_SessionChannelDataLost(channel);
+     } else if (result == IHS_StreamVideoSubmitError) {
+         IHS_SessionLog(session, IHS_LogLevelError, "Video", "Decoder reported unrecoverable error.");
+         IHS_SessionDisconnect(session);
+@@ -493,6 +510,7 @@ static uint64_t ReportVideoStats(int runCount, void *data) {
      /* Pull the accumulator snapshot under the aggregator's lock by walking it
       * directly; the drain already populated it. Build the repeated
       * accumulated_stats field with one row per non-empty slot. */
@@ -9858,7 +10068,7 @@ index d90ee90..623dd97 100644
      IHS_FrameStatsAccumulator *accum = &session->frameStats->accumulator;
      CFrameStatAccumulatedValue accumRows[IHS_FRAME_STATS_ACCUM_SLOTS];
      CFrameStatAccumulatedValue *accumPtrs[IHS_FRAME_STATS_ACCUM_SLOTS];
-@@ -523,8 +549,9 @@ static uint64_t ReportVideoStats(int runCount, void *data) {
+@@ -523,8 +541,9 @@ static uint64_t ReportVideoStats(int runCount, void *data) {
      message.n_accumulated_stats = rowCount;
      message.accumulated_stats = accumPtrs;
  
@@ -10340,7 +10550,7 @@ index 95006e4..3a04173 100644
 +    return true;
 +}
 diff --git a/src/session/session.c b/src/session/session.c
-index 2cd889e..8650971 100644
+index 2cd889e..c42eb96 100644
 --- a/src/session/session.c
 +++ b/src/session/session.c
 @@ -39,6 +39,8 @@
@@ -10352,7 +10562,16 @@ index 2cd889e..8650971 100644
  
  #include "hid/manager.h"
  
-@@ -103,6 +105,21 @@ bool IHS_SessionConnect(IHS_Session *session) {
+@@ -70,6 +72,8 @@ IHS_Session *IHS_SessionCreate(const IHS_ClientConfig *clientConfig, const IHS_S
+     IHS_BaseSetRunCallbacks(&session->base, &SessionRunCallbacks, NULL);
+     session->info = *sessionInfo;
+     session->sendQueueMutex = IHS_MutexCreate();
++    session->controlSendMutex = IHS_MutexCreate();
++    session->hidReportMutex = IHS_MutexCreate();
+     session->sendQueueCond = IHS_CondCreate();
+     session->sendQueue = IHS_QueueCreate(sizeof(QueuedPacket));
+     session->timers = IHS_TimerCreate();
+@@ -103,7 +107,33 @@ bool IHS_SessionConnect(IHS_Session *session) {
      return IHS_BaseStartWorker(&session->base, "IHSSession");
  }
  
@@ -10371,10 +10590,46 @@ index 2cd889e..8650971 100644
 +    session->networkTestLastFrameId = 0;
 +}
 +
++uint64_t IHS_SessionReceiveIdleMs(IHS_Session *session) {
++    uint64_t last = __atomic_load_n(&session->lastRxMs, __ATOMIC_RELAXED);
++    uint64_t now = IHS_TimerNow();
++    return last && now > last ? now - last : 0;
++}
++
++bool IHS_SessionPeerDisconnected(IHS_Session *session) {
++    return __atomic_load_n(&session->peerDisconnected, __ATOMIC_ACQUIRE);
++}
++
  void IHS_SessionDisconnect(IHS_Session *session) {
++    if (__atomic_exchange_n(&session->disconnectStarted, true, __ATOMIC_ACQ_REL)) return;
      IHS_SessionChannel *discovery = IHS_SessionChannelFor(session, IHS_SessionChannelIdDiscovery);
      IHS_SessionChannelDiscoveryDisconnect(discovery);
-@@ -201,9 +218,24 @@ static void SessionRecvCallback(IHS_Base *base, const IHS_SocketAddress *address
+ }
+@@ -113,15 +143,22 @@ void IHS_SessionThreadedJoin(IHS_Session *session) {
+ }
+
+ void IHS_SessionDestroy(IHS_Session *session) {
++    // Join media workers while their control and statistics channels are alive.
++    while (session->numChannels > 3) {
++        IHS_SessionChannelDestroy(session->channels[session->numChannels - 1]);
++        --session->numChannels;
++    }
++    IHS_HIDManagerDestroy(session->hidManager);
+     for (int i = 0; i < session->numChannels; ++i) {
+         IHS_SessionChannelDestroy(session->channels[i]);
+     }
+-    IHS_HIDManagerDestroy(session->hidManager);
+     IHS_FrameStatsAggregatorDestroy(session->frameStats);
+     IHS_TimerDestroy(session->timers);
+     IHS_RetransmissionDeinit(&session->retransmission);
+     IHS_CondDestroy(session->sendQueueCond);
+     IHS_MutexDestroy(session->sendQueueMutex);
++    IHS_MutexDestroy(session->controlSendMutex);
++    IHS_MutexDestroy(session->hidReportMutex);
+     IHS_QueueDestroy(session->sendQueue, QueuedPacketDestroy, NULL);
+     IHS_SessionLog(session, IHS_LogLevelInfo, "Session", "Destroying session, bye!");
+     IHS_BaseDestroy(&session->base);
+@@ -201,16 +238,105 @@ static void SessionRecvCallback(IHS_Base *base, const IHS_SocketAddress *address
      IHS_SessionPacket packet;
      IHS_SessionPacketReturn ret = IHS_SessionPacketParse(&packet, data);
      if (ret != IHS_SessionPacketResultOK) {
@@ -10398,9 +10653,13 @@ index 2cd889e..8650971 100644
 +                       packet.header.packetId, packet.body.size, packet.header.hasCrc ? 1 : 0);
 +    }
  
++    if (packet.header.dstConnectionId == session->state.connectionId &&
++        packet.header.srcConnectionId == session->state.hostConnectionId) {
++        __atomic_store_n(&session->lastRxMs, IHS_TimerNow(), __ATOMIC_RELAXED);
++    }
      IHS_SessionChannelId channelId = packet.header.channelId;
      IHS_SessionPacketType packetType = packet.header.type;
-@@ -211,6 +243,76 @@ static void SessionRecvCallback(IHS_Base *base, const IHS_SocketAddress *address
+     if (packetType == IHS_SessionPacketTypeACK || packetType == IHS_SessionPacketTypeNACK) {
          // Stop retransmission task
          IHS_SessionCancelRetransmission(session, channelId, packet.header.packetId, packet.header.fragmentId);
      }
@@ -10477,8 +10736,42 @@ index 2cd889e..8650971 100644
      IHS_SessionChannel *channel = IHS_SessionChannelFor(session, channelId);
      if (channel != NULL) {
          IHS_SessionChannelReceivedPacket(channel, &packet);
+@@ -253,6 +379,9 @@ static void SessionInitialized(IHS_Base *base, void *context) {
+ static void SessionFinalized(IHS_Base *base, void *context) {
+     (void) context;
+     IHS_Session *session = (IHS_Session *) base;
++    // A socket error can end the receiver without a peer disconnect packet.
++    // Start shutdown before joining the sender, which waits for interruption.
++    if (!base->interrupted) IHS_SessionDisconnect(session);
+     IHS_ThreadJoin(session->sendThread);
+     session->sendThread = NULL;
+     if (session->callbacks.session && session->callbacks.session->finalized) {
+@@ -264,15 +393,15 @@ static void SessionSendWorker(void *context) {
+     IHS_Session *session = (IHS_Session *) context;
+     while (!session->base.interrupted) {
+         IHS_MutexLock(session->sendQueueMutex);
+-        QueuedPacket *queued;
+-        // Poll the first item in the queue
+-        while ((queued = IHS_QueuePoll(session->sendQueue)) == NULL) {
+-            // Wait till someone add item into the queue
++        QueuedPacket *queued = NULL;
++        while (!session->base.interrupted) {
++            queued = IHS_QueuePoll(session->sendQueue);
++            if (queued) break;
+             IHS_CondWait(session->sendQueueCond, session->sendQueueMutex);
+-            if (session->base.interrupted) {
+-                IHS_MutexUnlock(session->sendQueueMutex);
+-                return;
+-            }
++        }
++        if (!queued) {
++            IHS_MutexUnlock(session->sendQueueMutex);
++            return;
+         }
+         IHS_MutexUnlock(session->sendQueueMutex);
+
 diff --git a/src/session/session_pri.h b/src/session/session_pri.h
-index b96f171..763cdb4 100644
+index b96f171..29be47f 100644
 --- a/src/session/session_pri.h
 +++ b/src/session/session_pri.h
 @@ -62,6 +62,7 @@ typedef struct IHS_SessionState {
@@ -10498,7 +10791,17 @@ index b96f171..763cdb4 100644
  } IHS_SessionState;
  
  struct IHS_FrameStatsAggregator;
-@@ -90,6 +93,17 @@ struct IHS_Session {
+@@ -85,11 +88,27 @@ struct IHS_Session {
+     IHS_Thread *sendThread;
+     IHS_Cond *sendQueueCond;
+     IHS_Mutex *sendQueueMutex;
++    IHS_Mutex *controlSendMutex;
++    IHS_Mutex *hidReportMutex;
++    uint64_t lastRxMs;
++    bool peerDisconnected;
++    bool disconnectStarted;
+     IHS_Queue *sendQueue;
+     IHS_Timer *timers;
      IHS_SessionRetransmission retransmission;
      IHS_HIDManager *hidManager;
      struct IHS_FrameStatsAggregator *frameStats;

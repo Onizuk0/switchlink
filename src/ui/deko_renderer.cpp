@@ -594,18 +594,21 @@ void DekoRenderer::draw_texture(const DekoTexture* tex, float x, float y, float 
     draw_quad(p, &tex->image, nullptr, true);
 }
 
-void DekoRenderer::end_frame() {
-    if (!recording_) return;
+uint64_t DekoRenderer::end_frame() {
+    if (!recording_) return 0;
     Batch& b = batches_[batch_idx_];
     if (b.timing_mem) {
         dkCmdBufReportCounter(b.cmdbuf, DkCounter_Timestamp, dkMemBlockGetGpuAddr(b.timing_mem) + 16);
     }
     dkCmdBufSignalFence(b.cmdbuf, &b.done, true);
-    dkQueueSubmitCommands(queue_, dkCmdBufFinishList(b.cmdbuf));
+    const auto commands = dkCmdBufFinishList(b.cmdbuf);
+    const uint64_t submitted_tick = armGetSystemTick();
+    dkQueueSubmitCommands(queue_, commands);
     dkQueuePresentImage(queue_, swapchain_, current_slot_);
     b.submitted = true;
     recording_ = false;
     batch_idx_ = (batch_idx_ + 1u) % kBatches;
+    return submitted_tick;
 }
 
 DekoTexture* DekoRenderer::create_rgba_texture(const void* rgba, int width, int height, int src_pitch) {

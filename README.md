@@ -17,7 +17,7 @@
 
 # SwitchLink
 
-**SwitchLink** is a high-performance, native Nintendo Switch homebrew client (`.nro`) for **Steam Remote Play (In-Home Streaming)** built from the ground up around hardware-accelerated **HEVC (H.265)** decoding, direct **zero-copy `deko3d`** GPU rendering, **Late Latching**, **16-tap Lanczos2 + AMD FidelityFX CAS** upscaling, **Cauchy Reed-Solomon FEC**, and a modern console-grade dashboard UI.
+**SwitchLink** is a high-performance, native Nintendo Switch homebrew client (`.nro`) for **Steam Remote Play (In-Home Streaming)** built from the ground up around hardware-accelerated **HEVC (H.265)** decoding, direct **zero-copy `deko3d`** GPU rendering, **Late Latching**, **16-tap Lanczos2 + AMD FidelityFX CAS** upscaling, **Cauchy Reed-Solomon FEC**, and a modern console-grade dashboard UI. With [AnySteamLink](https://github.com/Onizuk0/anysteamlink), it can also stream non-Steam games and applications.
 
 > **Note on Development (AI / Vibe-Coded Project):**
 > SwitchLink is a vibe-coded project engineered iteratively with the assistance of AI, paired with real-hardware profiling on the Nintendo Switch (Tegra X1) and guarded by an automated host test suite of **200 strict unit and binary-contract tests** executed on every build.
@@ -76,6 +76,9 @@ Measured on retail Nintendo Switch hardware (Horizon OS, Tegra X1 + BCM4356 5 GH
 | Feature | **SwitchLink** | **nsteamlink** | **Moonlight-NX** |
 | :--- | :--- | :--- | :--- |
 | **Streaming Protocol** | **Native Steam Remote Play** (No extra host software) | **Native Steam Remote Play** (No extra host software) | **GameStream / Sunshine** (Requires installing Sunshine/Apollo on PC) |
+| **Non-Steam Games** | **Yes, through [AnySteamLink](https://github.com/Onizuk0/anysteamlink)** | No native support | Yes, through Sunshine/Apollo |
+| **Host Compatibility** | Steam, plus **AnySteamLink** for non-Steam games and apps | Steam | Sunshine/Apollo |
+| **Host Pairing Management** | Forget a paired PC and pair it again with a PIN | Pairing management varies by version | Pairing managed by Sunshine/Apollo |
 | **Video Codecs** | **HEVC (H.265)** & **H.264 (AVC)** via Tegra NVDEC | H.264 (AVC) only | HEVC (H.265) & H.264 (AVC) via Tegra NVDEC |
 | **GPU Renderer** | **Direct Zero-Copy `deko3d`** (`AV_PIX_FMT_NVTEGRA`) | Zero-Copy `deko3d` | OpenGL / `deko3d` (branch-dependent) |
 | **Upscaling / Downsampling Shaders** | **3 Modes:** Bilinear, **16-tap Lanczos2**, **Lanczos2 + AMD CAS + TPDF Dithering** | Bilinear only | Bilinear |

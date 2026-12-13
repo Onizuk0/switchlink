@@ -1,9 +1,14 @@
 #include "core/platform.hpp"
 
+#include <curl/curl.h>
 #include <filesystem>
 #include <switch.h>
 
 namespace switchlink {
+
+namespace {
+bool curl_initialized = false;
+}
 
 bool Platform::init() {
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
@@ -16,6 +21,7 @@ bool Platform::init() {
         }
     }
     nifmInitialize(NifmServiceType_User);
+    curl_initialized = curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK;
     plInitialize(PlServiceType_User);
     romfsInit();
     appletSetWirelessPriorityMode(AppletWirelessPriorityMode_OptimizedForWlan);
@@ -27,6 +33,10 @@ void Platform::shutdown() {
     appletSetAutoSleepDisabled(false);
     romfsExit();
     plExit();
+    if (curl_initialized) {
+        curl_global_cleanup();
+        curl_initialized = false;
+    }
     nifmExit();
     socketExit();
 }

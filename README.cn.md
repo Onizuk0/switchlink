@@ -17,7 +17,7 @@
 
 # SwitchLink
 
-**SwitchLink** 是一个高性能的原生 Nintendo Switch 自制程序客户端（`.nro`），面向 **Steam Remote Play（家庭内串流）** 从头构建，围绕硬件加速的 **HEVC (H.265)** 解码、直接的 **零拷贝 `deko3d`** GPU 渲染、**Late Latching**、**16 抽头 Lanczos2 + AMD FidelityFX CAS** 超分辨率、**Cauchy Reed-Solomon FEC** 以及面向主机的现代仪表盘界面。
+**SwitchLink** 是一个高性能的原生 Nintendo Switch 自制程序客户端（`.nro`），面向 **Steam Remote Play（家庭内串流）** 从头构建，围绕硬件加速的 **HEVC (H.265)** 解码、直接的 **零拷贝 `deko3d`** GPU 渲染、**Late Latching**、**16 抽头 Lanczos2 + AMD FidelityFX CAS** 超分辨率、**Cauchy Reed-Solomon FEC** 以及面向主机的现代仪表盘界面。借助 [AnySteamLink](https://github.com/Onizuk0/anysteamlink)，还可以串流非 Steam 游戏和应用。
 
 > **关于开发的说明（AI / Vibe-Coded 项目）：**
 > SwitchLink 是一个 vibe-coded 项目，借助 AI 迭代式开发，并结合 Nintendo Switch（Tegra X1）上的实机性能分析，同时由每次构建都会运行的、包含 **200 项严格单元测试与二进制契约测试** 的自动化主机测试套件把关。
@@ -76,6 +76,9 @@
 | 功能 | **SwitchLink** | **nsteamlink** | **Moonlight-NX** |
 | :--- | :--- | :--- | :--- |
 | **串流协议** | **原生 Steam Remote Play**（无需额外主机端软件） | **原生 Steam Remote Play**（无需额外主机端软件） | **GameStream / Sunshine**（需在 PC 上安装 Sunshine/Apollo） |
+| **非 Steam 游戏** | **支持，通过 [AnySteamLink](https://github.com/Onizuk0/anysteamlink)** | 无内置支持 | 支持，通过 Sunshine/Apollo |
+| **主机兼容性** | Steam，以及用于非 Steam 游戏和应用的 **AnySteamLink** | Steam | Sunshine/Apollo |
+| **主机配对管理** | 可忘记已配对的电脑，并通过 PIN 重新配对 | 视版本而定 | 在 Sunshine/Apollo 中管理配对 |
 | **视频编解码器** | 通过 Tegra NVDEC 支持 **HEVC (H.265)** 与 **H.264 (AVC)** | 仅 H.264 (AVC) | 通过 Tegra NVDEC 支持 HEVC (H.265) 与 H.264 (AVC) |
 | **GPU 渲染器** | **直接零拷贝 `deko3d`**（`AV_PIX_FMT_NVTEGRA`） | 零拷贝 `deko3d` | OpenGL / `deko3d`（取决于分支） |
 | **放大 / 缩小着色器** | **3 种模式：** Bilinear、**16 抽头 Lanczos2**、**Lanczos2 + AMD CAS + TPDF 抖动** | 仅 Bilinear | Bilinear |

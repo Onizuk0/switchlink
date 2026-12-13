@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <ctime>
 #include <fstream>
 #include <functional>
@@ -26,6 +27,7 @@ public:
 
     bool init(const std::string& file_path, ClockFn clock_fn = nullptr);
     void log(LogLevel level, const std::string& message);
+    void flush();
     bool clear();
 
     void info(const std::string& message)  { log(LogLevel::Info, message); }

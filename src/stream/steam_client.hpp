@@ -18,6 +18,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <set>
 
 extern "C" {
 #include <ihslib/client.h>
@@ -38,7 +39,9 @@ public:
     SteamClient& operator=(const SteamClient&) = delete;
 
     bool start_connect(uint64_t game_id = 0);
-    bool start_discovery_only();
+    bool wake_host(const SavedHost& host);
+    bool forget_host(const SavedHost& host);
+    bool start_discovery_only(bool show_forgotten = false);
     bool ping_manual_ip(const std::string& ip);
     bool start_network_test();
     void stop();
@@ -51,19 +54,25 @@ public:
     void send_guide_pulse();
     void send_quit_game();
     void on_focus_lost();
+    void on_focus_gained() { hid_resync_requested_.store(true); }
     void send_touch_event(int kind, uint64_t finger_id, float x, float y);
     bool wait_for_video_frame(int max_wait_ms);
     bool consume_video_frame(DecodedFrameNV12& out_frame);
     void report_frame_upload(uint16_t frame_id, bool complete);
     void report_frame_result(uint16_t frame_id, bool submitted);
     bool take_host_disconnected() { return host_disconnected_.exchange(false); }
+    bool take_reconnect_started() { return reconnect_started_.exchange(false); }
     bool take_desktop_capture_failed() { return desktop_capture_failed_.exchange(false); }
 
 private:
-    bool init_ihs_client();
+    bool init_ihs_client(uint64_t game_id = 0);
+    bool start_connect_attempt(uint64_t game_id);
+    void stop_transport();
+    void tick_reconnect();
     bool load_or_create_identity();
-    void save_identity(IHS_Client* client);
+    bool save_identity(IHS_Client* client);
     std::string generate_pin() const;
+    void request_pairing(IHS_Client* client, const IHS_HostInfo& host);
     void request_streaming(const IHS_HostInfo& host);
 
     void start_decode_worker();
@@ -73,6 +82,11 @@ private:
     void stop_net_test_worker();
     void net_test_worker_loop(std::string host_ip);
     void close_audio();
+    uint32_t decode_queue_capacity() const;
+    bool decode_packet_expired(uint64_t received_tick, uint64_t now_tick) const;
+    void discard_decode_packets(IHS_Session* session, size_t count, IHS_VideoFrameResult reason);
+    void recover_decode_queue(IHS_Session* session, uint64_t now_tick, IHS_VideoFrameResult reason,
+                              size_t reserved_slots = 0);
     void apply_config_updates();
     void queue_config_update(std::function<bool(AppConfig&)> update);
 
@@ -120,6 +134,7 @@ private:
 
     uint64_t device_id_ = 0;
     uint8_t secret_key_[32]{};
+    uint8_t legacy_key_[32]{};
     IHS_ClientConfig client_cfg_{};
 
     IHS_Client* client_ = nullptr;
@@ -140,6 +155,9 @@ private:
     StreamLaunchMode requested_launch_mode_{};
     std::string requested_host_ip_;
     uint64_t requested_host_id_ = 0;
+    bool requested_host_was_paired_ = false;
+    std::set<uint64_t> forgotten_host_ids_;
+    bool show_forgotten_hosts_ = false;
     std::string session_host_ip_;
     bool requested_fec_ = false;
     bool requested_low_latency_video_ = false;
@@ -154,18 +172,25 @@ private:
 
     std::mutex decode_mutex_;
     std::condition_variable decode_cv_;
-    struct QueuedVideoPacket { uint16_t frame_id = 0; std::vector<uint8_t> data; };
+    struct QueuedVideoPacket {
+        VideoPacket packet;
+        VideoFrameTiming timing;
+        bool keyframe = false;
+    };
     std::deque<QueuedVideoPacket> packet_queue_;
     std::thread decode_thread_;
     bool decode_running_ = false;
-    std::atomic<bool> need_keyframe_{false};
-    std::atomic<bool> wait_for_keyframe_{false};
+    bool need_keyframe_ = false;
+    bool wait_for_keyframe_ = false;
 
     std::mutex frame_mutex_;
     std::condition_variable frame_cv_;
     DecodedFrameNV12 latest_frame_;
     bool has_new_frame_ = false;
     bool hid_input_dirty_ = false;
+    std::atomic<bool> hid_resync_requested_{false};
+    unsigned hid_resync_attempts_ = 0;
+    std::chrono::steady_clock::time_point next_hid_resync_{};
     bool touch_mouse_down_ = false;
     uint64_t touch_primary_finger_ = 0;
     bool video_started_ = false;
@@ -185,6 +210,15 @@ private:
     uint64_t pending_game_id_ = 0;
     std::atomic<bool> net_test_mode_{false};
     std::atomic<bool> host_disconnected_{false};
+    std::atomic<bool> session_lost_{false};
+    std::atomic<bool> session_had_video_{false};
+    std::atomic<bool> reconnect_started_{false};
+    unsigned reconnect_attempts_ = 0;
+    bool waiting_for_network_ = false;
+    std::array<bool, 2> logged_deadzone_{};
+    std::chrono::steady_clock::time_point network_wait_deadline_{};
+    std::chrono::steady_clock::time_point next_link_check_{};
+    std::chrono::steady_clock::time_point reconnect_deadline_{};
     std::atomic<bool> desktop_capture_failed_{false};
     std::atomic<bool> net_test_running_{false};
     std::atomic<bool> net_test_stop_requested_{false};
@@ -194,6 +228,11 @@ private:
     std::atomic<uint64_t> net_test_last_idr_tick_{0};
     std::atomic<uint32_t> net_test_host_target_kbps_{0};
     std::thread net_test_thread_;
+    // Guarded by state_mutex_. Benchmarks are scoped to the tested host and mode.
+    std::string tested_host_ip_;
+    std::chrono::steady_clock::time_point network_test_completed_{};
+    uint32_t tested_bitrate_limit_kbps_ = 0;
+    bool network_test_docked_ = false;
 };
 
 } // namespace switchlink

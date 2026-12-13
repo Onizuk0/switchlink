@@ -1,6 +1,8 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -80,7 +82,17 @@ struct SavedHost {
     uint64_t client_id = 0;
     bool paired = false;
     bool connected_once = false;
+    std::string wake_mac = {};
 };
+
+struct GameProfile {
+    uint64_t game_id = 0;
+    StreamProfile handheld;
+    StreamProfile docked;
+};
+
+bool parse_mac_address(const std::string& text, std::array<uint8_t, 6>& address);
+std::array<int16_t, 2> apply_stick_deadzone(int16_t x, int16_t y, int percent);
 
 struct AppConfig {
     StreamProfile handheld;
@@ -94,6 +106,9 @@ struct AppConfig {
     bool low_latency_audio = false;
     bool fast_vsync_input = false;
     bool touch_input_enabled = true;
+    bool auto_reconnect = true;
+    int left_stick_deadzone = 0;
+    int right_stick_deadzone = 0;
     int ui_sound_volume = 80;
 
     int language_index = 1; // 0: EN, 1: RU, ... 9: KO
@@ -101,9 +116,12 @@ struct AppConfig {
     bool hotkeys_tutorial_shown = false;
 
     std::string selected_host_ip;
+    uint64_t selected_host_id = 0;
     std::string last_host_ip;
     std::vector<SavedHost> saved_hosts;
+    std::set<uint64_t> forgotten_host_ids;
     std::vector<RecentGame> recent_games;
+    std::vector<GameProfile> game_profiles;
 
     // Legacy mirror fields synced with active_profile()
     int bitrate_kbps = 15000;
@@ -131,9 +149,24 @@ struct AppConfig {
     VideoFilter active_filter() const;
 
     void upsert_saved_host(const SavedHost& host);
+    bool forget_host(const SavedHost& host);
     void upsert_recent_game(uint64_t game_id, const std::string& title, uint64_t host_client_id = 0);
     std::vector<RecentGame> recent_games_for_selected() const;
-    const SavedHost* find_saved_host(const std::string& ip) const;
+    const SavedHost* find_saved_host(const std::string& ip, uint64_t id = 0) const;
+    const SavedHost* selected_host() const { return find_saved_host(selected_host_ip, selected_host_id); }
+    static bool matches_discovery(uint64_t id, const std::string& ip, const SavedHost& h) {
+        return id ? h.client_id == id : (ip.empty() || h.ip == ip);
+    }
+    bool matches_selection(const SavedHost& h) const {
+        return selected_host_id ? h.client_id == selected_host_id : h.ip == selected_host_ip;
+    }
+    void select_host(const SavedHost& h) {
+        selected_host_id = h.client_id;
+        selected_host_ip = last_host_ip = h.ip;
+    }
+    const GameProfile* find_game_profile(uint64_t game_id) const;
+    void save_game_profile(const GameProfile& profile);
+    void remove_game_profile(uint64_t game_id);
     bool mark_host_connected_once(const std::string& ip);
 
     bool save(const std::string& path) const;

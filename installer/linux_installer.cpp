@@ -1,6 +1,7 @@
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_ttf.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -262,6 +263,26 @@ static bool perform_install(const DetectedTarget& target, bool clean_reinstall, 
         if (!out || fs::file_size(nro_dst, ec) != sl_embedded_nro_size || ec) {
             fs::remove(nro_dst, ec);
             out_err = "Could not write the complete update to the SD card.";
+            return false;
+        }
+    }
+    {
+        std::ifstream installed(nro_dst, std::ios::binary);
+        std::array<char, 64 * 1024> buffer;
+        size_t offset = 0;
+        while (installed && offset < sl_embedded_nro_size) {
+            const auto count = std::min(buffer.size(), sl_embedded_nro_size - offset);
+            if (!installed.read(buffer.data(), static_cast<std::streamsize>(count)) ||
+                std::memcmp(buffer.data(), sl_embedded_nro + offset, count) != 0) {
+                break;
+            }
+            offset += count;
+        }
+        if (offset != sl_embedded_nro_size || installed.peek() != std::char_traits<char>::eof() ||
+            !installed.eof() || installed.bad()) {
+            installed.close();
+            fs::remove(nro_dst, ec);
+            out_err = "Could not verify switchlink.nro after writing it to the SD card.";
             return false;
         }
     }

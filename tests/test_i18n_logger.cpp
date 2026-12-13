@@ -136,11 +136,13 @@ SL_TEST("Logger: rotates after 24 hours and on clock rollback") {
     lg.info("day1_msg");
     now += Logger::kRotationPeriodSec + 5;
     lg.info("day2_msg");
+    lg.flush();
     std::string txt = read_file_str(p);
     SL_EXPECT(txt.find("day1_msg") == std::string::npos);
     SL_EXPECT(txt.find("day2_msg") != std::string::npos);
     now -= 10000;
     lg.info("rollback_msg");
+    lg.flush();
     txt = read_file_str(p);
     std::filesystem::remove(p);
     SL_EXPECT(txt.find("day2_msg") == std::string::npos);
@@ -180,6 +182,7 @@ SL_TEST("Logger: trims oldest 75% when exceeding 256 KiB") {
     SL_EXPECT(lg.init(p, []() { return static_cast<std::time_t>(1700000000); }));
     std::string pad(1500, 'X');
     for (int i = 0; i < 210; ++i) lg.info("L" + std::to_string(i) + "_" + pad);
+    lg.flush();
     const auto sz = std::filesystem::file_size(p);
     std::string txt = read_file_str(p);
     std::filesystem::remove(p);

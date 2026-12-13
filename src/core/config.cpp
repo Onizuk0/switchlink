@@ -1,6 +1,7 @@
 #include "core/config.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -28,7 +29,60 @@ std::string sanitize_field(const std::string& s) {
     return trim(out);
 }
 
+void write_game_mode(std::ostream& out, const StreamProfile& profile) {
+    out << ' ' << static_cast<int>(profile.preset) << ' ' << static_cast<int>(profile.resolution)
+        << ' ' << profile.fps << ' ' << profile.bitrate_kbps << ' '
+        << static_cast<int>(profile.filter) << ' ' << static_cast<int>(profile.host_quality);
+}
+
+bool read_game_mode(std::istream& in, bool docked, StreamProfile& profile) {
+    int preset, resolution, filter, quality;
+    if (!(in >> preset >> resolution >> profile.fps >> profile.bitrate_kbps >> filter >> quality)) return false;
+    if (preset < 0 || preset > 4 || resolution < 0 || resolution > 3 ||
+        filter < 0 || filter > 2 || quality < 1 || quality > 3) return false;
+    profile.preset = static_cast<ProfilePreset>(preset);
+    profile.resolution = static_cast<StreamResolution>(resolution);
+    profile.filter = static_cast<VideoFilter>(filter);
+    profile.lanczos = profile.filter != VideoFilter::Bilinear;
+    profile.host_quality = static_cast<QualityPreset>(quality);
+    profile.clamp(docked);
+    return true;
+}
+
 } // namespace
+
+bool parse_mac_address(const std::string& text, std::array<uint8_t, 6>& address) {
+    const bool separated = text.size() == 17;
+    if (!separated && text.size() != 12) return false;
+    auto hex = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    std::array<uint8_t, 6> bytes;
+    for (size_t i = 0; i < bytes.size(); ++i) {
+        const size_t pos = i * (separated ? 3 : 2);
+        const int hi = hex(text[pos]);
+        const int lo = hex(text[pos + 1]);
+        if (hi < 0 || lo < 0 ||
+            (separated && i < bytes.size() - 1 && text[pos + 2] != ':' && text[pos + 2] != '-')) return false;
+        bytes[i] = static_cast<uint8_t>(hi * 16 + lo);
+    }
+    if ((bytes[0] & 1) || std::all_of(bytes.begin(), bytes.end(), [](uint8_t v) { return v == 0; })) return false;
+    address = bytes;
+    return true;
+}
+
+std::array<int16_t, 2> apply_stick_deadzone(int16_t x, int16_t y, int percent) {
+    if (percent <= 0) return {x, y};
+    constexpr double maximum = 32767.0;
+    const double radius = std::hypot(x, y);
+    const double deadzone = maximum * std::clamp(percent, 0, 30) / 100.0;
+    if (radius <= deadzone) return {0, 0};
+    const double scale = (std::min(radius, maximum) - deadzone) * maximum / ((maximum - deadzone) * radius);
+    return {static_cast<int16_t>(std::lround(x * scale)), static_cast<int16_t>(std::lround(y * scale))};
+}
 
 int StreamProfile::width() const {
     switch (resolution) {
@@ -207,6 +261,8 @@ void AppConfig::clamp() {
     docked.clamp(true);
     language_index = std::clamp(language_index, 0, kLanguageCount - 1);
     ui_sound_volume = std::clamp(ui_sound_volume, 0, 100);
+    left_stick_deadzone = std::clamp(left_stick_deadzone, 0, 30);
+    right_stick_deadzone = std::clamp(right_stick_deadzone, 0, 30);
     sync_legacy_from_active();
 }
 
@@ -237,16 +293,44 @@ VideoFilter AppConfig::active_filter() const {
 void AppConfig::upsert_saved_host(const SavedHost& host) {
     if (host.ip.empty()) return;
     for (auto& existing : saved_hosts) {
-        if (existing.ip == host.ip || (host.client_id != 0 && existing.client_id == host.client_id)) {
+        if (host.client_id == 0 && existing.ip == host.ip) return;
+        if ((existing.client_id == 0 && existing.ip == host.ip) ||
+            (host.client_id != 0 && existing.client_id == host.client_id)) {
+            if (matches_selection(existing)) select_host(host);
             if (!host.hostname.empty()) existing.hostname = host.hostname;
             existing.ip = host.ip;
             if (host.client_id != 0) existing.client_id = host.client_id;
             existing.paired = existing.paired || host.paired;
             existing.connected_once = existing.connected_once || host.connected_once;
+            if (!host.wake_mac.empty()) existing.wake_mac = host.wake_mac;
             return;
         }
     }
     saved_hosts.push_back(host);
+}
+
+bool AppConfig::forget_host(const SavedHost& host) {
+    const auto id = host.client_id;
+    const auto ip = host.ip;
+    const bool was_selected = matches_selection(host);
+    if (!std::erase_if(saved_hosts, [&](const SavedHost& saved) {
+        return id ? saved.client_id == id : saved.client_id == 0 && saved.ip == ip;
+    })) return false;
+
+    if (id) {
+        forgotten_host_ids.insert(id);
+        std::erase_if(recent_games, [id](const RecentGame& game) { return game.host_client_id == id; });
+    }
+    if (was_selected) {
+        if (saved_hosts.empty()) {
+            selected_host_id = 0;
+            selected_host_ip.clear();
+            last_host_ip.clear();
+        } else {
+            select_host(saved_hosts.front());
+        }
+    }
+    return true;
 }
 
 void AppConfig::upsert_recent_game(uint64_t game_id, const std::string& title, uint64_t host_client_id) {
@@ -262,7 +346,7 @@ void AppConfig::upsert_recent_game(uint64_t game_id, const std::string& title, u
 }
 
 std::vector<RecentGame> AppConfig::recent_games_for_selected() const {
-    const SavedHost* sh = find_saved_host(selected_host_ip);
+    const SavedHost* sh = selected_host();
     const uint64_t cid = sh ? sh->client_id : 0;
     std::vector<RecentGame> out;
     for (const auto& g : recent_games) {
@@ -277,7 +361,7 @@ std::vector<RecentGame> AppConfig::recent_games_for_selected() const {
 
 bool AppConfig::mark_host_connected_once(const std::string& ip) {
     for (auto& h : saved_hosts) {
-        if (h.ip == ip) {
+        if (h.ip == ip && (ip != selected_host_ip || matches_selection(h))) {
             const bool first_time = !h.connected_once;
             h.connected_once = true;
             return first_time;
@@ -286,11 +370,31 @@ bool AppConfig::mark_host_connected_once(const std::string& ip) {
     return true;
 }
 
-const SavedHost* AppConfig::find_saved_host(const std::string& ip) const {
+const SavedHost* AppConfig::find_saved_host(const std::string& ip, uint64_t id) const {
     for (const auto& h : saved_hosts) {
-        if (h.ip == ip) return &h;
+        if (id ? h.client_id == id : h.ip == ip) return &h;
     }
     return nullptr;
+}
+
+const GameProfile* AppConfig::find_game_profile(uint64_t game_id) const {
+    const auto found = std::find_if(game_profiles.begin(), game_profiles.end(), [game_id](const GameProfile& profile) {
+        return profile.game_id == game_id;
+    });
+    return found == game_profiles.end() ? nullptr : &*found;
+}
+
+void AppConfig::save_game_profile(const GameProfile& profile) {
+    GameProfile entry = profile;
+    if (entry.game_id == 0) return;
+    entry.handheld.clamp(false);
+    entry.docked.clamp(true);
+    remove_game_profile(entry.game_id);
+    game_profiles.push_back(entry);
+}
+
+void AppConfig::remove_game_profile(uint64_t game_id) {
+    std::erase_if(game_profiles, [game_id](const GameProfile& profile) { return profile.game_id == game_id; });
 }
 
 bool AppConfig::save(const std::string& path) const {
@@ -316,11 +420,15 @@ bool AppConfig::save(const std::string& path) const {
         << "low_latency_audio=" << (low_latency_audio ? "1" : "0") << "\n"
         << "fast_vsync_input=" << (fast_vsync_input ? "1" : "0") << "\n"
         << "touch_input_enabled=" << (touch_input_enabled ? "1" : "0") << "\n"
+        << "auto_reconnect=" << (auto_reconnect ? "1" : "0") << "\n"
+        << "left_stick_deadzone=" << left_stick_deadzone << "\n"
+        << "right_stick_deadzone=" << right_stick_deadzone << "\n"
         << "ui_sound_volume=" << ui_sound_volume << "\n"
         << "handheld_filter=" << static_cast<int>(handheld.filter) << "\n"
         << "handheld_quality=" << quality_to_string(handheld.host_quality) << "\n"
         << "docked_filter=" << static_cast<int>(docked.filter) << "\n"
         << "docked_quality=" << quality_to_string(docked.host_quality) << "\n"
+        << "selected_host_id=" << selected_host_id << "\n"
         << "selected_host_ip=" << (selected_host_ip.empty() ? last_host_ip : selected_host_ip) << "\n"
         << "last_host_ip=" << (last_host_ip.empty() ? selected_host_ip : last_host_ip) << "\n"
         << "handheld_preset=" << preset_to_string(handheld.preset) << "\n"
@@ -340,7 +448,8 @@ bool AppConfig::save(const std::string& path) const {
         hosts_oss << sanitize_field(saved_hosts[i].hostname) << "|"
                   << sanitize_field(saved_hosts[i].ip) << "|"
                   << saved_hosts[i].client_id << "|"
-                  << (saved_hosts[i].paired ? "1" : "0") << "|" << (saved_hosts[i].connected_once ? "1" : "0");
+                  << (saved_hosts[i].paired ? "1" : "0") << "|" << (saved_hosts[i].connected_once ? "1" : "0")
+                  << "|" << sanitize_field(saved_hosts[i].wake_mac);
     }
     out << "saved_hosts=" << hosts_oss.str() << "\n";
 
@@ -350,6 +459,14 @@ bool AppConfig::save(const std::string& path) const {
         games_oss << recent_games[i].game_id << "|" << recent_games[i].host_client_id << "|" << sanitize_field(recent_games[i].title);
     }
     out << "recent_games=" << games_oss.str() << "\n";
+    for (const auto id : forgotten_host_ids) out << "forgotten_host_id=" << id << '\n';
+    for (const auto& profile : game_profiles) {
+        out << "game_profile=" << profile.game_id;
+        write_game_mode(out, profile.handheld);
+        write_game_mode(out, profile.docked);
+        out << '\n';
+    }
+    out.close();
     return out.good();
 }
 
@@ -360,6 +477,8 @@ bool AppConfig::load(const std::string& path) {
     }
 
     bool saw_new_profile_keys = false;
+    game_profiles.clear();
+    forgotten_host_ids.clear();
     int legacy_bitrate = 15000;
     bool saw_legacy_bitrate = false;
 
@@ -398,6 +517,19 @@ bool AppConfig::load(const std::string& path) {
             fast_vsync_input = (val == "1" || val == "true" || val == "yes");
         } else if (key == "touch_input_enabled") {
             touch_input_enabled = (val == "1" || val == "true" || val == "yes");
+        } else if (key == "auto_reconnect") {
+            auto_reconnect = (val == "1" || val == "true" || val == "yes");
+        } else if (key == "left_stick_deadzone") {
+            try { left_stick_deadzone = std::stoi(val); } catch (...) {}
+        } else if (key == "right_stick_deadzone") {
+            try { right_stick_deadzone = std::stoi(val); } catch (...) {}
+        } else if (key == "game_profile") {
+            GameProfile profile;
+            std::istringstream entry(val);
+            if ((entry >> profile.game_id) && read_game_mode(entry, false, profile.handheld) &&
+                read_game_mode(entry, true, profile.docked)) {
+                save_game_profile(profile);
+            }
         } else if (key == "ui_sound_volume") {
             try { ui_sound_volume = std::stoi(val); } catch (...) {}
         } else if (key == "handheld_filter") {
@@ -408,6 +540,13 @@ bool AppConfig::load(const std::string& path) {
             try { docked.filter = static_cast<VideoFilter>(std::clamp(std::stoi(val), 0, 2)); } catch (...) {}
         } else if (key == "docked_quality") {
             docked.host_quality = quality_from_string(val);
+        } else if (key == "forgotten_host_id") {
+            try {
+                const auto id = std::stoull(val);
+                if (id) forgotten_host_ids.insert(id);
+            } catch (...) {}
+        } else if (key == "selected_host_id") {
+            try { selected_host_id = std::stoull(val); } catch (...) { selected_host_id = 0; }
         } else if (key == "selected_host_ip") {
             selected_host_ip = val;
         } else if (key == "last_host_ip") {
@@ -444,18 +583,21 @@ bool AppConfig::load(const std::string& path) {
                 item = trim(item);
                 if (item.empty()) continue;
                 std::stringstream iss(item);
-                std::string h_name, h_ip, h_id, h_paired, h_conn;
+                std::string h_name, h_ip, h_id, h_paired, h_conn, h_mac;
                 std::getline(iss, h_name, '|');
                 std::getline(iss, h_ip, '|');
                 std::getline(iss, h_id, '|');
                 std::getline(iss, h_paired, '|');
                 std::getline(iss, h_conn, '|');
+                std::getline(iss, h_mac, '|');
                 SavedHost sh;
                 sh.hostname = trim(h_name);
                 sh.ip = trim(h_ip);
                 try { sh.client_id = std::stoull(trim(h_id)); } catch (...) { sh.client_id = 0; }
                 sh.paired = (trim(h_paired) == "1");
                 sh.connected_once = (trim(h_conn) == "1");
+                std::array<uint8_t, 6> mac;
+                if (parse_mac_address(h_mac, mac)) sh.wake_mac = h_mac;
                 if (!sh.ip.empty()) {
                     saved_hosts.push_back(sh);
                 }
@@ -506,6 +648,8 @@ bool AppConfig::load(const std::string& path) {
     }
 
     clamp();
+    if (const auto* selected = selected_host()) select_host(*selected);
+    else selected_host_id = 0;
     return true;
 }
 

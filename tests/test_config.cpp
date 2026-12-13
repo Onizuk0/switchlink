@@ -1,3 +1,4 @@
+#include "core/host_keys.hpp"
 #include "test_framework.hpp"
 #include "core/config.hpp"
 #include <filesystem>
@@ -21,6 +22,51 @@ SL_TEST("Config: default values match SwitchLink contract") {
     SL_EXPECT_EQ(AppConfig::kMinBitrateKbps, 2000);
     SL_EXPECT_EQ(AppConfig::kMaxBitrateKbps, 50000);
     SL_EXPECT_EQ(AppConfig::kLanguageCount, 8);
+}
+
+SL_TEST("Config: saved game profiles, reconnect, deadzones and host MAC round trip") {
+    const auto path = tmp_cfg("v130_profiles");
+    AppConfig original;
+    original.auto_reconnect = false;
+    original.left_stick_deadzone = 12;
+    original.right_stick_deadzone = 18;
+    original.upsert_saved_host({"PC", "192.168.1.23", 42, true, true, "02:11:22:33:44:55"});
+    original.upsert_saved_host({"PC renamed", "192.168.1.24", 42});
+    GameProfile game{253230, original.handheld, original.docked};
+    game.handheld.set_fps_manual(30);
+    game.docked.set_bitrate_manual(22000, true);
+    original.save_game_profile(game);
+    SL_EXPECT(original.save(path));
+
+    AppConfig loaded;
+    SL_EXPECT(loaded.load(path));
+    std::filesystem::remove(path);
+    SL_EXPECT(!loaded.auto_reconnect);
+    SL_EXPECT_EQ(loaded.left_stick_deadzone, 12);
+    SL_EXPECT_EQ(loaded.right_stick_deadzone, 18);
+    const auto* host = loaded.find_saved_host("192.168.1.24");
+    SL_EXPECT(host != nullptr);
+    SL_EXPECT_EQ(host->wake_mac, "02:11:22:33:44:55");
+    const auto* profile = loaded.find_game_profile(253230);
+    SL_EXPECT(profile != nullptr);
+    SL_EXPECT_EQ(profile->handheld.fps, 30);
+    SL_EXPECT_EQ(profile->docked.bitrate_kbps, 22000);
+    SL_EXPECT_EQ(loaded.handheld.fps, 60);
+    loaded.remove_game_profile(253230);
+    SL_EXPECT(loaded.find_game_profile(253230) == nullptr);
+}
+
+SL_TEST("Config: MAC validation and radial stick deadzones") {
+    std::array<uint8_t, 6> mac{};
+    SL_EXPECT(parse_mac_address("02-11-22-33-44-aB", mac));
+    SL_EXPECT_EQ(static_cast<int>(mac.back()), 171);
+    SL_EXPECT(!parse_mac_address("00:00:00:00:00:00", mac));
+    SL_EXPECT(!parse_mac_address("ff:ff:ff:ff:ff:ff", mac));
+    SL_EXPECT(!parse_mac_address("02/11/22/33/44/aB", mac));
+    SL_EXPECT_EQ(apply_stick_deadzone(1500, -1500, 10)[0], 0);
+    SL_EXPECT_EQ(apply_stick_deadzone(1500, -1500, 0)[1], -1500);
+    SL_EXPECT_EQ(apply_stick_deadzone(0, 32767, 30)[1], 32767);
+    SL_EXPECT(apply_stick_deadzone(25000, 0, 20)[0] < 25000);
 }
 
 SL_TEST("Config: handheld default preset is Medium 720p60 15Mbps") {
@@ -250,4 +296,115 @@ SL_TEST("Config: enum string conversions round-trip") {
     SL_EXPECT(AppConfig::resolution_from_string("1440p", false) == StreamResolution::Res1080p);
     SL_EXPECT(AppConfig::resolution_from_string("720p", true) == StreamResolution::Res1080p);
     SL_EXPECT(AppConfig::resolution_from_string("900p", false) == StreamResolution::Res900p);
+}
+
+SL_TEST("Discovery: same IP, different hosts, independent pairing and selection") {
+    for (bool reversed : {true, false}) {
+        AppConfig c;
+        SavedHost steam{"PC", "192.0.2.10", 11, true, true};
+        SavedHost asl{"PC (ASL)", steam.ip, 22, false, false};
+        c.upsert_saved_host(reversed ? asl : steam);
+        c.upsert_saved_host(reversed ? steam : asl);
+        SL_EXPECT_EQ(c.saved_hosts.size(), 2u);
+        c.select_host(asl);
+        SL_EXPECT(!c.selected_host()->paired);
+        SL_EXPECT(c.mark_host_connected_once(asl.ip));
+        SL_EXPECT(!c.matches_selection(steam));
+        SL_EXPECT(c.matches_selection(asl));
+        const auto path = tmp_cfg("two_hosts");
+        SL_EXPECT(c.save(path));
+        AppConfig loaded;
+        SL_EXPECT(loaded.load(path));
+        std::filesystem::remove(path);
+        SL_EXPECT_EQ(loaded.selected_host()->client_id, 22u);
+        SL_EXPECT(loaded.find_saved_host(steam.ip, 11)->paired);
+        asl.ip = "192.0.2.11";
+        loaded.upsert_saved_host(asl);
+        SL_EXPECT_EQ(loaded.selected_host_ip, asl.ip);
+        SL_EXPECT_EQ(loaded.saved_hosts.size(), 2u);
+        SL_EXPECT(loaded.selected_host()->connected_once);
+    }
+}
+
+SL_TEST("Discovery: manual IP acquires an ID without erasing a known host") {
+    AppConfig c;
+    const std::string ip = "192.0.2.4";
+    c.upsert_saved_host({ip, ip, 0});
+    c.upsert_saved_host({"PC", ip, 1, true});
+    c.upsert_saved_host({"PC (ASL)", ip, 2});
+    c.upsert_saved_host({ip, ip, 0});
+    SL_EXPECT_EQ(c.saved_hosts.size(), 2u);
+    SL_EXPECT_EQ(c.find_saved_host(ip, 1)->hostname, "PC");
+    SL_EXPECT(!c.find_saved_host(ip, 2)->paired);
+}
+
+SL_TEST("Config: forgetting one host preserves another on the same IP across restart") {
+    AppConfig config;
+    const SavedHost steam{"PC", "192.0.2.8", 11, true, true, "00:11:22:33:44:55"};
+    const SavedHost asl{"PC (ASL)", steam.ip, 22, true, true};
+    config.upsert_saved_host(steam);
+    config.upsert_saved_host(asl);
+    config.upsert_recent_game(44, "Game", steam.client_id);
+    config.upsert_recent_game(44, "Game", asl.client_id);
+    config.select_host(asl);
+    SL_EXPECT(config.forget_host(asl));
+    SL_EXPECT(!config.forget_host(asl));
+
+    const auto path = tmp_cfg("forget_host");
+    SL_EXPECT(config.save(path));
+    AppConfig restored;
+    SL_EXPECT(restored.load(path));
+    SL_EXPECT(restored.selected_host());
+    SL_EXPECT_EQ(restored.selected_host_id, steam.client_id);
+    SL_EXPECT_EQ(restored.selected_host()->wake_mac, steam.wake_mac);
+    SL_EXPECT(restored.selected_host()->paired);
+    SL_EXPECT(restored.find_saved_host(asl.ip, asl.client_id) == nullptr);
+    SL_EXPECT(restored.forgotten_host_ids.contains(asl.client_id));
+    SL_EXPECT_EQ(restored.recent_games.size(), 1u);
+    SL_EXPECT_EQ(restored.recent_games.front().host_client_id, steam.client_id);
+
+    SL_EXPECT(restored.forget_host(steam));
+    SL_EXPECT(restored.save(path));
+    AppConfig empty;
+    SL_EXPECT(empty.load(path));
+    std::filesystem::remove(path);
+    SL_EXPECT(empty.saved_hosts.empty());
+    SL_EXPECT(empty.selected_host_ip.empty());
+    SL_EXPECT(empty.last_host_ip.empty());
+}
+
+SL_TEST("Pairing: independent host keys survive a re-pair and reject a different device") {
+    char folder[] = "/tmp/sl-host-keys-XXXXXX";
+    SL_EXPECT(mkdtemp(folder) != nullptr);
+    uint8_t a[32]{1}, b[32]{2}, loaded[32]{};
+    SL_EXPECT(write_host_key(folder, 11, 5, a));
+    SL_EXPECT(write_host_key(folder, 22, 5, b));
+    a[0] = 3;
+    SL_EXPECT(write_host_key(folder, 11, 5, a));
+    SL_EXPECT(read_host_key(folder, 22, 5, loaded));
+    SL_EXPECT_EQ(loaded[0], 2);
+    SL_EXPECT(!read_host_key(folder, 11, 6, loaded));
+    SL_EXPECT_EQ(loaded[0], 2);
+    SL_EXPECT(read_host_key(folder, 11, 5, loaded));
+    SL_EXPECT_EQ(loaded[0], 3);
+    std::filesystem::remove_all(folder);
+}
+
+SL_TEST("Discovery: alternating Steam and ASL replies cannot redirect a connection") {
+    AppConfig c;
+    const SavedHost steam{"ixenet", "192.0.2.8", 11};
+    const SavedHost asl{"ixenet (ASL)", steam.ip, 22};
+    SL_EXPECT(AppConfig::matches_discovery(0, "", asl));
+    SL_EXPECT(AppConfig::matches_discovery(0, steam.ip, steam));
+    SL_EXPECT(!AppConfig::matches_discovery(0, "192.0.2.9", asl));
+    for (const auto& selected : {steam, asl}) {
+        c.select_host(selected);
+        for (const auto& reply : {asl, steam, asl, steam}) {
+            c.upsert_saved_host(reply);
+            SL_EXPECT_EQ(AppConfig::matches_discovery(c.selected_host_id, c.selected_host_ip, reply),
+                         selected.client_id == reply.client_id);
+        }
+        SL_EXPECT_EQ(c.saved_hosts.size(), 2u);
+        SL_EXPECT_EQ(c.selected_host()->hostname, selected.hostname);
+    }
 }

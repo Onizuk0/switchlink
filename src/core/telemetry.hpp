@@ -32,6 +32,7 @@ struct StreamStats {
     uint32_t ram_total_mb = 0;
     uint32_t vram_used_mb = 0;
     uint32_t decode_queue_depth = 0;
+    uint32_t decode_queue_capacity = 0;
     uint32_t audio_buffer_ms = 0;
     uint64_t frames_decoded = 0;
     uint64_t frames_dropped = 0;
@@ -51,7 +52,7 @@ struct NetTestStats {
     uint32_t host_target_kbps = 0;
 
     double current_mbps = 0.0;
-    double sustained_mbps = 0.0; // P15 sustained bitrate penalized by jitter/loss
+    double sustained_mbps = 0.0; // Conservative throughput from the steady sample window.
     double avg_mbps = 0.0;
     double peak_mbps = 0.0;
     double buckets_mbps[kBucketCount]{};

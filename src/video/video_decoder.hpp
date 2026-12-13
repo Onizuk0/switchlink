@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -22,6 +23,17 @@ enum class DecodeStatus {
     NeedMoreData,
     Corrupt
 };
+
+struct VideoFrameTiming {
+    uint16_t frame_id = 0;
+    uint64_t received_tick = 0;
+    uint64_t decode_started_tick = 0;
+};
+
+struct VideoPacketDeleter {
+    void operator()(AVPacket* packet) const;
+};
+using VideoPacket = std::unique_ptr<AVPacket, VideoPacketDeleter>;
 
 struct DecodedFrameNV12 {
     DecodedFrameNV12() = default;
@@ -48,6 +60,8 @@ struct DecodedFrameNV12 {
 
     double decode_ms = 0.0;
     uint16_t steam_frame_id = 0;
+    VideoFrameTiming timing;
+    uint64_t decoded_tick = 0;
     WireCodec wire_codec = WireCodec::Unknown;
 };
 
@@ -63,7 +77,9 @@ public:
               const uint8_t* extradata = nullptr, size_t extradata_size = 0);
     void shutdown();
 
-    DecodeStatus decode(const uint8_t* data, size_t size, DecodedFrameNV12& out_frame, FrameInspection* out_inspect = nullptr);
+    static VideoPacket make_packet(const uint8_t* data, size_t size);
+    DecodeStatus decode(AVPacket& input, const VideoFrameTiming& timing, DecodedFrameNV12& out_frame,
+                        FrameInspection* out_inspect = nullptr);
 
     bool is_initialized() const { return ctx_ != nullptr; }
     bool is_hardware() const { return hw_active_; }

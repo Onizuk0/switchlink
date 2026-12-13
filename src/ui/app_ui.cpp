@@ -13,6 +13,7 @@
 #include <jpeglib.h>
 #include <pthread.h>
 #include <sstream>
+#include <utility>
 #include <vector>
 
 namespace switchlink {
@@ -20,6 +21,11 @@ namespace switchlink {
 namespace {
 constexpr int kLogicalW = 1280;
 constexpr int kLogicalH = 720;
+constexpr double kRefreshMs = 1000.0 / 60.0;
+
+double elapsed_ms(uint64_t from, uint64_t to) {
+    return armTicksToNs(to - from) / 1000000.0;
+}
 
 constexpr const char* kSwitchFaceLabelMapping =
     "000038f853776974636820436f6e7400,Switch Controller,"
@@ -41,6 +47,8 @@ const SDL_Color kTextPrimary   = {242, 246, 255, 255};
 const SDL_Color kTextMuted     = {156, 174, 202, 255};
 const SDL_Color kGoodGreen     = {86, 228, 138, 255};
 const SDL_Color kWarnYellow    = {252, 202, 82, 255};
+constexpr SDL_Rect kForgetCancel{270, 439, 350, 64};
+constexpr SDL_Rect kForgetConfirm{660, 439, 350, 64};
 
 bool point_in_rect(int x, int y, const SDL_Rect& r) {
     return x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
@@ -279,11 +287,15 @@ SDL_JoystickID AppUI::controller_instance_id() const {
     return joy ? SDL_JoystickInstanceID(joy) : -1;
 }
 
-void AppUI::clear_video_frame() {
+void AppUI::clear_video_frame(bool report_pending) {
     presentation_window_ms_ = 0;
     presentation_count_ = 0;
     presentation_fps_ = 0.0;
-    if (on_frame_result_) {
+    render_start_tick_ = last_decoded_tick_ = last_latency_log_ms_ = 0;
+    render_cpu_ms_ = decoded_interval_ms_ = 0.0;
+    latency_samples_ = 0;
+    queue_p95_ms_ = submit_p95_ms_ = -1.0;
+    if (report_pending && on_frame_result_) {
         if (current_frame_pending_) on_frame_result_(current_video_frame_.steam_frame_id, false);
         if (side_frame_pending_) on_frame_result_(side_video_frame_.steam_frame_id, false);
     }
@@ -306,6 +318,7 @@ void AppUI::clear_cover_cache() {
 }
 
 void AppUI::shutdown() {
+    updater_.stop();
     cover_cancelled_.store(true);
     if (cover_thread_joinable_) {
         pthread_join(cover_thread_, nullptr);
@@ -473,15 +486,16 @@ int AppUI::current_tab_row_count() const {
     switch (settings_tab_) {
         case SettingsTab::Handheld: return 6;
         case SettingsTab::Docked:   return 6;
-        case SettingsTab::Network:  return 4;
-        case SettingsTab::App:      return 8;
+        case SettingsTab::Network:  return 6;
+        case SettingsTab::App:      return 11;
     }
     return 6;
 }
 
 void AppUI::switch_settings_tab(int delta) {
     const int cur = static_cast<int>(settings_tab_);
-    settings_tab_ = static_cast<SettingsTab>((cur + delta + 4) % 4);
+    const int count = game_profile_draft_.game_id ? 2 : 4;
+    settings_tab_ = static_cast<SettingsTab>((cur + delta + count) % count);
     settings_focus_ = 0;
     sounds_.play(UiSfx::Notify);
 }
@@ -503,6 +517,18 @@ void AppUI::apply_net_test_recommendations() {
 
 void AppUI::upload_video_frame(DecodedFrameNV12& frame) {
     if (frame.width <= 0 || frame.height <= 0) return;
+    if (frame.decoded_tick > last_decoded_tick_) {
+        if (last_decoded_tick_ != 0) {
+            const double sample_ms = elapsed_ms(last_decoded_tick_, frame.decoded_tick);
+            if (sample_ms >= 4.0 && sample_ms <= 100.0) {
+                decoded_interval_ms_ = decoded_interval_ms_ > 0.0
+                    ? 0.8 * decoded_interval_ms_ + 0.2 * sample_ms : sample_ms;
+            } else if (sample_ms > 100.0) {
+                decoded_interval_ms_ = 0.0;
+            }
+        }
+        last_decoded_tick_ = frame.decoded_tick;
+    }
     if (frame.width < frame.height) {
         if (side_frame_pending_ && on_frame_result_) on_frame_result_(side_video_frame_.steam_frame_id, false);
         side_frame_pending_ = true;
@@ -536,7 +562,13 @@ bool AppUI::poll_and_render() {
         sounds_.play(UiSfx::ModeChange);
     }
 
-    // Bug 6 fix: if PC stopped streaming, clear last video frame & return to MainMenu
+    if (on_reconnect_started_ && on_reconnect_started_() && screen_ == UiScreen::Streaming) {
+        side_menu_open_ = false;
+        prev_stream_touch_ = HidTouchScreenState{};
+        clear_video_frame(false);
+    }
+
+    // Return to the main menu after the host disconnects for good.
     if (on_check_host_disc_ && on_check_host_disc_()) {
         if (screen_ == UiScreen::Streaming) {
             side_menu_open_ = false;
@@ -587,6 +619,7 @@ bool AppUI::poll_and_render() {
         }
         prev_stream_touch_ = HidTouchScreenState{};
     }
+    if (!was_in_focus_ && in_focus && screen_ == UiScreen::Streaming && on_focus_gained_) on_focus_gained_();
     was_in_focus_ = in_focus;
 
     HidTouchScreenState touch{};
@@ -656,8 +689,10 @@ bool AppUI::poll_and_render() {
         touch_was_down_ = down;
     }
 
-    // Left analog stick navigation in menus & side menu
-    if (in_focus && controller_ && !show_desktop_fail_popup_ && !show_applet_popup_ && !show_hotkeys_popup_ && (screen_ != UiScreen::Streaming || side_menu_open_)) {
+    // Keep focus on the preview while the user moves the left stick.
+    const bool preview_left = screen_ == UiScreen::Settings && settings_tab_ == SettingsTab::App &&
+                              settings_focus_ == 8;
+    if (in_focus && !preview_left && controller_ && !show_desktop_fail_popup_ && !show_applet_popup_ && !show_hotkeys_popup_ && (screen_ != UiScreen::Streaming || side_menu_open_)) {
         const int ax = SDL_GameControllerGetAxis(controller_, SDL_CONTROLLER_AXIS_LEFTX);
         const int ay = SDL_GameControllerGetAxis(controller_, SDL_CONTROLLER_AXIS_LEFTY);
         int nx = stick_dir_x_, ny = stick_dir_y_;
@@ -724,6 +759,16 @@ bool AppUI::poll_and_render() {
             }
             continue;
         }
+        if (!host_to_forget_.ip.empty()) {
+            if (ev.type == SDL_CONTROLLERBUTTONDOWN) {
+                if (ev.cbutton.button == SDL_CONTROLLER_BUTTON_A) confirm_forget_host();
+                if (ev.cbutton.button == SDL_CONTROLLER_BUTTON_B) {
+                    host_to_forget_ = {};
+                    sounds_.play(UiSfx::Back);
+                }
+            }
+            continue;
+        }
 
         if (screen_ == UiScreen::Streaming) {
             if (ev.type == SDL_CONTROLLERBUTTONDOWN) {
@@ -771,6 +816,8 @@ bool AppUI::poll_and_render() {
                         settings_focus_ = 0;
                         log_clear_status_ = i18n_.tr("val_press_a");
                         screen_ = UiScreen::Settings;
+                    } else if (screen_ == UiScreen::HostPicker) {
+                        prompt_forget_host();
                     }
                     break;
                 case SDL_CONTROLLER_BUTTON_BACK:
@@ -780,8 +827,7 @@ bool AppUI::poll_and_render() {
                     break;
                 case SDL_CONTROLLER_BUTTON_X:
                     if (screen_ == UiScreen::MainMenu) {
-                        sounds_.play(UiSfx::Confirm);
-                        open_manual_ip_keyboard();
+                        handle_main_secondary();
                     } else if (screen_ == UiScreen::HostPicker) {
                         sounds_.play(UiSfx::Confirm);
                         open_manual_ip_keyboard();
@@ -790,9 +836,13 @@ bool AppUI::poll_and_render() {
                     }
                     break;
                 case SDL_CONTROLLER_BUTTON_Y:
-                    if ((screen_ == UiScreen::MainMenu || screen_ == UiScreen::HostPicker) && on_scan_hosts_) {
+                    if (screen_ == UiScreen::Settings && game_profile_draft_.game_id) {
+                        config_.remove_game_profile(game_profile_draft_.game_id);
+                        game_profile_draft_ = {};
+                        handle_action_back();
+                    } else if ((screen_ == UiScreen::MainMenu || screen_ == UiScreen::HostPicker) && on_scan_hosts_) {
                         sounds_.play(UiSfx::Notify);
-                        on_scan_hosts_();
+                        scan_hosts();
                     } else if (screen_ == UiScreen::NetworkTest) {
                         sounds_.play(UiSfx::Confirm);
                         net_rec_applied_ = false;
@@ -857,6 +907,7 @@ bool AppUI::poll_and_render() {
         if (show_desktop_fail_popup_) {
             render_desktop_fail_popup();
         }
+        if (!host_to_forget_.ip.empty()) render_forget_host_popup();
         if (toast_until_ms_ > now_ms && !toast_text_.empty()) {
             const auto& fg = active_fonts();
             SDL_Rect tr{240, 24, 800, 48};
@@ -867,8 +918,22 @@ bool AppUI::poll_and_render() {
             deko_.draw_rect(0.0f, 0.0f, 1280.0f, 720.0f, 0, 0, 0,
                             static_cast<uint8_t>(std::clamp(fade_alpha_ * 255.0f, 0.0f, 255.0f)));
         }
-        deko_.end_frame();
+        const uint64_t submitted_tick = deko_.end_frame();
         if (screen_ == UiScreen::Streaming) {
+            if (render_start_tick_ != 0 && submitted_tick >= render_start_tick_) {
+                const double cpu_ms = elapsed_ms(render_start_tick_, submitted_tick);
+                render_cpu_ms_ = render_cpu_ms_ > 0.0 ? 0.75 * render_cpu_ms_ + 0.25 * cpu_ms : cpu_ms;
+            }
+            auto sample_frame = [&](const DecodedFrameNV12& frame) {
+                const auto& timing = frame.timing;
+                if (latency_samples_ == submit_samples_.size() || timing.received_tick == 0 ||
+                    timing.decode_started_tick < timing.received_tick ||
+                    submitted_tick < frame.decoded_tick) return;
+                queue_samples_[latency_samples_] = elapsed_ms(timing.received_tick, timing.decode_started_tick);
+                submit_samples_[latency_samples_++] = elapsed_ms(timing.received_tick, submitted_tick);
+            };
+            if (current_frame_submitted_) sample_frame(current_video_frame_);
+            if (side_frame_submitted_) sample_frame(side_video_frame_);
             if (presentation_window_ms_ == 0) presentation_window_ms_ = now_ms;
             if (current_frame_submitted_ || side_frame_submitted_) ++presentation_count_;
             const uint64_t elapsed = now_ms - presentation_window_ms_;
@@ -876,8 +941,27 @@ bool AppUI::poll_and_render() {
                 presentation_fps_ = 1000.0 * presentation_count_ / elapsed;
                 presentation_window_ms_ = now_ms;
                 presentation_count_ = 0;
+                if (latency_samples_ > 0) {
+                    const size_t index = (latency_samples_ * 95 + 99) / 100 - 1;
+                    auto p95 = [index, count = latency_samples_](auto& values) {
+                        std::nth_element(values.begin(), values.begin() + index, values.begin() + count);
+                        return values[index];
+                    };
+                    queue_p95_ms_ = p95(queue_samples_);
+                    submit_p95_ms_ = p95(submit_samples_);
+                    if (now_ms - last_latency_log_ms_ >= 5000) {
+                        logger_.info("Video timing p95 (" + std::to_string(latency_samples_) +
+                                     " frames): decode queue " + std::to_string(queue_p95_ms_) +
+                                     " ms, assembled frame to GPU submit " + std::to_string(submit_p95_ms_) + " ms");
+                        last_latency_log_ms_ = now_ms;
+                    }
+                } else {
+                    queue_p95_ms_ = submit_p95_ms_ = -1.0;
+                }
+                latency_samples_ = 0;
             }
         }
+        render_start_tick_ = 0;
         if (current_frame_submitted_) {
             if (on_frame_result_) on_frame_result_(current_video_frame_.steam_frame_id, true);
             current_frame_submitted_ = current_frame_pending_ = false;
@@ -899,17 +983,16 @@ void AppUI::cycle_selected_host(int dir) {
     if (config_.saved_hosts.empty()) return;
     int idx = 0;
     for (size_t i = 0; i < config_.saved_hosts.size(); ++i) {
-        if (config_.saved_hosts[i].ip == config_.selected_host_ip) { idx = static_cast<int>(i); break; }
+        if (config_.matches_selection(config_.saved_hosts[i])) { idx = static_cast<int>(i); break; }
     }
     const int n = static_cast<int>(config_.saved_hosts.size());
     idx = (idx + dir + n) % n;
-    config_.selected_host_ip = config_.saved_hosts[static_cast<size_t>(idx)].ip;
-    config_.last_host_ip = config_.selected_host_ip;
+    config_.select_host(config_.saved_hosts[static_cast<size_t>(idx)]);
 }
 
 std::string AppUI::current_host_display() const {
     if (config_.saved_hosts.empty()) return i18n_.tr("lbl_host_auto");
-    const SavedHost* sh = config_.find_saved_host(config_.selected_host_ip);
+    const SavedHost* sh = config_.selected_host();
     if (!sh) sh = &config_.saved_hosts.front();
     return sh->hostname.empty() ? sh->ip : (sh->hostname + " (" + sh->ip + ")");
 }
@@ -971,11 +1054,105 @@ void AppUI::open_manual_ip_keyboard() {
     swkbdClose(&kbd);
 }
 
+std::string AppUI::main_secondary_label() const {
+    if (tile_focus_ == 0) return "IP";
+    return i18n_.tr(main_tab_ == 0 ? "act_game_profile" : "act_wake_pc");
+}
+
+void AppUI::handle_main_secondary() {
+    if (tile_focus_ == 0) {
+        sounds_.play(UiSfx::Confirm);
+        open_manual_ip_keyboard();
+        return;
+    }
+    const auto index = static_cast<size_t>(tile_focus_ - 1);
+    if (main_tab_ != 0) {
+        if (index < config_.saved_hosts.size()) wake_selected_host(config_.saved_hosts[index]);
+        return;
+    }
+    const auto recent = config_.recent_games_for_selected();
+    if (index >= recent.size()) return;
+    const auto& game = recent[index];
+    const auto* profile = config_.find_game_profile(game.game_id);
+    game_profile_draft_ = profile ? *profile : GameProfile{game.game_id, config_.handheld, config_.docked};
+    game_profile_title_ = game.title;
+    game_profile_dirty_ = false;
+    settings_tab_ = AppConfig::is_docked_now() ? SettingsTab::Docked : SettingsTab::Handheld;
+    settings_focus_ = 0;
+    screen_ = UiScreen::Settings;
+    sounds_.play(UiSfx::Confirm);
+}
+
+bool AppUI::edit_wake_mac(SavedHost& host) {
+    SwkbdConfig keyboard;
+    if (R_FAILED(swkbdCreate(&keyboard, 0))) return false;
+    swkbdConfigMakePresetDefault(&keyboard);
+    swkbdConfigSetHeaderText(&keyboard, i18n_.tr("wake_mac_prompt").c_str());
+    swkbdConfigSetGuideText(&keyboard, "00:11:22:33:44:55");
+    swkbdConfigSetInitialText(&keyboard, host.wake_mac.c_str());
+    swkbdConfigSetStringLenMax(&keyboard, 17);
+    char input[32]{};
+    const Result entered = swkbdShow(&keyboard, input, sizeof(input));
+    swkbdClose(&keyboard);
+    if (R_FAILED(entered)) return false;
+    std::array<uint8_t, 6> parsed;
+    if (!parse_mac_address(input, parsed)) {
+        toast_text_ = i18n_.tr("wake_invalid_mac");
+        toast_until_ms_ = SDL_GetTicks64() + 3800;
+        return false;
+    }
+    host.wake_mac = input;
+    config_.save(Platform::config_path());
+    return true;
+}
+
+void AppUI::wake_selected_host(SavedHost& host) {
+    if (host.wake_mac.empty() && !edit_wake_mac(host)) return;
+    const bool sent = on_wake_ && on_wake_(host);
+    toast_text_ = i18n_.tr(sent ? "wake_sent" : "wake_failed");
+    toast_until_ms_ = SDL_GetTicks64() + 3800;
+    sounds_.play(sent ? UiSfx::Confirm : UiSfx::Error);
+}
+
+void AppUI::prompt_forget_host() {
+    if (!on_forget_host_ || config_.saved_hosts.empty()) return;
+    picker_focus_ = std::clamp(picker_focus_, 0, static_cast<int>(config_.saved_hosts.size()) - 1);
+    host_to_forget_ = config_.saved_hosts[static_cast<size_t>(picker_focus_)];
+    sounds_.play(UiSfx::Warn);
+}
+
+void AppUI::confirm_forget_host() {
+    const SavedHost host = std::exchange(host_to_forget_, {});
+    const bool forgotten = on_forget_host_(host);
+    if (forgotten) {
+        tile_focus_ = 0;
+        tile_scroll_ = tile_scroll_target_ = 0.0f;
+    }
+    toast_text_ = i18n_.tr(forgotten ? "host_forgotten" : "forget_host_failed");
+    toast_until_ms_ = SDL_GetTicks64() + 3800;
+    sounds_.play(forgotten ? UiSfx::Confirm : UiSfx::Error);
+}
+
+StreamProfile& AppUI::settings_profile(bool docked) {
+    if (game_profile_draft_.game_id) return docked ? game_profile_draft_.docked : game_profile_draft_.handheld;
+    return docked ? config_.docked : config_.handheld;
+}
+
+StreamProfile& AppUI::stream_profile() {
+    for (auto& profile : config_.game_profiles) {
+        if (profile.game_id == pending_stream_game_id_) {
+            return AppConfig::is_docked_now() ? profile.docked : profile.handheld;
+        }
+    }
+    return config_.active_profile();
+}
+
 void AppUI::adjust_setting(int row, int dir) {
     sounds_.play(UiSfx::Move);
     if (settings_tab_ == SettingsTab::Handheld || settings_tab_ == SettingsTab::Docked) {
         const bool is_dock = (settings_tab_ == SettingsTab::Docked);
-        StreamProfile& prof = is_dock ? config_.docked : config_.handheld;
+        StreamProfile& prof = settings_profile(is_dock);
+        if (game_profile_draft_.game_id) game_profile_dirty_ = true;
         switch (row) {
             case 0: {
                 const int next = (static_cast<int>(prof.preset) + dir + 5) % 5;
@@ -1023,6 +1200,7 @@ void AppUI::adjust_setting(int row, int dir) {
                 break;
             case 1: config_.launch_mode = (config_.launch_mode == StreamLaunchMode::BigPicture) ? StreamLaunchMode::Desktop : StreamLaunchMode::BigPicture; break;
             case 2: config_.fec_enabled = !config_.fec_enabled; break;
+            case 4: config_.auto_reconnect = !config_.auto_reconnect; break;
             default: break;
         }
     } else if (settings_tab_ == SettingsTab::App) {
@@ -1042,6 +1220,8 @@ void AppUI::adjust_setting(int row, int dir) {
             case 4: config_.low_latency_audio = !config_.low_latency_audio; break;
             case 5: config_.fast_vsync_input = !config_.fast_vsync_input; break;
             case 6: config_.touch_input_enabled = !config_.touch_input_enabled; break;
+            case 8: config_.left_stick_deadzone = std::clamp(config_.left_stick_deadzone + dir * 2, 0, 30); break;
+            case 9: config_.right_stick_deadzone = std::clamp(config_.right_stick_deadzone + dir * 2, 0, 30); break;
             default: break;
         }
     }
@@ -1130,7 +1310,8 @@ void AppUI::handle_action_confirm() {
         if (n > 0) {
             sounds_.play(UiSfx::Confirm);
             picker_focus_ = std::clamp(picker_focus_, 0, n - 1);
-            begin_connect_to_host(config_.saved_hosts[static_cast<size_t>(picker_focus_)].ip, 0, true);
+            config_.select_host(config_.saved_hosts[static_cast<size_t>(picker_focus_)]);
+            begin_connect_to_host(config_.selected_host_ip, 0, true);
         } else {
             open_manual_ip_keyboard();
         }
@@ -1173,13 +1354,10 @@ void AppUI::handle_action_confirm() {
             if (config_.saved_hosts.empty() || tile_focus_ == 0) {
                 if (config_.saved_hosts.empty()) {
                     sounds_.play(UiSfx::Confirm);
-                    picker_focus_ = 0;
-                    screen_ = UiScreen::HostPicker;
-                    if (on_scan_hosts_) on_scan_hosts_();
+                    scan_hosts();
                 } else {
-                    const std::string ip = config_.selected_host_ip.empty()
-                        ? config_.saved_hosts.front().ip : config_.selected_host_ip;
-                    begin_connect_to_host(ip, 0, true);
+                    if (config_.selected_host_ip.empty()) config_.select_host(config_.saved_hosts.front());
+                    begin_connect_to_host(config_.selected_host_ip, 0, true);
                 }
             } else {
                 const auto recent_list = config_.recent_games_for_selected();
@@ -1191,13 +1369,12 @@ void AppUI::handle_action_confirm() {
         } else {
             if (tile_focus_ == 0) {
                 sounds_.play(UiSfx::Confirm);
-                picker_focus_ = 0;
-                screen_ = UiScreen::HostPicker;
-                if (on_scan_hosts_) on_scan_hosts_();
+                scan_hosts();
             } else {
                 const size_t h_idx = static_cast<size_t>(tile_focus_ - 1);
                 if (h_idx < config_.saved_hosts.size()) {
-                    begin_connect_to_host(config_.saved_hosts[h_idx].ip, 0, true);
+                    config_.select_host(config_.saved_hosts[h_idx]);
+                    begin_connect_to_host(config_.selected_host_ip, 0, true);
                 }
             }
         }
@@ -1211,8 +1388,17 @@ void AppUI::handle_action_confirm() {
             net_test_return_screen_ = UiScreen::Settings;
             screen_ = UiScreen::NetworkTest;
             if (on_net_test_) on_net_test_();
+        } else if (settings_tab_ == SettingsTab::Network && settings_focus_ == 5) {
+            for (auto& host : config_.saved_hosts) {
+                if (config_.matches_selection(host)) {
+                    edit_wake_mac(host);
+                    break;
+                }
+            }
         } else if (settings_tab_ == SettingsTab::App && settings_focus_ == 7) {
             if (logger_.clear()) log_clear_status_ = i18n_.tr("val_cleared");
+        } else if (settings_tab_ == SettingsTab::App && settings_focus_ == 10) {
+            updater_.start(logger_);
         } else {
             adjust_setting(settings_focus_, 1);
         }
@@ -1227,6 +1413,9 @@ void AppUI::handle_action_back() {
         if (on_disconnect_) on_disconnect_();
         screen_ = net_test_return_screen_;
     } else if (screen_ == UiScreen::Settings) {
+        if (game_profile_draft_.game_id && game_profile_dirty_) config_.save_game_profile(game_profile_draft_);
+        game_profile_draft_ = {};
+        game_profile_dirty_ = false;
         config_.sync_legacy_from_active();
         config_.save(Platform::config_path());
         screen_ = UiScreen::MainMenu;
@@ -1244,6 +1433,14 @@ void AppUI::handle_action_back() {
 }
 
 void AppUI::handle_click_at(int x, int y) {
+    if (!host_to_forget_.ip.empty()) {
+        if (point_in_rect(x, y, kForgetConfirm)) confirm_forget_host();
+        if (point_in_rect(x, y, kForgetCancel)) {
+            host_to_forget_ = {};
+            sounds_.play(UiSfx::Back);
+        }
+        return;
+    }
     if (screen_ == UiScreen::FirstRunLanguage) {
         if (point_in_rect(x, y, SDL_Rect{150, 200, 240, 240})) { handle_action_left(); return; }
         if (point_in_rect(x, y, SDL_Rect{890, 200, 240, 240})) { handle_action_right(); return; }
@@ -1256,8 +1453,8 @@ void AppUI::handle_click_at(int x, int y) {
     } else if (screen_ == UiScreen::MainMenu) {
         if (point_in_rect(x, y, SDL_Rect{430, 8, 200, 64})) { main_tab_ = 0; tile_focus_ = 0; tile_scroll_target_ = 0.0f; sounds_.play(UiSfx::Notify); return; }
         if (point_in_rect(x, y, SDL_Rect{640, 8, 240, 64})) { main_tab_ = 1; tile_focus_ = 0; tile_scroll_target_ = 0.0f; sounds_.play(UiSfx::Notify); return; }
-        if (point_in_rect(x, y, SDL_Rect{175, 650, 120, 66})) { sounds_.play(UiSfx::Confirm); open_manual_ip_keyboard(); return; }
-        if (point_in_rect(x, y, SDL_Rect{760, 650, 175, 66}) && on_scan_hosts_) { sounds_.play(UiSfx::Notify); on_scan_hosts_(); return; }
+        if (point_in_rect(x, y, SDL_Rect{175, 650, 155, 66})) { handle_main_secondary(); return; }
+        if (point_in_rect(x, y, SDL_Rect{760, 650, 175, 66}) && on_scan_hosts_) { sounds_.play(UiSfx::Notify); scan_hosts(); return; }
         if (point_in_rect(x, y, SDL_Rect{936, 650, 124, 66})) { trigger_home_shortcut_install(); return; }
         if (point_in_rect(x, y, SDL_Rect{1060, 650, 210, 66})) {
             sounds_.play(UiSfx::Confirm);
@@ -1277,15 +1474,20 @@ void AppUI::handle_click_at(int x, int y) {
             }
         }
     } else if (screen_ == UiScreen::HostPicker) {
-        const int n = std::min<int>(5, static_cast<int>(config_.saved_hosts.size()));
-        for (int i = 0; i < n; ++i) {
-            SDL_Rect r{180, 150 + i * 86, 920, 72};
+        const int n = static_cast<int>(config_.saved_hosts.size());
+        if (n > 0 && point_in_rect(x, y, btn_forget_host_)) {
+            prompt_forget_host();
+            return;
+        }
+        const int first = std::max(0, picker_focus_ - 4);
+        for (int i = first; i < std::min(n, first + 5); ++i) {
+            SDL_Rect r{180, 146 + (i - first) * 84, 920, 72};
             if (point_in_rect(x, y, r)) { picker_focus_ = i; handle_action_confirm(); return; }
         }
         if (point_in_rect(x, y, SDL_Rect{240, 582, 360, 52}) && on_scan_hosts_) { sounds_.play(UiSfx::Notify); on_scan_hosts_(); }
         else if (point_in_rect(x, y, SDL_Rect{680, 582, 360, 52})) open_manual_ip_keyboard();
     } else if (screen_ == UiScreen::Settings) {
-        for (int t = 0; t < 4; ++t) {
+        for (int t = 0; t < (game_profile_draft_.game_id ? 2 : 4); ++t) {
             SDL_Rect tab_r{156 + t * 244, 14, 228, 56};
             if (point_in_rect(x, y, tab_r)) {
                 settings_tab_ = static_cast<SettingsTab>(t);
@@ -1297,7 +1499,8 @@ void AppUI::handle_click_at(int x, int y) {
         const int n = current_tab_row_count();
         for (int i = 0; i < n; ++i) {
             SDL_Rect row{56, 102 + i * 64, 720, 54};
-            if (n > 6) row = SDL_Rect{56, 100 + i * 56, 720, 48};
+            if (n > 9) row = SDL_Rect{56, 100 + i * 48, 720, 42};
+            else if (n > 6) row = SDL_Rect{56, 100 + i * 56, 720, 48};
             if (point_in_rect(x, y, row)) {
                 settings_focus_ = i;
                 handle_action_confirm();
@@ -1439,6 +1642,20 @@ void AppUI::render_desktop_fail_popup() {
     draw_text(fg.body, i18n_.tr("tut_ok"), bok.x + bok.w / 2 + 14, bok.y + bok.h / 2, kTextPrimary, true, true);
 }
 
+void AppUI::render_forget_host_popup() {
+    const auto& fg = active_fonts();
+    deko_.draw_rect(0.0f, 0.0f, 1280.0f, 720.0f, 0, 0, 0, 200);
+    draw_rounded_card(SDL_Rect{210, 200, 860, 340}, kCardColor, kWarnYellow, 14, 3);
+    draw_text(fg.title, i18n_.tr("forget_host_title"), kLogicalW / 2, 250, kTextPrimary, true, true);
+    const std::string host = host_to_forget_.hostname.empty() ? host_to_forget_.ip : host_to_forget_.hostname;
+    draw_text_wrapped(fg.body, host, 256, 286, 768, 30, kTextPrimary, true);
+    draw_text_wrapped(fg.small, i18n_.tr("forget_host_body"), 256, 377, 768, 26, kTextMuted, true);
+    draw_rounded_card(kForgetCancel, kPanelColor, kBorderNormal, 10, 1);
+    draw_rounded_card(kForgetConfirm, kCardFocus, kWarnYellow, 10, 2);
+    draw_button_hint("b", i18n_.tr("act_back"), kForgetCancel.x + 24, kForgetCancel.y + kForgetCancel.h / 2);
+    draw_button_hint("a", i18n_.tr("act_forget_host"), kForgetConfirm.x + 24, kForgetConfirm.y + kForgetConfirm.h / 2);
+}
+
 void AppUI::render_applet_warning_popup() {
     const auto& fg = active_fonts();
     deko_.draw_rect(0.0f, 0.0f, 1280.0f, 720.0f, 0, 0, 0, 200);
@@ -1456,7 +1673,7 @@ void AppUI::render_applet_warning_popup() {
 void AppUI::render_main_menu() {
     const auto& fg = active_fonts();
     const StreamProfile& prof = config_.active_profile();
-    const SavedHost* sh = config_.find_saved_host(config_.selected_host_ip);
+    const SavedHost* sh = config_.selected_host();
     if (!sh && !config_.saved_hosts.empty()) sh = &config_.saved_hosts.front();
 
     // 1. Top 10% Header: smooth black vertical gradient, wide spacing, underline only, dynamic [L]/[R] placement
@@ -1546,7 +1763,7 @@ void AppUI::render_main_menu() {
                                   tile.x + 24, tile.y + 248, tile.w - 48, 28, kTextPrimary, true);
             } else {
                 const auto& h = config_.saved_hosts[static_cast<size_t>(i - 1)];
-                const bool is_sel = (h.ip == config_.selected_host_ip);
+                const bool is_sel = config_.matches_selection(h);
                 const float isz = foc ? 148.0f : 134.0f;
                 draw_icon("icons", "desktop", tile.x + (tile.w - isz) * 0.5f, tile.y + 52.0f, isz, isz);
                 draw_text_wrapped(fg.body, h.hostname.empty() ? h.ip : h.hostname,
@@ -1566,7 +1783,7 @@ void AppUI::render_main_menu() {
     const std::string act_a = (main_tab_ == 0 && tile_focus_ > 0) ? i18n_.tr("act_launch") : i18n_.tr("act_select");
     int lx = 28;
     lx += draw_button_hint("a", act_a, lx, 686, false);
-    draw_button_hint("x", "IP", lx, 686, false);
+    draw_button_hint("x", main_secondary_label(), lx, 686, false);
 
     const std::string preset_summary =
         preset_display_name(prof.preset) + ", " +
@@ -1581,12 +1798,26 @@ void AppUI::render_main_menu() {
     draw_button_hint("y", i18n_.tr("act_rescan"), rx, 686, true);
 }
 
+void AppUI::scan_hosts() {
+    if (screen_ != UiScreen::HostPicker) {
+        screen_ = UiScreen::HostPicker;
+        picker_focus_ = 0;
+        for (size_t i = 0; i < config_.saved_hosts.size(); ++i) {
+            if (config_.matches_selection(config_.saved_hosts[i])) {
+                picker_focus_ = static_cast<int>(i);
+                break;
+            }
+        }
+    }
+    if (on_scan_hosts_) on_scan_hosts_();
+}
+
 void AppUI::render_host_picker() {
     const auto& fg = active_fonts();
     draw_text(fg.title, i18n_.tr("picker_title"), kLogicalW / 2, 44, kTextPrimary, true, false);
     draw_text(fg.small, i18n_.tr("picker_scanning"), kLogicalW / 2, 98, kGoodGreen, true, false);
 
-    const int n = std::min<int>(5, static_cast<int>(config_.saved_hosts.size()));
+    const int n = static_cast<int>(config_.saved_hosts.size());
     if (n == 0) {
         SDL_Rect box{180, 200, 920, 200};
         draw_rounded_card(box, kPanelColor, kBorderNormal, 14, 2);
@@ -1594,10 +1825,11 @@ void AppUI::render_host_picker() {
         draw_text(fg.body, i18n_.tr("status_searching"), kLogicalW / 2, 336, kTextMuted, true, true);
     } else {
         picker_focus_ = std::clamp(picker_focus_, 0, n - 1);
-        for (int i = 0; i < n; ++i) {
+        const int first = std::max(0, picker_focus_ - 4);
+        for (int i = first; i < std::min(n, first + 5); ++i) {
             const auto& h = config_.saved_hosts[static_cast<size_t>(i)];
             const bool foc = (picker_focus_ == i);
-            SDL_Rect r{180, 146 + i * 84, 920, 72};
+            SDL_Rect r{180, 146 + (i - first) * 84, 920, 72};
             draw_rounded_card(r, foc ? kCardFocus : kCardColor,
                               foc ? kBorderFocus : kBorderNormal, 12, foc ? 3 : 1);
             draw_icon("icons", h.paired ? "wifi-4-bar" : "wifi-2-bar", r.x + 20.0f, r.y + 16.0f, 40.0f, 40.0f);
@@ -1611,6 +1843,11 @@ void AppUI::render_host_picker() {
         {{"a", i18n_.tr("act_select")}, {"b", i18n_.tr("act_back")}},
         {{"y", i18n_.tr("act_rescan")}, {"x", i18n_.tr("btn_enter_ip")}}
     );
+    if (n > 0 && on_forget_host_) {
+        const int x = 485;
+        const int width = draw_button_hint("plus", i18n_.tr("act_forget_host"), x, 687, false);
+        btn_forget_host_ = {x - 12, 654, width + 12, 66};
+    }
 }
 
 void AppUI::render_settings() {
@@ -1625,7 +1862,7 @@ void AppUI::render_settings() {
         i18n_.tr("tab_network"),
         i18n_.tr("tab_app")
     };
-    for (int t = 0; t < 4; ++t) {
+    for (int t = 0; t < (game_profile_draft_.game_id ? 2 : 4); ++t) {
         const bool active = (static_cast<int>(settings_tab_) == t);
         const int cx = 270 + t * 246;
         draw_text(fg.body, tab_names[t], cx, 40,
@@ -1635,6 +1872,9 @@ void AppUI::render_settings() {
             if (fg.body) TTF_SizeUTF8(fg.body, tab_names[t].c_str(), &tw, &th);
             deko_.draw_rect(static_cast<float>(cx - tw / 2 - 8), 64.0f, static_cast<float>(tw + 16), 3.0f, 120, 202, 255, 245);
         }
+    }
+    if (game_profile_draft_.game_id) {
+        draw_text_wrapped(fg.small, game_profile_title_, 650, 22, 450, 22, kTextPrimary, true);
     }
     draw_icon("buttons", "r", 1150.0f, 24.0f, 32.0f, 32.0f, 220);
 
@@ -1649,7 +1889,7 @@ void AppUI::render_settings() {
 
     if (settings_tab_ == SettingsTab::Handheld || settings_tab_ == SettingsTab::Docked) {
         const bool is_dock = (settings_tab_ == SettingsTab::Docked);
-        const StreamProfile& prof = is_dock ? config_.docked : config_.handheld;
+        const StreamProfile& prof = settings_profile(is_dock);
         const std::string res_str = AppConfig::resolution_to_string(prof.resolution) +
             " (" + std::to_string(prof.width()) + "x" + std::to_string(prof.height()) + ")";
         const char* res_ico = (prof.resolution == StreamResolution::Res1440p) ? "high-quality"
@@ -1666,14 +1906,28 @@ void AppUI::render_settings() {
         };
     } else if (settings_tab_ == SettingsTab::Network) {
         const char* codec_ico = (config_.codec == CodecPreference::Auto) ? "auto" : "hevc";
+        const auto* host = config_.selected_host();
+        const std::string mac = host && !host->wake_mac.empty() ? host->wake_mac : "—";
         rows = {
             {i18n_.tr("row_codec"),       AppConfig::codec_to_string(config_.codec), "icons", codec_ico, "desc_codec"},
             {i18n_.tr("row_launch_mode"), config_.launch_mode == StreamLaunchMode::Desktop ? i18n_.tr("val_desktop") : i18n_.tr("val_big_picture"), "icons", "desktop", "desc_launch_mode"},
             {i18n_.tr("row_fec"),         config_.fec_enabled ? i18n_.tr("val_on") : i18n_.tr("val_off"), "icons", "fix", "desc_fec"},
-            {i18n_.tr("row_net_test"),    i18n_.tr("act_select"), "icons", "network-check", "desc_net_test"}
+            {i18n_.tr("row_net_test"),    i18n_.tr("act_select"), "icons", "network-check", "desc_net_test"},
+            {i18n_.tr("row_auto_reconnect"), config_.auto_reconnect ? i18n_.tr("val_on") : i18n_.tr("val_off"),
+             "icons", "network-check", "desc_auto_reconnect"},
+            {i18n_.tr("row_wake_mac"), mac, "icons", "desktop", "desc_wake_mac"}
         };
     } else {
         const char* vol_ico = (config_.ui_sound_volume == 0) ? "off" : "sound";
+        const char* update_key = "act_select";
+        switch (updater_.status()) {
+            case UpdateStatus::Idle: break;
+            case UpdateStatus::Checking: update_key = "update_checking"; break;
+            case UpdateStatus::Downloading: update_key = "update_downloading"; break;
+            case UpdateStatus::Current: update_key = "update_current"; break;
+            case UpdateStatus::Installed: update_key = "update_restart"; break;
+            case UpdateStatus::Failed: update_key = "update_failed"; break;
+        }
         rows = {
             {i18n_.tr("row_language"),    I18n::language_native_name(config_.language_index), "flags", flag_code_for_lang(config_.language_index), "desc_language"},
             {i18n_.tr("row_ui_volume"),   config_.ui_sound_volume == 0 ? i18n_.tr("val_off") : (std::to_string(config_.ui_sound_volume) + "%"), "icons", vol_ico, "desc_ui_volume"},
@@ -1682,14 +1936,17 @@ void AppUI::render_settings() {
             {i18n_.tr("row_low_lat_aud"), config_.low_latency_audio ? i18n_.tr("val_minimal") : i18n_.tr("val_standard"), "icons", "sound", "desc_low_lat_aud"},
             {i18n_.tr("row_fast_input"),  config_.fast_vsync_input ? i18n_.tr("val_fast_125") : i18n_.tr("val_standard"), "icons", "flash", "desc_fast_input"},
             {i18n_.tr("row_touch_input"), config_.touch_input_enabled ? i18n_.tr("val_on") : i18n_.tr("val_off"), "icons", "touch", "desc_touch_input"},
-            {i18n_.tr("row_clear_log"),   log_clear_status_.empty() ? i18n_.tr("act_select") : log_clear_status_, "icons", "delete", "desc_clear_log"}
+            {i18n_.tr("row_clear_log"),   log_clear_status_.empty() ? i18n_.tr("act_select") : log_clear_status_, "icons", "delete", "desc_clear_log"},
+            {i18n_.tr("row_left_deadzone"), std::to_string(config_.left_stick_deadzone) + "%", "buttons", "stick_l", "desc_deadzone"},
+            {i18n_.tr("row_right_deadzone"), std::to_string(config_.right_stick_deadzone) + "%", "buttons", "stick_r", "desc_deadzone"},
+            {i18n_.tr("row_update"), i18n_.tr(update_key), "icons", "auto", "desc_update"}
         };
     }
 
     const int n = static_cast<int>(rows.size());
     settings_focus_ = std::clamp(settings_focus_, 0, std::max(0, n - 1));
-    const int step_y = (n > 6) ? 56 : 64;
-    const int row_h  = (n > 6) ? 48 : 54;
+    const int step_y = (n > 9) ? 48 : (n > 6) ? 56 : 64;
+    const int row_h  = (n > 9) ? 42 : (n > 6) ? 48 : 54;
     const int base_y = (n > 6) ? 100 : 102;
 
     for (int i = 0; i < n; ++i) {
@@ -1726,20 +1983,36 @@ void AppUI::render_settings() {
     draw_text_wrapped(fg.small, i18n_.tr(cur.desc_key),
                       insp.x + 26, insp.y + 234, insp.w - 52, 26, SDL_Color{198, 214, 240, 245}, false);
 
-    const StreamProfile& act_p = config_.active_profile();
     SDL_Rect sum_box{insp.x + 20, insp.y + insp.h - 112, insp.w - 40, 92};
     draw_rect(sum_box, SDL_Color{10, 16, 28, 230}, SDL_Color{58, 84, 124, 170}, 1);
-    draw_icon("icons", act_p.height() >= 1080 ? "full-hd" : "hd", sum_box.x + 16.0f, sum_box.y + 14.0f, 32.0f, 32.0f);
-    draw_text(fg.small, std::to_string(act_p.width()) + "x" + std::to_string(act_p.height()) + " @ " + std::to_string(act_p.fps) + " FPS",
-              sum_box.x + 58, sum_box.y + 30, kTextPrimary, false, true);
-    draw_icon("icons", "hevc", sum_box.x + 16.0f, sum_box.y + 50.0f, 28.0f, 28.0f);
-    draw_text(fg.small, bitrate_display_name(act_p.bitrate_kbps) + " · " + filter_display_name(act_p.filter),
-              sum_box.x + 58, sum_box.y + 64, kGoodGreen, false, true);
-
-    draw_footer(
-        {{"a", i18n_.tr("act_select")}, {"dpad_left", ""}, {"dpad_right", i18n_.tr("act_change")}},
-        {{"b", i18n_.tr("act_back")}}
-    );
+    if (controller_ && settings_tab_ == SettingsTab::App && (settings_focus_ == 8 || settings_focus_ == 9)) {
+        const bool left = settings_focus_ == 8;
+        const int zone = left ? config_.left_stick_deadzone : config_.right_stick_deadzone;
+        const auto x = SDL_GameControllerGetAxis(controller_, left ? SDL_CONTROLLER_AXIS_LEFTX : SDL_CONTROLLER_AXIS_RIGHTX);
+        const auto y = SDL_GameControllerGetAxis(controller_, left ? SDL_CONTROLLER_AXIS_LEFTY : SDL_CONTROLLER_AXIS_RIGHTY);
+        const auto filtered = apply_stick_deadzone(x, y, zone);
+        auto draw_level = [&](int row, const std::string& label, int vx, int vy, SDL_Color color) {
+            const float level = static_cast<float>(std::min(1.0, std::hypot(vx, vy) / 32767.0));
+            const int cy = sum_box.y + 26 + row * 40;
+            draw_text(fg.small, label, sum_box.x + 14, cy, kTextPrimary, false, true);
+            deko_.draw_rect(sum_box.x + 116, cy - 5, 184, 10, 45, 65, 96, 255);
+            if (level > 0) deko_.draw_rect(sum_box.x + 116, cy - 5, 184 * level, 10, color.r, color.g, color.b, 255);
+            draw_text(fg.small, std::to_string(std::lround(level * 100)) + "%", sum_box.x + 340, cy, color, true, true);
+        };
+        draw_level(0, i18n_.tr("stick_input"), x, y, kTextPrimary);
+        draw_level(1, "Steam", filtered[0], filtered[1], kGoodGreen);
+    } else {
+        const StreamProfile& act_p = settings_profile(AppConfig::is_docked_now());
+        draw_icon("icons", act_p.height() >= 1080 ? "full-hd" : "hd", sum_box.x + 16.0f, sum_box.y + 14.0f, 32.0f, 32.0f);
+        draw_text(fg.small, std::to_string(act_p.width()) + "x" + std::to_string(act_p.height()) + " @ " + std::to_string(act_p.fps) + " FPS",
+                  sum_box.x + 58, sum_box.y + 30, kTextPrimary, false, true);
+        draw_icon("icons", "hevc", sum_box.x + 16.0f, sum_box.y + 50.0f, 28.0f, 28.0f);
+        draw_text(fg.small, bitrate_display_name(act_p.bitrate_kbps) + " · " + filter_display_name(act_p.filter),
+                  sum_box.x + 58, sum_box.y + 64, kGoodGreen, false, true);
+    }
+    std::vector<std::pair<std::string, std::string>> right = {{"b", i18n_.tr("act_back")}};
+    if (game_profile_draft_.game_id) right.emplace_back("y", i18n_.tr("act_reset_game_profile"));
+    draw_footer({{"a", i18n_.tr("act_select")}, {"dpad_left", ""}, {"dpad_right", i18n_.tr("act_change")}}, right);
 }
 
 void AppUI::render_network_test() {
@@ -1944,7 +2217,12 @@ bool AppUI::render_streaming() {
     bool had_fresh_frame = pull_fresh();
     if (!had_fresh_frame && !side_menu_open_ && (has_video_frame_ || has_side_frame_) && on_wait_frame_) {
         const uint64_t ll_t0 = armGetSystemTick();
-        constexpr double deadline_ms = 10.0;
+        const double render_reserve_ms = std::max(2.0, render_cpu_ms_) + std::max(1.0, deko_.last_gpu_ms()) + 2.0;
+        double deadline_ms = std::clamp(kRefreshMs - render_reserve_ms, 0.0, 10.0);
+        if (decoded_interval_ms_ > 0.0 && last_decoded_tick_ != 0) {
+            const double next_frame_ms = decoded_interval_ms_ - elapsed_ms(last_decoded_tick_, ll_t0);
+            if (next_frame_ms > deadline_ms + 1.0) deadline_ms = 0.0;
+        }
         while (true) {
             const double waited = static_cast<double>(armTicksToNs(armGetSystemTick() - ll_t0)) / 1000000.0;
             const int wait_ms = std::min(3, static_cast<int>(deadline_ms - waited));
@@ -1963,7 +2241,8 @@ bool AppUI::render_streaming() {
     }
     if (screen_ != UiScreen::Streaming) return true;
     if (!had_fresh_frame) pull_fresh();
-    const int filter_mode = static_cast<int>(config_.active_filter());
+    render_start_tick_ = armGetSystemTick();
+    const int filter_mode = static_cast<int>(stream_profile().filter);
     auto draw_frame = [&](const DecodedFrameNV12& frame, bool pending, bool align_left) {
         if (pending && on_frame_upload_) on_frame_upload_(frame.steam_frame_id, false);
         const bool drawn = deko_.draw_video(frame, filter_mode, align_left);
@@ -2023,7 +2302,7 @@ void AppUI::render_overlay(const StreamStats& stats) {
 
     const auto& fg = active_fonts();
     constexpr int kLineStep = 24;
-    constexpr int kLineCount = 12;
+    constexpr int kLineCount = 13;
     SDL_Rect box{18, 18, 480, 16 + kLineCount * kLineStep};
     draw_rounded_card(box, SDL_Color{10, 14, 24, 210}, SDL_Color{90, 130, 200, 200}, 10, 2);
 
@@ -2031,10 +2310,21 @@ void AppUI::render_overlay(const StreamStats& stats) {
     const int x = box.x + 14;
     int y = box.y + 8;
 
-    draw_text(fg.small, "SwitchLink deko3d (" + filter_display_name(config_.active_filter()) + ")", x, y, kTextPrimary); y += kLineStep;
+    draw_text(fg.small, "SwitchLink deko3d (" + filter_display_name(stream_profile().filter) + ")", x, y, kTextPrimary); y += kLineStep;
     draw_text(fg.small, i18n_.tr("ov_stream") + NalInspector::wire_codec_name(stats.wire_codec) + " (" + AppConfig::codec_to_string(stats.requested_codec) + ")", x, y, wire_color); y += kLineStep;
     { std::ostringstream oss; oss << i18n_.tr("ov_video") << stats.width << "x" << stats.height << " @ " << std::fixed << std::setprecision(1) << presentation_fps_ << " FPS (" << stats.fps << " dec.)"; draw_text(fg.small, oss.str(), x, y, kTextPrimary); } y += kLineStep;
     { std::ostringstream oss; oss << i18n_.tr("ov_bitrate") << std::fixed << std::setprecision(1) << stats.bitrate_mbps << " " << i18n_.tr("unit_mbps"); draw_text(fg.small, oss.str(), x, y, kTextPrimary); } y += kLineStep;
+    {
+        std::ostringstream oss;
+        oss << i18n_.tr("ov_client_latency");
+        if (submit_p95_ms_ >= 0.0) {
+            oss << std::fixed << std::setprecision(2) << queue_p95_ms_ << " / " << std::setprecision(1) << submit_p95_ms_ << " " << i18n_.tr("unit_ms");
+        } else {
+            oss << "—";
+        }
+        draw_text(fg.small, oss.str(), x, y, kTextPrimary);
+    }
+    y += kLineStep;
     { const int pct = std::min(100, static_cast<int>((stats.decode_ms / 16.667) * 100.0 + 0.5)); std::ostringstream oss; oss << i18n_.tr("ov_nvdec") << std::fixed << std::setprecision(2) << stats.decode_ms << " " << i18n_.tr("unit_ms") << " (" << pct << "%)"; draw_text(fg.small, oss.str(), x, y, kTextPrimary); } y += kLineStep;
     { const int pct = std::min(100, static_cast<int>((disp_gpu_ms / 16.667) * 100.0 + 0.5)); std::ostringstream oss; oss << i18n_.tr("ov_gpu") << std::fixed << std::setprecision(2) << disp_gpu_ms << " " << i18n_.tr("unit_ms") << " (" << pct << "%)"; draw_text(fg.small, oss.str(), x, y, kTextPrimary); } y += kLineStep;
     { std::ostringstream oss; oss << i18n_.tr("ov_core0") << static_cast<int>(disp_c0_pct + 0.5) << "%"; draw_text(fg.small, oss.str(), x, y, kTextPrimary); } y += kLineStep;
@@ -2042,7 +2332,14 @@ void AppUI::render_overlay(const StreamStats& stats) {
     { std::ostringstream oss; oss << i18n_.tr("ov_core2") << static_cast<int>(stats.cpu_core2_pct + 0.5) << "%"; draw_text(fg.small, oss.str(), x, y, kTextPrimary); } y += kLineStep;
     { std::ostringstream oss; oss << i18n_.tr("ov_ram") << stats.ram_used_mb << " / " << stats.ram_total_mb << " " << i18n_.tr("unit_mb"); draw_text(fg.small, oss.str(), x, y, kTextMuted); } y += kLineStep;
     { std::ostringstream oss; oss << i18n_.tr("ov_vram") << disp_vram_mb << " " << i18n_.tr("unit_mb"); draw_text(fg.small, oss.str(), x, y, kTextMuted); } y += kLineStep;
-    { std::ostringstream oss; oss << i18n_.tr("ov_queue") << stats.decode_queue_depth << "/8 | " << i18n_.tr("ov_audio") << stats.audio_buffer_ms << " " << i18n_.tr("unit_ms") << " | " << i18n_.tr("ov_drops") << stats.frames_dropped; draw_text(fg.small, oss.str(), x, y, kTextMuted); }
+    {
+        std::ostringstream oss;
+        oss << i18n_.tr("ov_queue") << stats.decode_queue_depth;
+        if (stats.decode_queue_capacity > 0) oss << "/" << stats.decode_queue_capacity;
+        oss << " | " << i18n_.tr("ov_audio") << stats.audio_buffer_ms << " " << i18n_.tr("unit_ms")
+            << " | " << i18n_.tr("ov_drops") << stats.frames_dropped;
+        draw_text(fg.small, oss.str(), x, y, kTextMuted);
+    }
 }
 
 void AppUI::handle_side_menu_action(int btn) {
@@ -2074,7 +2371,7 @@ void AppUI::handle_side_menu_action(int btn) {
                 break;
             case 1: config_.overlay_enabled = !config_.overlay_enabled; break;
             case 2: {
-                StreamProfile& prof = config_.active_profile();
+                StreamProfile& prof = stream_profile();
                 int f = (static_cast<int>(prof.filter) + dir + 3) % 3;
                 prof.set_filter_manual(static_cast<VideoFilter>(f));
                 config_.sync_legacy_from_active();
@@ -2110,7 +2407,7 @@ void AppUI::render_side_menu() {
     draw_rect(panel, SDL_Color{16, 24, 40, 248}, kBorderFocus, 2);
     draw_text(fg.body, i18n_.tr("side_title"), 1060, 44, kTextPrimary, true, true);
 
-    const StreamProfile& prof = config_.active_profile();
+    const StreamProfile& prof = stream_profile();
     const std::pair<std::string, std::string> items[8] = {
         {i18n_.tr("side_resume"), ""},
         {i18n_.tr("row_overlay"), config_.overlay_enabled ? i18n_.tr("val_on") : i18n_.tr("val_off")},

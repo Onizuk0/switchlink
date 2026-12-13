@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(switchlink LANGUAGES C CXX)
+project(switchlink VERSION 1.3.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -11,19 +11,21 @@ foreach(dependency ihslib/CMakeLists.txt protobuf-c/protobuf-c/protobuf-c.c)
     endif()
 endforeach()
 find_package(Git REQUIRED)
-set(ihslib_patch "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ihslib-switchlink.patch")
-execute_process(
-    COMMAND "${GIT_EXECUTABLE}" apply --reverse --check --directory=third_party/ihslib "${ihslib_patch}"
-    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    RESULT_VARIABLE ihslib_patched ERROR_QUIET
-)
-if(NOT ihslib_patched EQUAL 0)
+foreach(ihslib_patch IN ITEMS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ihslib-switchlink.patch"
+                              "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ihslib-asl.patch")
     execute_process(
-        COMMAND "${GIT_EXECUTABLE}" apply --directory=third_party/ihslib "${ihslib_patch}"
+        COMMAND "${GIT_EXECUTABLE}" apply --reverse --check --directory=third_party/ihslib "${ihslib_patch}"
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-        COMMAND_ERROR_IS_FATAL ANY
+        RESULT_VARIABLE ihslib_patched ERROR_QUIET
     )
-endif()
+    if(NOT ihslib_patched EQUAL 0)
+        execute_process(
+            COMMAND "${GIT_EXECUTABLE}" apply --directory=third_party/ihslib "${ihslib_patch}"
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+            COMMAND_ERROR_IS_FATAL ANY
+        )
+    endif()
+endforeach()
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SDL2 REQUIRED IMPORTED_TARGET sdl2)
@@ -89,6 +91,7 @@ target_compile_definitions(ihslib PRIVATE MBEDTLS_ALLOW_PRIVATE_ACCESS)
 
 add_library(switchlink_core STATIC
     src/core/logger.cpp
+    src/core/release_updater.cpp
     src/core/config.cpp
     src/core/i18n.cpp
     src/core/cover_loader.cpp
@@ -101,6 +104,7 @@ add_library(switchlink_core STATIC
     src/stream/steam_client.cpp
 )
 target_include_directories(switchlink_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_definitions(switchlink_core PUBLIC SWITCHLINK_VERSION="${PROJECT_VERSION}")
 target_link_libraries(switchlink_core PUBLIC
     PkgConfig::FFMPEG
     PkgConfig::OPUS
@@ -129,7 +133,7 @@ execute_process(COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/cmake/prepare_asset
 nx_generate_nacp(switchlink.nacp
     NAME "SwitchLink"
     AUTHOR "ixenet"
-    VERSION "1.1.0"
+    VERSION "${PROJECT_VERSION}"
 )
 nx_create_nro(switchlink
     NACP switchlink.nacp

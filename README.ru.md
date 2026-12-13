@@ -17,7 +17,7 @@
 
 # SwitchLink
 
-**SwitchLink** — высокопроизводительный нативный homebrew-клиент (`.nro`) для Nintendo Switch, предназначенный для **Steam Remote Play (In-Home Streaming)** и построенный с нуля вокруг аппаратно-ускоренного декодирования **HEVC (H.265)**, прямого **zero-copy `deko3d`** рендеринга на GPU, **Late Latching**, апскейлинга **16-tap Lanczos2 + AMD FidelityFX CAS**, **Cauchy Reed-Solomon FEC** и современного консольного дашборд-интерфейса.
+**SwitchLink** — высокопроизводительный нативный homebrew-клиент (`.nro`) для Nintendo Switch, предназначенный для **Steam Remote Play (In-Home Streaming)** и построенный с нуля вокруг аппаратно-ускоренного декодирования **HEVC (H.265)**, прямого **zero-copy `deko3d`** рендеринга на GPU, **Late Latching**, апскейлинга **16-tap Lanczos2 + AMD FidelityFX CAS**, **Cauchy Reed-Solomon FEC** и современного консольного дашборд-интерфейса. С [AnySteamLink](https://github.com/Onizuk0/anysteamlink) он также может транслировать игры и приложения, не добавленные в Steam.
 
 > **Замечание о разработке (AI / Vibe-Coded Project):**
 > SwitchLink — проект, написанный в подходе vibe-coding и развиваемый итеративно с помощью ИИ, в сочетании с профилированием на реальном железе Nintendo Switch (Tegra X1) и под защитой автоматического хост-набора из **200 строгих модульных тестов и тестов бинарного контракта**, выполняемого при каждой сборке.
@@ -76,6 +76,9 @@
 | Функция | **SwitchLink** | **nsteamlink** | **Moonlight-NX** |
 | :--- | :--- | :--- | :--- |
 | **Протокол стриминга** | **Native Steam Remote Play** (без дополнительного ПО на хосте) | **Native Steam Remote Play** (без дополнительного ПО на хосте) | **GameStream / Sunshine** (требует установки Sunshine/Apollo на ПК) |
+| **Игры вне Steam** | **Да, через [AnySteamLink](https://github.com/Onizuk0/anysteamlink)** | Встроенной поддержки нет | Да, через Sunshine/Apollo |
+| **Совместимость с хостом** | Steam и **AnySteamLink** для игр и приложений вне Steam | Steam | Sunshine/Apollo |
+| **Управление сопряжением с ПК** | Можно забыть сопряжённый ПК и подключить его заново по PIN | Зависит от версии | Сопряжение настраивается в Sunshine/Apollo |
 | **Видеокодеки** | **HEVC (H.265)** и **H.264 (AVC)** через Tegra NVDEC | только H.264 (AVC) | **HEVC (H.265)** и **H.264 (AVC)** через Tegra NVDEC |
 | **Рендерер GPU** | **Прямой zero-copy `deko3d`** (`AV_PIX_FMT_NVTEGRA`) | Zero-Copy `deko3d` | OpenGL / `deko3d` (зависит от ветки) |
 | **Шейдеры апскейлинга / даунскейлинга** | **3 режима:** Bilinear, **16-tap Lanczos2**, **Lanczos2 + AMD CAS + TPDF Dithering** | только Bilinear | Bilinear |

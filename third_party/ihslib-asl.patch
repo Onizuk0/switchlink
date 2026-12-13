@@ -1,0 +1,10 @@
+--- a/src/client/client.c
++++ b/src/client/client.c
+@@ -141,2 +141,7 @@
+     bool ret = IHS_BaseSend(&client->base, address, &buf);
++    if (type == k_ERemoteClientBroadcastMsgDiscovery && address.port == 27036) {
++        // Only discovery is duplicated. All later requests use the responder's port.
++        address.port = 27047;
++        ret = IHS_BaseSend(&client->base, address, &buf) || ret;
++    }
+     IHS_BufferClear(&buf, true);
