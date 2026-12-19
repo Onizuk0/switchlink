@@ -444,7 +444,7 @@ DekoTexture* AppUI::get_or_load_cover(uint64_t game_id) {
                     DecodedCoverRGBA dec;
                     const bool ok = CoverLoader::ensure_cover_cached(c->gid, c->self->cover_cancelled_) &&
                                     !c->self->cover_cancelled_.load() &&
-                                    CoverLoader::load_and_decode_cover(c->gid, 368, 284, dec);
+                                    CoverLoader::load_and_decode_cover(c->gid, dec);
                     {
                         std::lock_guard<std::mutex> l(c->self->cover_mutex_);
                         if (ok) c->self->cover_decoded_ready_[c->gid] = std::move(dec);
@@ -476,6 +476,37 @@ int AppUI::main_tile_count() const {
         return static_cast<int>(config_.saved_hosts.size() + config_.recent_games_for_selected().size());
     }
     return 1 + static_cast<int>(config_.saved_hosts.size());
+}
+
+namespace {
+constexpr int kCaptionInset = 78;
+constexpr int cover_pad(bool focused) { return focused ? 6 : 4; }
+
+constexpr int game_tile_width(int height, bool focused) {
+    const int pad = cover_pad(focused);
+    const int image_h = height - kCaptionInset - pad;
+    return 2 * pad + (image_h * CoverLoader::capsule_width + CoverLoader::capsule_height / 2)
+                     / CoverLoader::capsule_height;
+}
+} // namespace
+
+SDL_Rect AppUI::main_tile_rect(int index, bool focused) const {
+    constexpr int side = 384;
+    constexpr int gap = 28;
+    constexpr int game_width = game_tile_width(side, true);
+    const int hosts = main_tab_ == 0 ? main_host_tile_count() : main_tile_count();
+    const int games_before = std::max(0, index - hosts);
+    const int left = 76 + index * (side + gap) + games_before * (game_width - side);
+    const bool game = index >= hosts;
+    const int slot = game ? game_width : side;
+    const int h = focused ? side : 356;
+    const int w = game ? game_tile_width(h, focused) : h;
+    return {left + (slot - w) / 2, 166 + (side - h) / 2, w, h};
+}
+
+void AppUI::center_main_tile() {
+    const auto tile = main_tile_rect(tile_focus_, true);
+    tile_scroll_target_ = std::max(0.0f, tile.x + (tile.w - kLogicalW) * 0.5f);
 }
 
 void AppUI::launch_stream_with_tutorial_check(uint64_t game_id) {
@@ -1345,7 +1376,7 @@ void AppUI::handle_action_left() {
         const int n = main_tile_count();
         if (n > 0 && tile_focus_ > 0) {
             --tile_focus_;
-            tile_scroll_target_ = std::max(0.0f, static_cast<float>(tile_focus_) * 412.0f - 372.0f);
+            center_main_tile();
             sounds_.play(UiSfx::Move);
         }
     } else if (screen_ == UiScreen::NetworkTest) {
@@ -1368,7 +1399,7 @@ void AppUI::handle_action_right() {
         const int n = main_tile_count();
         if (tile_focus_ + 1 < n) {
             ++tile_focus_;
-            tile_scroll_target_ = std::max(0.0f, static_cast<float>(tile_focus_) * 412.0f - 372.0f);
+            center_main_tile();
             sounds_.play(UiSfx::Move);
         }
     } else if (screen_ == UiScreen::NetworkTest) {
@@ -1549,10 +1580,11 @@ void AppUI::handle_click_at(int x, int y) {
         }
         const int n = main_tile_count();
         for (int i = 0; i < n; ++i) {
-            const int tx = 76 + i * 412 - static_cast<int>(tile_scroll_);
-            SDL_Rect tile{tx, 168, 384, 384};
-            if (tx + 384 >= 0 && tx <= 1280 && point_in_rect(x, y, tile)) {
+            auto tile = main_tile_rect(i, i == tile_focus_);
+            tile.x -= static_cast<int>(tile_scroll_);
+            if (point_in_rect(x, y, tile)) {
                 tile_focus_ = i;
+                center_main_tile();
                 handle_action_confirm();
                 return;
             }
@@ -1788,20 +1820,17 @@ void AppUI::render_main_menu() {
 
 
 
-    // 2. Middle 80% Area: 1:1 square tiles with large edge-to-edge game covers
+    // 2. Middle 80% Area: square PC tiles and landscape game covers
     const int n_tiles = main_tile_count();
     tile_focus_ = std::clamp(tile_focus_, 0, std::max(0, n_tiles - 1));
     const auto recent_list = config_.recent_games_for_selected();
 
     for (int i = 0; i < n_tiles; ++i) {
         const bool foc = (tile_focus_ == i);
-        const int tsz = foc ? 384 : 356;
-        const int base_x = 76 + i * 412 - static_cast<int>(tile_scroll_);
-        const int tx = base_x + (foc ? 0 : 14);
-        const int ty = foc ? 166 : 180;
-        if (tx + tsz < -20 || tx > 1300) continue;
+        auto tile = main_tile_rect(i, foc);
+        tile.x -= static_cast<int>(tile_scroll_);
+        if (tile.x + tile.w < -20 || tile.x > kLogicalW + 20) continue;
 
-        SDL_Rect tile{tx, ty, tsz, tsz};
         draw_rounded_card(tile, foc ? kCardFocus : kCardColor,
                           foc ? kBorderFocus : kBorderNormal, 16, foc ? 4 : 2);
 
@@ -1828,12 +1857,15 @@ void AppUI::render_main_menu() {
             } else {
                 const auto& g = recent_list[static_cast<size_t>(i) - config_.saved_hosts.size()];
                 DekoTexture* cov = get_or_load_cover(g.game_id);
-                const int pad = foc ? 6 : 4;
+                const int pad = cover_pad(foc);
                 const int cw = tile.w - pad * 2;
-                const int ch = tile.h - 78 - pad;
+                const int ch = tile.h - kCaptionInset - pad;
                 if (cov) {
-                    deko_.draw_texture(cov, static_cast<float>(tile.x + pad), static_cast<float>(tile.y + pad),
-                                       static_cast<float>(cw), static_cast<float>(ch));
+                    // Fallback header.jpg images may be wider than a capsule.
+                    const float scale = std::min(float(cw) / cov->width, float(ch) / cov->height);
+                    const float w = cov->width * scale, h = cov->height * scale;
+                    deko_.draw_texture(cov, tile.x + pad + (cw - w) * 0.5f,
+                                       tile.y + pad + (ch - h) * 0.5f, w, h);
                 } else {
                     SDL_Rect ph{tile.x + pad, tile.y + pad, cw, ch};
                     draw_rect(ph, kHintBgColor, kBorderNormal, 1);

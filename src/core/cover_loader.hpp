@@ -17,7 +17,9 @@ class CoverLoader {
 public:
     static std::string cover_cache_path(uint64_t game_id);
     static bool ensure_cover_cached(uint64_t game_id, const std::atomic<bool>& cancelled);
-    static bool load_and_decode_cover(uint64_t game_id, int target_w, int target_h, DecodedCoverRGBA& out);
+    static constexpr int capsule_width = 616;
+    static constexpr int capsule_height = 353;
+    static bool load_and_decode_cover(uint64_t game_id, DecodedCoverRGBA& out);
 };
 
 } // namespace switchlink

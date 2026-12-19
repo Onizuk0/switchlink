@@ -116,6 +116,8 @@ private:
     int current_tab_row_count() const;
     int main_host_tile_count() const;
     int main_tile_count() const;
+    SDL_Rect main_tile_rect(int index, bool focused) const;
+    void center_main_tile();
     void switch_settings_tab(int delta);
     void apply_net_test_recommendations();
     void handle_main_secondary();
