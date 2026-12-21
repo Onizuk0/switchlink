@@ -212,6 +212,7 @@ bool AppUI::init() {
 
     if (!load_fonts()) return false;
     load_romfs_assets();
+    Platform::close_romfs();
     init_particles();
     sounds_.set_volume(config_.ui_sound_volume);
     sounds_.init();
@@ -2016,6 +2017,8 @@ void AppUI::render_settings() {
     };
     std::vector<SettingRowInfo> rows;
 
+    const UpdateStatus update_status = updater_.status();
+    const int update_pct = updater_.progress_percent();
     const bool profile_tab = settings_tab_ == SettingsTab::Handheld || settings_tab_ == SettingsTab::Docked;
     const StreamProfile& prof = settings_profile(profile_tab ? settings_tab_ == SettingsTab::Docked
                                                            : AppConfig::is_docked_now());
@@ -2049,13 +2052,17 @@ void AppUI::render_settings() {
         };
     } else {
         const char* update_key = "act_select";
-        switch (updater_.status()) {
+        switch (update_status) {
             case UpdateStatus::Idle: break;
             case UpdateStatus::Checking: update_key = "update_checking"; break;
             case UpdateStatus::Downloading: update_key = "update_downloading"; break;
             case UpdateStatus::Current: update_key = "update_current"; break;
             case UpdateStatus::Installed: update_key = "update_restart"; break;
             case UpdateStatus::Failed: update_key = "update_failed"; break;
+        }
+        std::string update_val = i18n_.tr(update_key);
+        if (update_status == UpdateStatus::Downloading && update_pct >= 0) {
+            update_val += " " + std::to_string(update_pct) + "%";
         }
         rows = {
             {i18n_.tr("row_language"),    I18n::language_native_name(config_.language_index), "flags", flag_code_for_lang(config_.language_index), "desc_language"},
@@ -2068,7 +2075,7 @@ void AppUI::render_settings() {
             {i18n_.tr("row_clear_log"),   log_clear_status_.empty() ? i18n_.tr("act_select") : log_clear_status_, "icons", "delete", "desc_clear_log"},
             {i18n_.tr("row_left_deadzone"), std::to_string(config_.left_stick_deadzone) + "%", "buttons", "stick_l", "desc_deadzone"},
             {i18n_.tr("row_right_deadzone"), std::to_string(config_.right_stick_deadzone) + "%", "buttons", "stick_r", "desc_deadzone"},
-            {i18n_.tr("row_update"), i18n_.tr(update_key), "icons", "auto", "desc_update"}
+            {i18n_.tr("row_update"), update_val, "icons", "auto", "desc_update"}
         };
     }
 
@@ -2092,8 +2099,28 @@ void AppUI::render_settings() {
         SDL_Rect pill{r.x + r.w - 268, r.y + 7, 254, r.h - 14};
         draw_rect(pill, focused ? SDL_Color{22, 38, 66, 250} : SDL_Color{12, 18, 30, 210},
                   focused ? kAccentHover : SDL_Color{52, 72, 104, 150}, 1);
+        const bool is_update_row = (settings_tab_ == SettingsTab::App && i == 10);
+        const bool update_busy = is_update_row &&
+            (update_status == UpdateStatus::Checking || update_status == UpdateStatus::Downloading);
+        if (update_busy) {
+            const float inner_x = static_cast<float>(pill.x + 2);
+            const float inner_y = static_cast<float>(pill.y + 2);
+            const float inner_w = static_cast<float>(pill.w - 4);
+            const float inner_h = static_cast<float>(pill.h - 4);
+            if (update_status == UpdateStatus::Downloading && update_pct >= 0) {
+                const float fill_w = inner_w * (static_cast<float>(std::clamp(update_pct, 0, 100)) / 100.0f);
+                if (fill_w >= 1.0f) {
+                    deko_.draw_rect(inner_x, inner_y, fill_w, inner_h, 46, 124, 246, 135);
+                }
+            } else {
+                const float seg_w = inner_w * 0.28f;
+                const float phase = std::fmod(static_cast<float>(SDL_GetTicks64() % 1600ULL) / 800.0f, 2.0f);
+                const float t = (phase <= 1.0f) ? phase : (2.0f - phase);
+                deko_.draw_rect(inner_x + (inner_w - seg_w) * t, inner_y, seg_w, inner_h, 46, 124, 246, 110);
+            }
+        }
         draw_text(fg.small, rows[i].value, pill.x + pill.w / 2, pill.y + pill.h / 2,
-                  focused ? kGoodGreen : kTextMuted, true, true);
+                  update_busy ? kTextPrimary : (focused ? kGoodGreen : kTextMuted), true, true);
     }
 
     // Right Column: Inspector Card showing the focused setting's dedicated icon & description
@@ -2120,8 +2147,12 @@ void AppUI::render_settings() {
                                 : std::vector<std::string>{};
     const bool show_sticks = controller_ && settings_tab_ == SettingsTab::App &&
                              (settings_focus_ == 8 || settings_focus_ == 9);
+    const bool show_update_bar = settings_tab_ == SettingsTab::App && settings_focus_ == 10 &&
+                                 (update_status == UpdateStatus::Checking ||
+                                  update_status == UpdateStatus::Downloading ||
+                                  update_status == UpdateStatus::Installed);
     int y = insp.y + 230;
-    const int bottom = insp.y + insp.h - (show_sticks ? 122 : 16);
+    const int bottom = insp.y + insp.h - (show_sticks ? 122 : (show_update_bar ? 84 : 16));
     const int lines = std::max(1, static_cast<int>(description.size() + notice.size()));
     const int step = std::clamp((bottom - y - (warning ? 32 : 0)) / lines, 20, 25);
     for (const auto& line : description) {
@@ -2157,6 +2188,31 @@ void AppUI::render_settings() {
         };
         draw_level(0, i18n_.tr("stick_input"), x, y, kTextPrimary);
         draw_level(1, "Steam", filtered[0], filtered[1], kGoodGreen);
+    }
+    if (show_update_bar) {
+        const SDL_Rect prog_box{insp.x + 20, insp.y + insp.h - 68, insp.w - 40, 48};
+        draw_rect(prog_box, SDL_Color{10, 16, 28, 230}, SDL_Color{58, 84, 124, 170}, 1);
+        const float track_x = static_cast<float>(prog_box.x + 16);
+        const float track_y = static_cast<float>(prog_box.y + 18);
+        const float track_w = static_cast<float>(prog_box.w - 32);
+        const float track_h = 12.0f;
+        deko_.draw_rect(track_x, track_y, track_w, track_h, 34, 50, 78, 255);
+        if (update_status == UpdateStatus::Installed) {
+            deko_.draw_rect(track_x, track_y, track_w, track_h, kGoodGreen.r, kGoodGreen.g, kGoodGreen.b, 255);
+        } else if (update_status == UpdateStatus::Downloading && update_pct >= 0) {
+            const float fill_w = track_w * (static_cast<float>(std::clamp(update_pct, 0, 100)) / 100.0f);
+            if (fill_w >= 1.0f) {
+                deko_.draw_rect(track_x, track_y, fill_w, track_h, kAccentHover.r, kAccentHover.g, kAccentHover.b, 255);
+                deko_.draw_rect(track_x, track_y, fill_w, 3.0f, 180, 225, 255, 220);
+            }
+        } else {
+            const float seg_w = track_w * 0.28f;
+            const float phase = std::fmod(static_cast<float>(SDL_GetTicks64() % 1600ULL) / 800.0f, 2.0f);
+            const float t = (phase <= 1.0f) ? phase : (2.0f - phase);
+            const float sx = track_x + (track_w - seg_w) * t;
+            deko_.draw_rect(sx, track_y, seg_w, track_h, kAccentHover.r, kAccentHover.g, kAccentHover.b, 240);
+            deko_.draw_rect(sx, track_y, seg_w, 3.0f, 180, 225, 255, 200);
+        }
     }
     std::vector<std::pair<std::string, std::string>> right = {{"b", i18n_.tr("act_back")}};
     if (game_profile_draft_.game_id) right.emplace_back("y", i18n_.tr("act_reset_game_profile"));

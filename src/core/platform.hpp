@@ -7,6 +7,7 @@ namespace switchlink {
 class Platform {
 public:
     static bool init();
+    static void close_romfs();
     static void shutdown();
 
     static std::string data_dir();

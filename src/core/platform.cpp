@@ -8,6 +8,7 @@ namespace switchlink {
 
 namespace {
 bool curl_initialized = false;
+bool romfs_initialized = false;
 }
 
 bool Platform::init() {
@@ -23,15 +24,22 @@ bool Platform::init() {
     nifmInitialize(NifmServiceType_User);
     curl_initialized = curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK;
     plInitialize(PlServiceType_User);
-    romfsInit();
+    romfs_initialized = R_SUCCEEDED(romfsInit());
     appletSetWirelessPriorityMode(AppletWirelessPriorityMode_OptimizedForWlan);
     appletSetAutoSleepDisabled(true);
     return true;
 }
 
+void Platform::close_romfs() {
+    if (romfs_initialized) {
+        romfsExit();
+        romfs_initialized = false;
+    }
+}
+
 void Platform::shutdown() {
     appletSetAutoSleepDisabled(false);
-    romfsExit();
+    close_romfs();
     plExit();
     if (curl_initialized) {
         curl_global_cleanup();

@@ -1,5 +1,6 @@
 #include "test_framework.hpp"
 #include "core/config.hpp"
+#include "core/release_updater.hpp"
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -233,4 +234,94 @@ SL_TEST("Protocol: launch request and session negotiation accept 90/120 FPS") {
         SL_EXPECT(patch.find(launch_check) != std::string::npos);
         SL_EXPECT(patch.find(session_check) != std::string::npos);
     }
+}
+
+SL_TEST("Contracts: AppUI closes RomFS immediately after loading textures so NRO can be updated in-app") {
+    const auto ui = read_text("src/ui/app_ui.cpp");
+    const auto load_pos = ui.find("load_romfs_assets();");
+    const auto close_pos = ui.find("Platform::close_romfs();");
+    SL_EXPECT(load_pos != std::string::npos && close_pos != std::string::npos);
+    SL_EXPECT(close_pos > load_pos && (close_pos - load_pos) < 80u);
+    const auto plat = read_text("src/core/platform.cpp");
+    SL_EXPECT(plat.find("void Platform::close_romfs()") != std::string::npos);
+    SL_EXPECT(plat.find("romfsExit();") != std::string::npos);
+}
+
+SL_TEST("Updater: parse_version and matches_release validate built switchlink.nro") {
+    using switchlink::updater_detail::Version;
+    using switchlink::updater_detail::matches_release;
+    using switchlink::updater_detail::parse_version;
+
+    Version v{};
+    SL_EXPECT(parse_version("v1.5.0", v) && (v == Version{1, 5, 0}));
+    SL_EXPECT(parse_version("1.4.2", v) && (v == Version{1, 4, 2}));
+    SL_EXPECT(!parse_version("v1.5", v));
+    SL_EXPECT(!parse_version("v1.5.0.1", v));
+    SL_EXPECT(!parse_version("v12345.0.0", v));
+    SL_EXPECT(!parse_version("v1.x.0", v));
+
+    const auto cmake = read_text("CMakeLists.txt");
+    std::smatch m;
+    SL_EXPECT(std::regex_search(cmake, m, std::regex(R"(project\(switchlink VERSION ([0-9]+\.[0-9]+\.[0-9]+))")));
+    Version built_ver{};
+    SL_EXPECT(parse_version(m[1].str(), built_ver));
+
+    const fs::path nro_path = "build-switch/switchlink.nro";
+    const size_t nro_size = fs::file_size(nro_path);
+    SL_EXPECT(matches_release(nro_path, nro_size, built_ver));
+    SL_EXPECT(!matches_release(nro_path, nro_size - 1, built_ver));
+    Version wrong_ver = built_ver;
+    wrong_ver[2] += 1;
+    SL_EXPECT(!matches_release(nro_path, nro_size, wrong_ver));
+}
+
+SL_TEST("Updater: compute_download_percent ignores 302 redirect bodies and tracks 0..100%") {
+    using switchlink::updater_detail::compute_download_percent;
+    // Before WRITEFUNCTION writes 200 OK body bytes, even a completed 302 redirect body stays at 0%
+    SL_EXPECT_EQ(compute_download_percent(0, 0, 0), 0);
+    SL_EXPECT_EQ(compute_download_percent(0, 9, 9), 0);
+    // Missing Content-Length after body bytes start reports -1 (indeterminate slider)
+    SL_EXPECT_EQ(compute_download_percent(16384, 0, 16384), -1);
+    SL_EXPECT_EQ(compute_download_percent(16384, -1, 16384), -1);
+    // Normal 33.5 MB GitHub release download
+    constexpr int64_t total = 33484595;
+    SL_EXPECT_EQ(compute_download_percent(334845, total, 334845), 0);
+    SL_EXPECT_EQ(compute_download_percent(334846, total, 334846), 1);
+    SL_EXPECT_EQ(compute_download_percent((total + 1) / 2, total, (total + 1) / 2), 50);
+    SL_EXPECT_EQ(compute_download_percent(static_cast<size_t>(total), total, total), 100);
+    SL_EXPECT_EQ(compute_download_percent(static_cast<size_t>(total + 1024), total, total + 1024), 100);
+}
+
+SL_TEST("Updater: replace_installed_nro backs up, overwrites old backup, and rolls back on error") {
+    using switchlink::updater_detail::replace_installed_nro;
+    const fs::path dir = "/tmp/sl_test_updater_replace";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const fs::path installed = dir / "switchlink.nro";
+    const fs::path backup = dir / "switchlink.nro.previous";
+    const fs::path incoming = dir / ".update-download.nro";
+
+    // 1. Initial update (no .previous exists yet)
+    { std::ofstream(installed) << "NRO_V140"; }
+    { std::ofstream(incoming) << "NRO_V150"; }
+    std::string err;
+    SL_EXPECT(replace_installed_nro(installed, incoming, err));
+    SL_EXPECT(err.empty());
+    SL_EXPECT_EQ(read_text(installed), "NRO_V150");
+    SL_EXPECT_EQ(read_text(backup), "NRO_V140");
+    SL_EXPECT(!fs::exists(incoming));
+
+    // 2. Second update (existing .previous must be replaced cleanly)
+    { std::ofstream(incoming) << "NRO_V160"; }
+    SL_EXPECT(replace_installed_nro(installed, incoming, err));
+    SL_EXPECT_EQ(read_text(installed), "NRO_V160");
+    SL_EXPECT_EQ(read_text(backup), "NRO_V150");
+
+    // 3. Rollback if downloaded file is missing when rename occurs
+    err.clear();
+    SL_EXPECT(!replace_installed_nro(installed, dir / "missing.nro", err));
+    SL_EXPECT(err.find("restored previous NRO") != std::string::npos);
+    SL_EXPECT_EQ(read_text(installed), "NRO_V160");
+
+    fs::remove_all(dir);
 }
