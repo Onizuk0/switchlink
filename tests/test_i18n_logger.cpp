@@ -88,6 +88,20 @@ SL_TEST("I18n: save and load_or_create round-trip") {
     std::filesystem::remove(p);
 }
 
+SL_TEST("I18n: old FPS description migrates and explains experimental modes") {
+    const std::string p = "/tmp/sl_test_lang_high_fps.json";
+    { std::ofstream f(p); f << R"({"desc_fps":["60 FPS gives maximum smoothness. 30 FPS lowers Wi-Fi load and saves battery on weak connections."]})"; }
+    I18n d;
+    SL_EXPECT(d.load_or_create(p));
+    for (int lang = 0; lang < I18n::kLangCount; ++lang) {
+        d.set_language(lang);
+        SL_EXPECT(d.tr("desc_fps").find("90/120") != std::string::npos);
+        SL_EXPECT(!d.tr("ov_skipped").empty());
+    }
+    SL_EXPECT(read_file_str(p).find("90/120") != std::string::npos);
+    std::filesystem::remove(p);
+}
+
 SL_TEST("I18n: outdated lang.json with fewer keys auto-regenerates") {
     const std::string p = "/tmp/sl_test_lang_old.json";
     { std::ofstream f(p); f << "{\"act_back\": [\"Back\", \"Назад\"], \"tab_main_users\": [\"Computers\", \"Пользователи\"]}\n"; }
@@ -253,3 +267,43 @@ static int reg_critical_ui_keys = []() {
     }
     return 0;
 }();
+
+SL_TEST("I18n: 1.4.2 help upgrades without overwriting a custom translation") {
+    const std::string path = "/tmp/sl_test_lang_150.json";
+    {
+        std::ofstream file(path);
+        file << R"({"desc_fps":["30/60 FPS for normal streaming. Experimental 90/120 FPS may reduce latency on a 60 Hz screen but require more decoding and network capacity.", "Мой текст"],"desc_bitrate":["Higher bitrate reduces compression artifacts, but requires stable 5 GHz Wi-Fi (15-30 Mbps recommended)."]})";
+    }
+    I18n dict, shipped;
+    SL_EXPECT(dict.load_or_create(path));
+    std::filesystem::remove(path);
+    for (int lang = 0; lang < I18n::kLangCount; ++lang) {
+        dict.set_language(lang);
+        shipped.set_language(lang);
+        SL_EXPECT_EQ(dict.tr("desc_fps"), lang == 1 ? "Мой текст" : shipped.tr("desc_fps"));
+        SL_EXPECT_EQ(dict.tr("desc_bitrate"), shipped.tr("desc_bitrate"));
+        for (const char* key : {"warn_resolution", "warn_bitrate", "warn_fps", "warn_fps_1440"}) {
+            SL_EXPECT(!dict.tr(key).empty());
+        }
+    }
+}
+
+SL_TEST("I18n: migrate the benchmark to one average ping label and preserve user edits") {
+    const std::string path = "/tmp/sl_test_lang_ping.json";
+    {
+        std::ofstream file(path);
+        file << R"({"net_rtt_ping":["My RTT", "Задержка (Ping мин/ср/макс):", "Latencia (Ping mín/med/máx):", "Latenz (Ping min/mittel/max):", "Latência (Ping mín/méd/máx):", "网络延迟 (最小/平均/最大):", "遅延 (Ping 最小/平均/最大):", "지연 시간 (최소/평균/최대):"]})";
+    }
+    I18n migrated, saved, defaults;
+    SL_EXPECT(migrated.load_or_create(path));
+    SL_EXPECT(saved.load_or_create(path));
+    std::filesystem::remove(path);
+    for (int lang = 0; lang < I18n::kLangCount; ++lang) {
+        saved.set_language(lang);
+        defaults.set_language(lang);
+        SL_EXPECT(defaults.tr("net_rtt_ping").find('/') == std::string::npos);
+        SL_EXPECT_EQ(saved.tr("net_rtt_ping"), lang == 0 ? "My RTT" : defaults.tr("net_rtt_ping"));
+    }
+    saved.set_language(1);
+    SL_EXPECT_EQ(saved.tr("net_rtt_ping"), "Средний пинг:");
+}

@@ -21,6 +21,8 @@ struct StreamStats {
 
     int width = 0;
     int height = 0;
+    int requested_fps = 60;
+    double target_fps = 0.0;
     double fps = 0.0;
     double bitrate_mbps = 0.0;
     double decode_ms = 0.0;
@@ -36,6 +38,7 @@ struct StreamStats {
     uint32_t audio_buffer_ms = 0;
     uint64_t frames_decoded = 0;
     uint64_t frames_dropped = 0;
+    uint64_t frames_skipped = 0;
 };
 
 struct NetTestStats {

@@ -1,6 +1,8 @@
 #include "core/host_keys.hpp"
 #include "test_framework.hpp"
 #include "core/config.hpp"
+#include "video/decode_queue_policy.hpp"
+#include "ui/settings_layout.hpp"
 #include <filesystem>
 #include <fstream>
 
@@ -123,10 +125,11 @@ SL_TEST("Config: docked Medium preset") {
     SL_EXPECT_EQ(p.fps, 60); SL_EXPECT_EQ(p.bitrate_kbps, 20000);
 }
 
-SL_TEST("Config: docked VeryHigh preset uses 1440p 50Mbps Lanczos2Sharp") {
+SL_TEST("Config: docked VeryHigh preset uses 1080p 35Mbps Lanczos2Sharp") {
     StreamProfile p; p.apply_preset(ProfilePreset::VeryHigh, true);
-    SL_EXPECT_EQ(p.width(), 2560); SL_EXPECT_EQ(p.height(), 1440);
-    SL_EXPECT_EQ(p.fps, 60); SL_EXPECT_EQ(p.bitrate_kbps, 50000);
+    SL_EXPECT_EQ(p.width(), 1920); SL_EXPECT_EQ(p.height(), 1080);
+    SL_EXPECT_EQ(p.fps, 60); SL_EXPECT_EQ(p.bitrate_kbps, 35000);
+    SL_EXPECT(p.host_quality == QualityPreset::Beautiful);
     SL_EXPECT(p.filter == VideoFilter::Lanczos2Sharp);
 }
 
@@ -149,12 +152,91 @@ SL_TEST("Config: clamp bitrate bounds and preserves Auto (-1)") {
     p.bitrate_kbps = -1; p.clamp(false); SL_EXPECT_EQ(p.bitrate_kbps, -1);
 }
 
-SL_TEST("Config: clamp fps snaps to 30 or 60") {
+SL_TEST("Config: clamp fps supports 30, 60, 90 and 120") {
     StreamProfile p;
     p.fps = 15; p.clamp(false); SL_EXPECT_EQ(p.fps, 30);
     p.fps = 45; p.clamp(false); SL_EXPECT_EQ(p.fps, 30);
     p.fps = 46; p.clamp(false); SL_EXPECT_EQ(p.fps, 60);
-    p.fps = 120; p.clamp(false); SL_EXPECT_EQ(p.fps, 60);
+    p.fps = 75; p.clamp(false); SL_EXPECT_EQ(p.fps, 60);
+    p.fps = 76; p.clamp(false); SL_EXPECT_EQ(p.fps, 90);
+    p.fps = 90; p.clamp(false); SL_EXPECT_EQ(p.fps, 90);
+    p.fps = 106; p.clamp(true); SL_EXPECT_EQ(p.fps, 120);
+    p.fps = 120; p.clamp(false); SL_EXPECT_EQ(p.fps, 120);
+    p.fps = 999; p.clamp(true); SL_EXPECT_EQ(p.fps, 120);
+}
+
+SL_TEST("Config: high frame rates cycle in both directions and preserve custom profiles") {
+    StreamProfile p;
+    p.set_fps_manual(60);
+    p.cycle_fps(1); SL_EXPECT_EQ(p.fps, 90);
+    p.cycle_fps(1); SL_EXPECT_EQ(p.fps, 120);
+    p.cycle_fps(1); SL_EXPECT_EQ(p.fps, 30);
+    p.cycle_fps(-1); SL_EXPECT_EQ(p.fps, 120);
+    p.cycle_fps(-1); SL_EXPECT_EQ(p.fps, 90);
+    p.cycle_fps(-1); SL_EXPECT_EQ(p.fps, 60);
+    p.cycle_fps(-1); SL_EXPECT_EQ(p.fps, 30);
+    p.cycle_fps(-1); SL_EXPECT_EQ(p.fps, 120);
+    SL_EXPECT(p.preset == ProfilePreset::Custom);
+    p.set_bitrate_manual(20000, false); SL_EXPECT_EQ(p.fps, 120);
+    p.set_resolution_manual(StreamResolution::Res1080p, false); SL_EXPECT_EQ(p.fps, 120);
+}
+
+SL_TEST("Config: 90/120 FPS survive saving global and per-game profiles") {
+    const auto path = tmp_cfg("high_fps");
+    AppConfig c;
+    c.handheld.set_fps_manual(120);
+    c.docked.set_fps_manual(90);
+    GameProfile g{1234, c.handheld, c.docked};
+    g.handheld.set_fps_manual(90);
+    g.docked.set_fps_manual(120);
+    c.save_game_profile(g);
+    SL_EXPECT(c.save(path));
+    AppConfig loaded;
+    SL_EXPECT(loaded.load(path));
+    std::filesystem::remove(path);
+    SL_EXPECT_EQ(loaded.handheld.fps, 120);
+    SL_EXPECT_EQ(loaded.docked.fps, 90);
+    const auto* saved = loaded.find_game_profile(1234);
+    SL_EXPECT(saved != nullptr);
+    SL_EXPECT_EQ(saved->handheld.fps, 90);
+    SL_EXPECT_EQ(saved->docked.fps, 120);
+}
+
+SL_TEST("Video queue: 30/60 FPS limits unchanged; 90/120 FPS bound age and depth") {
+    const auto old = DecodeQueuePolicy::for_stream(60, 60, false);
+    SL_EXPECT_EQ(old.capacity, 8u);
+    SL_EXPECT_EQ(old.max_age_ns, 68000000ULL);
+    const auto old_low = DecodeQueuePolicy::for_stream(30, 30, true);
+    SL_EXPECT_EQ(old_low.capacity, 3u);
+    SL_EXPECT_EQ(old_low.max_age_ns, 68000000ULL);
+    for (const int fps : {90, 120}) {
+        const auto normal = DecodeQueuePolicy::for_stream(fps, 0, false);
+        const auto low = DecodeQueuePolicy::for_stream(fps, 0, true);
+        SL_EXPECT_EQ(normal.capacity, 4u);
+        SL_EXPECT_EQ(low.capacity, 2u);
+        SL_EXPECT_EQ(normal.max_age_ns, (4000000000ULL + fps - 1) / fps);
+        SL_EXPECT_EQ(low.max_age_ns, (2000000000ULL + fps - 1) / fps);
+        SL_EXPECT(!low.expired(low.max_age_ns - 1));
+        SL_EXPECT(low.expired(low.max_age_ns));
+        const auto fallback = DecodeQueuePolicy::for_stream(fps, 60, true);
+        SL_EXPECT(fallback.max_age_ns > low.max_age_ns);
+        SL_EXPECT(fallback.max_age_ns <= 34000000ULL);
+    }
+}
+
+SL_TEST("Video queue: overload retains only a fresh keyframe with a fitting suffix") {
+    struct Packet { bool keyframe; uint64_t age; };
+    const auto policy = DecodeQueuePolicy::for_stream(120, 120, false);
+    const auto expired = [&](const Packet& p) { return policy.expired(p.age); };
+    std::vector<Packet> q{{true, 30000000}, {false, 20000000}, {true, 10000000}, {false, 0}};
+    SL_EXPECT_EQ(policy.recovery_start(q, 1, expired), 2u);
+    q[2].keyframe = false; // all remaining inter frames rely on an old keyframe
+    SL_EXPECT_EQ(policy.recovery_start(q, 1, expired), q.size());
+    q[0].age = 34000000;
+    SL_EXPECT_EQ(policy.recovery_start(q, 0, expired), q.size());
+    q[3].keyframe = true;
+    SL_EXPECT_EQ(policy.recovery_start(q, 1, expired), 3u);
+    SL_EXPECT_EQ(policy.recovery_start(q, policy.capacity, expired), q.size());
 }
 
 SL_TEST("Config: manual setters switch preset to Custom") {
@@ -254,7 +336,8 @@ SL_TEST("Config: full save/load round-trip preserves all fields") {
     SL_EXPECT_EQ(b.ui_sound_volume, 40);
     SL_EXPECT_EQ(b.handheld.bitrate_kbps, -1);
     SL_EXPECT(b.handheld.filter == VideoFilter::Lanczos2Sharp);
-    SL_EXPECT(b.docked.resolution == StreamResolution::Res1440p);
+    SL_EXPECT(b.docked.resolution == StreamResolution::Res1080p);
+    SL_EXPECT_EQ(b.docked.bitrate_kbps, 35000);
     SL_EXPECT_EQ(b.saved_hosts.size(), 1u);
     SL_EXPECT(b.saved_hosts[0].hostname.find('|') == std::string::npos);
     SL_EXPECT(b.saved_hosts[0].hostname.find(';') == std::string::npos);
@@ -533,4 +616,112 @@ SL_TEST("Connection PIN: 4 to 8 ASCII digits accepted, invalid PINs rejected") {
     SL_EXPECT(!AppConfig::is_valid_stream_pin("123456789"));
     SL_EXPECT(!AppConfig::is_valid_stream_pin("12a4"));
     SL_EXPECT(!AppConfig::is_valid_stream_pin("12 4"));
+}
+
+SL_TEST("Settings: 1440p forces at most 60 FPS and cycles in both directions") {
+    StreamProfile p;
+    for (int fps : {90, 120}) {
+        p.set_resolution_manual(StreamResolution::Res1080p, true);
+        p.set_fps_manual(fps);
+        SL_EXPECT_EQ(p.fps, fps);
+        p.set_resolution_manual(StreamResolution::Res1440p, true);
+        SL_EXPECT_EQ(p.fps, 60);
+        for (int direction : {1, -1}) {
+            p.cycle_fps(direction); SL_EXPECT_EQ(p.fps, 30);
+            p.cycle_fps(direction); SL_EXPECT_EQ(p.fps, 60);
+        }
+        p.set_fps_manual(fps); SL_EXPECT_EQ(p.fps, 60);
+        p.set_fps_manual(30); SL_EXPECT_EQ(p.fps, 30);
+    }
+}
+
+SL_TEST("Settings: invalid saved 1440p rates are repaired in global and game profiles") {
+    const auto path = tmp_cfg("1440p_fps");
+    {
+        std::ofstream f(path);
+        f << "docked_res=1440p\ndocked_fps=120\n"
+          << "game_profile=42 4 2 120 35000 1 2 4 3 90 40000 1 2\n";
+    }
+    AppConfig config;
+    SL_EXPECT(config.load(path));
+    std::filesystem::remove(path);
+    SL_EXPECT_EQ(config.docked.height(), 1440);
+    SL_EXPECT_EQ(config.docked.fps, 60);
+    const auto* game = config.find_game_profile(42);
+    SL_EXPECT(game != nullptr);
+    SL_EXPECT_EQ(game->docked.height(), 1440);
+    SL_EXPECT_EQ(game->docked.fps, 60);
+    SL_EXPECT_EQ(game->handheld.fps, 120);
+    SL_EXPECT_EQ(game->docked.bitrate_kbps, 40000);
+}
+
+SL_TEST("Settings: focused warnings respect thresholds, Auto and manual 1440p") {
+    using settings::warning_key;
+    StreamProfile p;
+    for (int rate : {-1, 30000, 35000}) {
+        p.set_bitrate_manual(rate, false);
+        SL_EXPECT(!warning_key(p, "desc_bitrate"));
+    }
+    p.set_bitrate_manual(35001, false);
+    SL_EXPECT_EQ(std::string(warning_key(p, "desc_bitrate")), "warn_bitrate");
+    SL_EXPECT(!warning_key(p, "desc_resolution"));
+    SL_EXPECT(!warning_key(p, "desc_fps"));
+    for (int fps : {90, 120}) {
+        p.set_fps_manual(fps);
+        SL_EXPECT_EQ(std::string(warning_key(p, "desc_fps")), "warn_fps");
+    }
+    p.set_resolution_manual(StreamResolution::Res1440p, true);
+    SL_EXPECT_EQ(std::string(warning_key(p, "desc_resolution")), "warn_resolution");
+    SL_EXPECT_EQ(std::string(warning_key(p, "desc_fps")), "warn_fps_1440");
+    SL_EXPECT(!warning_key(p, "desc_filter"));
+}
+
+SL_TEST("Settings: wrap includes all lines and keeps UTF-8 glyphs intact") {
+    auto bytes = [](const std::string& text) { return static_cast<int>(text.size()); };
+    auto lines = settings::wrap("one two six ten end", 3, bytes);
+    SL_EXPECT_EQ(lines.size(), 5u);
+    SL_EXPECT_EQ(lines.back(), "end");
+    lines = settings::wrap("一二三四五六七八九", 7, bytes);
+    SL_EXPECT_EQ(lines.size(), 5u);
+    SL_EXPECT_EQ(lines.front(), "一二");
+    SL_EXPECT_EQ(lines.back(), "九");
+}
+
+SL_TEST("Settings: every built-in preset stays within recommended settings") {
+    for (bool docked : {false, true}) {
+        for (auto preset : {ProfilePreset::Low, ProfilePreset::Medium, ProfilePreset::High, ProfilePreset::VeryHigh}) {
+            StreamProfile p;
+            p.apply_preset(preset, docked);
+            SL_EXPECT(p.bitrate_kbps <= 35000);
+            SL_EXPECT(p.height() <= 1080);
+            SL_EXPECT(p.fps <= 60);
+            for (const char* key : {"desc_resolution", "desc_bitrate", "desc_fps"}) {
+                SL_EXPECT(!settings::warning_key(p, key));
+            }
+        }
+    }
+}
+
+SL_TEST("Config: migrate docked VeryHigh and retain manual 1440p/50 Mbps profiles") {
+    const auto path = tmp_cfg("v150_presets");
+    {
+        std::ofstream f(path);
+        f << "docked_preset=VERY_HIGH\ndocked_res=1440p\ndocked_fps=60\ndocked_bitrate_kbps=50000\n"
+          << "game_profile=42 3 2 60 35000 2 3 3 3 60 45000 2 3\n"
+          << "game_profile=43 4 2 120 35000 1 2 4 3 60 50000 2 3\n";
+    }
+    AppConfig c;
+    SL_EXPECT(c.load(path));
+    std::filesystem::remove(path);
+    SL_EXPECT_EQ(c.docked.height(), 1080);
+    SL_EXPECT_EQ(c.docked.bitrate_kbps, 35000);
+    SL_EXPECT(c.docked.preset == ProfilePreset::VeryHigh);
+    const auto* migrated = c.find_game_profile(42);
+    const auto* manual = c.find_game_profile(43);
+    SL_EXPECT(migrated && manual);
+    SL_EXPECT_EQ(migrated->docked.height(), 1080);
+    SL_EXPECT_EQ(migrated->docked.bitrate_kbps, 35000);
+    SL_EXPECT_EQ(manual->docked.height(), 1440);
+    SL_EXPECT_EQ(manual->docked.bitrate_kbps, 50000);
+    SL_EXPECT_EQ(manual->handheld.fps, 120);
 }

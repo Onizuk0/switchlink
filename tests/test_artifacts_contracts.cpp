@@ -219,3 +219,18 @@ SL_TEST("Contracts: ShortcutInstaller cleans legacy 0x010053574c4b1000 & guards 
     SL_EXPECT(si.find("0x010053574c4b1000ULL") != std::string::npos);
     SL_EXPECT(si.find("if (cur_pid == kProgramId) return ShortcutResult::AlreadyExists;") != std::string::npos);
 }
+
+
+SL_TEST("Protocol: launch request and session negotiation accept 90/120 FPS") {
+    const auto launch = read_text("third_party/ihslib/src/client/streaming.c");
+    const auto negotiation = read_text("third_party/ihslib/src/session/channels/ch_control_negotiation.c");
+    const auto patch = read_text("third_party/ihslib-switchlink.patch");
+    for (const int fps : {90, 120}) {
+        const std::string launch_check = "request.maxFps == " + std::to_string(fps);
+        const std::string session_check = "ihsConf.maxFps == " + std::to_string(fps);
+        SL_EXPECT(launch.find(launch_check) != std::string::npos);
+        SL_EXPECT(negotiation.find(session_check) != std::string::npos);
+        SL_EXPECT(patch.find(launch_check) != std::string::npos);
+        SL_EXPECT(patch.find(session_check) != std::string::npos);
+    }
+}

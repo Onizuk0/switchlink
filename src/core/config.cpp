@@ -14,6 +14,15 @@ namespace switchlink {
 
 namespace {
 
+constexpr std::array<int, 4> kStreamFpsOptions{30, 60, 90, 120};
+
+constexpr int normalize_stream_fps(int fps) {
+    if (fps <= 45) return 30;
+    if (fps <= 75) return 60;
+    if (fps <= 105) return 90;
+    return 120;
+}
+
 std::string trim(const std::string& s) {
     const auto start = s.find_first_not_of(" \t\r\n");
     if (start == std::string::npos) return "";
@@ -133,7 +142,7 @@ void StreamProfile::apply_preset(ProfilePreset p, bool is_docked) {
             case ProfilePreset::VeryHigh:
                 resolution = StreamResolution::Res1080p;
                 fps = 60;
-                bitrate_kbps = 35000;
+                bitrate_kbps = AppConfig::kRecommendedMaxBitrateKbps;
                 lanczos = true; filter = VideoFilter::Lanczos2Sharp; host_quality = QualityPreset::Beautiful;
                 break;
             case ProfilePreset::Custom:
@@ -160,9 +169,9 @@ void StreamProfile::apply_preset(ProfilePreset p, bool is_docked) {
                 lanczos = true; filter = VideoFilter::Lanczos2; host_quality = QualityPreset::Balanced;
                 break;
             case ProfilePreset::VeryHigh:
-                resolution = StreamResolution::Res1440p;
+                resolution = StreamResolution::Res1080p;
                 fps = 60;
-                bitrate_kbps = 50000;
+                bitrate_kbps = AppConfig::kRecommendedMaxBitrateKbps;
                 lanczos = true; filter = VideoFilter::Lanczos2Sharp; host_quality = QualityPreset::Beautiful;
                 break;
             case ProfilePreset::Custom:
@@ -172,11 +181,17 @@ void StreamProfile::apply_preset(ProfilePreset p, bool is_docked) {
 }
 
 void StreamProfile::clamp(bool is_docked) {
+    // Saved profiles include the actual values, including the older docked
+    // Very High preset and its network-test variants. Leave Custom untouched.
+    if (is_docked && preset == ProfilePreset::VeryHigh) {
+        resolution = StreamResolution::Res1080p;
+        fps = std::min(fps, 60);
+        bitrate_kbps = std::min(bitrate_kbps, AppConfig::kRecommendedMaxBitrateKbps);
+    }
     if (bitrate_kbps != -1) {
         bitrate_kbps = std::clamp(bitrate_kbps, AppConfig::kMinBitrateKbps, AppConfig::kMaxBitrateKbps);
     }
     lanczos = (filter != VideoFilter::Bilinear);
-    fps = (fps <= 45) ? 30 : 60;
     if (!is_docked) {
         if (resolution == StreamResolution::Res1440p) {
             resolution = StreamResolution::Res1080p;
@@ -186,6 +201,7 @@ void StreamProfile::clamp(bool is_docked) {
             resolution = StreamResolution::Res1080p;
         }
     }
+    fps = std::min(normalize_stream_fps(fps), max_fps());
 }
 
 void StreamProfile::set_resolution_manual(StreamResolution r, bool is_docked) {
@@ -195,8 +211,17 @@ void StreamProfile::set_resolution_manual(StreamResolution r, bool is_docked) {
 }
 
 void StreamProfile::set_fps_manual(int f) {
-    fps = (f <= 45) ? 30 : 60;
+    fps = std::min(normalize_stream_fps(f), max_fps());
     preset = ProfilePreset::Custom;
+}
+
+void StreamProfile::cycle_fps(int direction) {
+    if (direction == 0) return;
+    const auto end = std::upper_bound(kStreamFpsOptions.begin(), kStreamFpsOptions.end(), max_fps());
+    const auto it = std::find(kStreamFpsOptions.begin(), end, std::min(normalize_stream_fps(fps), max_fps()));
+    const int index = static_cast<int>(it - kStreamFpsOptions.begin());
+    const int count = static_cast<int>(end - kStreamFpsOptions.begin());
+    set_fps_manual(kStreamFpsOptions[(index + (direction > 0 ? 1 : -1) + count) % count]);
 }
 
 void StreamProfile::set_bitrate_manual(int kbps, bool is_docked) {

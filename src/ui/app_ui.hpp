@@ -172,7 +172,8 @@ private:
     void draw_icon(const std::string& category, const std::string& name, float x, float y, float w, float h, uint8_t alpha = 255);
     int draw_button_hint(const std::string& btn_icon, const std::string& label, int x, int y, bool align_right = false);
     void draw_footer(const std::vector<std::pair<std::string, std::string>>& left_actions,
-                     const std::vector<std::pair<std::string, std::string>>& right_globals);
+                     const std::vector<std::pair<std::string, std::string>>& right_globals,
+                     const StreamProfile* profile = nullptr);
     void draw_text(TTF_Font* font, const std::string& text, int x, int y, SDL_Color color, bool center_x = false, bool center_y = false);
     void draw_text_wrapped(TTF_Font* font, const std::string& text, int x, int y, int max_w, int line_step, SDL_Color color, bool center_x = false);
 

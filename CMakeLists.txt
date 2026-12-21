@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(switchlink VERSION 1.4.1 LANGUAGES C CXX)
+project(switchlink VERSION 1.5.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -11,6 +11,21 @@ foreach(dependency ihslib/CMakeLists.txt protobuf-c/protobuf-c/protobuf-c.c)
     endif()
 endforeach()
 find_package(Git REQUIRED)
+# Upgrade an already-patched 1.4.1 dependency before checking the full patch.
+# A clean checkout or an upgraded dependency does not match these hunks.
+set(ihslib_fps_upgrade "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ihslib-high-fps-upgrade.patch")
+execute_process(
+    COMMAND "${GIT_EXECUTABLE}" apply --check --directory=third_party/ihslib "${ihslib_fps_upgrade}"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    RESULT_VARIABLE ihslib_upgrade_needed ERROR_QUIET
+)
+if(ihslib_upgrade_needed EQUAL 0)
+    execute_process(
+        COMMAND "${GIT_EXECUTABLE}" apply --directory=third_party/ihslib "${ihslib_fps_upgrade}"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        COMMAND_ERROR_IS_FATAL ANY
+    )
+endif()
 foreach(ihslib_patch IN ITEMS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ihslib-switchlink.patch"
                               "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ihslib-asl.patch")
     execute_process(

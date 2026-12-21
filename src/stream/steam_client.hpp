@@ -5,6 +5,7 @@
 #include "core/logger.hpp"
 #include "core/telemetry.hpp"
 #include "video/video_decoder.hpp"
+#include "video/decode_queue_policy.hpp"
 
 #include <SDL2/SDL.h>
 
@@ -87,6 +88,7 @@ private:
     void stop_net_test_worker();
     void net_test_worker_loop(std::string host_ip, uint16_t session_port);
     void close_audio();
+    DecodeQueuePolicy decode_queue_policy() const;
     uint32_t decode_queue_capacity() const;
     bool decode_packet_expired(uint64_t received_tick, uint64_t now_tick) const;
     void discard_decode_packets(IHS_Session* session, size_t count, IHS_VideoFrameResult reason);
@@ -117,6 +119,8 @@ private:
     static IHS_StreamVideoSubmitResult on_video_submit(IHS_Session* session, IHS_Buffer* data,
                                                        IHS_StreamVideoFrameFlag flags, void* context);
     static void on_video_stop(IHS_Session* session, void* context);
+    static void on_video_target_framerate(IHS_Session* session, uint32_t numerator, uint32_t denominator,
+                                          uint32_t reasons, void* context);
 
     // IHS_Audio callbacks
     static int on_audio_start(IHS_Session* session, const IHS_StreamAudioConfig* config, void* context);
@@ -170,6 +174,7 @@ private:
     uint16_t session_stream_port_ = 0;
     bool requested_fec_ = false;
     bool requested_low_latency_video_ = false;
+    std::atomic<int> target_video_fps_{0};
     std::atomic<bool> low_latency_audio_{false};
     bool host_locked_ = false;
     bool connect_on_discover_ = false;
@@ -218,6 +223,7 @@ private:
     uint32_t window_frames_ = 0;
     uint64_t total_frames_decoded_ = 0;
     std::atomic<uint64_t> total_frames_dropped_{0};
+    std::atomic<uint64_t> total_frames_skipped_{0};
     std::atomic<uint64_t> core1_busy_ticks_{0};
     std::atomic<uint64_t> core2_audio_ticks_{0};
     uint64_t last_core2_net_ticks_ = 0;

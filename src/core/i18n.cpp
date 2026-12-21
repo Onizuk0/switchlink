@@ -211,6 +211,9 @@ bool I18n::load_or_create(const std::string& json_path) {
         std::ostringstream ss;
         ss << in.rdbuf();
         in.close();
+        const auto fps_description = table_.at("desc_fps");
+        const auto bitrate_description = table_.at("desc_bitrate");
+        const auto ping_label = table_.at("net_rtt_ping");
         size_t loaded_keys = 0;
         const bool parsed = parse_json(ss.str(), loaded_keys);
         bool migrated = false;
@@ -220,6 +223,17 @@ bool I18n::load_or_create(const std::string& json_path) {
             users_it->second[1] = "Компьютеры";
             migrated = true;
         }
+        // Upgrade only the shipped strings, preserving per-language user edits.
+        auto upgrade = [&](const char* key, const LangArray& previous, const LangArray& current) {
+            auto& translations = table_.at(key);
+            for (size_t i = 0; i < translations.size(); ++i) {
+                if (translations[i] == previous[i]) {
+                    translations[i] = current[i];
+                    migrated = true;
+                }
+            }
+        };
+#include "core/i18n_legacy.inc"
         if (parsed && loaded_keys >= builtin_count && !migrated) {
             return true;
         }

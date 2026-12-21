@@ -13,6 +13,8 @@ extern "C" {
 #include <libavcodec/packet.h>
 }
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -389,7 +391,17 @@ void SteamClient::decode_worker_loop() {
                 has_new_frame_ = true;
             }
             frame_cv_.notify_one();
-            if (replaced_frame) report_frame_result(decoded.steam_frame_id, false);
+            if (replaced_frame) {
+                // At 90/120 FPS the 60 Hz renderer intentionally skips decoded
+                // frames. Count this separately from decoder/network recovery.
+                if (requested_profile_.fps > 60) {
+                    ++total_frames_skipped_;
+                    if (session_) IHS_SessionReportVideoFrameComplete(session_, decoded.steam_frame_id,
+                                                                     IHS_VideoFrameResultDroppedLate);
+                } else {
+                    report_frame_result(decoded.steam_frame_id, false);
+                }
+            }
             decoded.release_hw_frame();
 
             if (update_telemetry) {
@@ -412,6 +424,7 @@ void SteamClient::decode_worker_loop() {
                     }
                     s.frames_decoded = total_frames_decoded_;
                     s.frames_dropped = total_frames_dropped_;
+                    s.frames_skipped = total_frames_skipped_;
                 });
             }
         } else if (dec_st == DecodeStatus::Corrupt) {
@@ -453,6 +466,8 @@ bool SteamClient::init_ihs_client(uint64_t game_id) {
     if (const auto* profile = config_.find_game_profile(game_id)) {
         requested_profile_ = AppConfig::is_docked_now() ? profile->docked : profile->handheld;
     }
+    requested_profile_.fps = std::min(requested_profile_.fps, requested_profile_.max_fps());
+    target_video_fps_.store(0);
     requested_codec_ = config_.codec;
     requested_launch_mode_ = config_.launch_mode;
     requested_host_ip_ = config_.selected_host_ip;
@@ -975,7 +990,7 @@ void SteamClient::tick() {
         &SteamClient::on_video_submit,
         &SteamClient::on_video_stop,
         nullptr,
-        nullptr,
+        &SteamClient::on_video_target_framerate,
         nullptr,
         nullptr,
         nullptr
@@ -1570,7 +1585,7 @@ void SteamClient::on_session_configuring(IHS_Session* /*session*/, IHS_SessionCo
     config->maxBitrateKbps = self->net_test_mode_.load() ? 45000 : prof.bitrate_kbps;
     config->maxWidth = prof.width();
     config->maxHeight = prof.height();
-    config->maxFps = prof.fps;
+    config->maxFps = self->net_test_mode_.load() ? 60 : prof.fps;
     config->quality = static_cast<int32_t>(prof.host_quality);
     config->enableFec = self->requested_fec_;
     config->lowLatencyVideo = self->requested_low_latency_video_;
@@ -1625,15 +1640,30 @@ void SteamClient::on_session_disconnected(IHS_Session* /*session*/, void* contex
     });
 }
 
+DecodeQueuePolicy SteamClient::decode_queue_policy() const {
+    return DecodeQueuePolicy::for_stream(requested_profile_.fps, target_video_fps_.load(),
+                                         requested_low_latency_video_);
+}
+
 uint32_t SteamClient::decode_queue_capacity() const {
-    return requested_low_latency_video_ ? 3 : 8;
+    return static_cast<uint32_t>(decode_queue_policy().capacity);
 }
 
 bool SteamClient::decode_packet_expired(uint64_t received_tick, uint64_t now_tick) const {
-    const uint64_t frame_period_ms = requested_profile_.fps == 30 ? 34 : 17;
-    const uint64_t frames = requested_low_latency_video_ ? 2 : 4;
     return now_tick >= received_tick &&
-           armTicksToNs(now_tick - received_tick) >= frames * frame_period_ms * 1000000;
+           decode_queue_policy().expired(armTicksToNs(now_tick - received_tick));
+}
+
+void SteamClient::on_video_target_framerate(IHS_Session*, uint32_t numerator, uint32_t denominator,
+                                           uint32_t reasons, void* context) {
+    auto* self = static_cast<SteamClient*>(context);
+    if (!numerator || !denominator || self->net_test_mode_.load()) return;
+    const double fps = static_cast<double>(numerator) / denominator;
+    if (fps < 1.0 || fps > 1000.0) return;
+    self->target_video_fps_.store(static_cast<int>(std::lround(fps)));
+    self->logger_.info("Host target video rate: " + std::to_string(numerator) + "/" +
+                       std::to_string(denominator) + " FPS (limiter=" + std::to_string(reasons) + ")");
+    self->telemetry_.modify([&](StreamStats& s) { s.target_fps = fps; });
 }
 
 void SteamClient::discard_decode_packets(IHS_Session* session, size_t count, IHS_VideoFrameResult reason) {
@@ -1648,16 +1678,12 @@ void SteamClient::discard_decode_packets(IHS_Session* session, size_t count, IHS
 
 void SteamClient::recover_decode_queue(IHS_Session* session, uint64_t now_tick, IHS_VideoFrameResult reason,
                                        size_t reserved_slots) {
-    size_t keep_from = packet_queue_.size();
-    const size_t available = decode_queue_capacity() - reserved_slots;
-    for (size_t i = packet_queue_.size(); i > 0; --i) {
-        const auto& packet = packet_queue_[i - 1];
-        if (decode_packet_expired(packet.timing.received_tick, now_tick)) break;
-        if (packet.keyframe && packet_queue_.size() - (i - 1) <= available) {
-            keep_from = i - 1;
-            break;
-        }
-    }
+    const auto policy = decode_queue_policy();
+    const size_t keep_from = policy.recovery_start(packet_queue_, reserved_slots,
+        [&](const QueuedVideoPacket& packet) {
+            const auto received = packet.timing.received_tick;
+            return now_tick >= received && policy.expired(armTicksToNs(now_tick - received));
+        });
     discard_decode_packets(session, keep_from, reason);
     if (packet_queue_.empty() && !wait_for_keyframe_) need_keyframe_ = true;
     wait_for_keyframe_ = packet_queue_.empty();
@@ -1710,6 +1736,7 @@ int SteamClient::on_video_start(IHS_Session* /*session*/, const IHS_StreamVideoC
     self->window_frames_ = 0;
     self->total_frames_decoded_ = 0;
     self->total_frames_dropped_ = 0;
+    self->total_frames_skipped_ = 0;
 
     self->telemetry_.modify([&](StreamStats& s) {
         s.streaming = true;
@@ -1717,6 +1744,10 @@ int SteamClient::on_video_start(IHS_Session* /*session*/, const IHS_StreamVideoC
         s.decoder_backend = self->decoder_.backend_name();
         s.width = static_cast<int>(vcfg->width);
         s.height = static_cast<int>(vcfg->height);
+        s.requested_fps = self->requested_profile_.fps;
+        s.target_fps = self->target_video_fps_.load();
+        s.fps = 0.0;
+        s.frames_decoded = s.frames_dropped = s.frames_skipped = 0;
         s.decode_queue_depth = 0;
         s.decode_queue_capacity = self->decode_queue_capacity();
         s.status_text = self->i18n_.tr("status_streaming_active") + " (" + codec_label + ")";
@@ -2217,9 +2248,9 @@ void SteamClient::net_test_worker_loop(std::string host_ip, uint16_t session_por
                 nt.rec_handheld_bitrate_kbps = std::min(30000, safe_kbps);
 
                 nt.rec_docked_preset = ProfilePreset::VeryHigh;
-                nt.rec_docked_res = StreamResolution::Res1440p;
+                nt.rec_docked_res = StreamResolution::Res1080p;
                 nt.rec_docked_fps = 60;
-                nt.rec_docked_bitrate_kbps = std::min(45000, safe_kbps);
+                nt.rec_docked_bitrate_kbps = std::min(AppConfig::kRecommendedMaxBitrateKbps, safe_kbps);
             } else if (s_mbps >= 34.0 || (s_mbps >= 22.0 && nt.jitter_ms < 20.0)) {
                 nt.rec_handheld_preset = ProfilePreset::High;
                 nt.rec_handheld_res = StreamResolution::Res900p;

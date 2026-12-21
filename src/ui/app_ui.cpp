@@ -1,4 +1,5 @@
 #include "ui/app_ui.hpp"
+#include "ui/settings_layout.hpp"
 #include "core/cover_loader.hpp"
 #include "core/platform.hpp"
 #include "core/shortcut_installer.hpp"
@@ -573,7 +574,7 @@ void AppUI::apply_net_test_recommendations() {
     config_.docked.resolution = nt.rec_docked_res;
     config_.docked.fps = nt.rec_docked_fps;
     config_.docked.bitrate_kbps = std::min(50000, nt.rec_docked_bitrate_kbps);
-    config_.sync_legacy_from_active();
+    config_.clamp();
     config_.save(Platform::config_path());
 }
 
@@ -1284,7 +1285,7 @@ void AppUI::adjust_setting(int row, int dir) {
                 }
                 break;
             }
-            case 2: prof.set_fps_manual(prof.fps == 60 ? 30 : 60); break;
+            case 2: prof.cycle_fps(dir); break;
             case 3: {
                 // Bug 1 fix: cap manual bitrate steps at 50 Mbps + Auto (-1)
                 static const int kSteps[] = {-1, 2500, 5000, 7500, 10000, 12500, 15000, 20000, 25000, 30000, 35000, 40000, 45000, 50000};
@@ -2015,14 +2016,15 @@ void AppUI::render_settings() {
     };
     std::vector<SettingRowInfo> rows;
 
-    if (settings_tab_ == SettingsTab::Handheld || settings_tab_ == SettingsTab::Docked) {
-        const bool is_dock = (settings_tab_ == SettingsTab::Docked);
-        const StreamProfile& prof = settings_profile(is_dock);
+    const bool profile_tab = settings_tab_ == SettingsTab::Handheld || settings_tab_ == SettingsTab::Docked;
+    const StreamProfile& prof = settings_profile(profile_tab ? settings_tab_ == SettingsTab::Docked
+                                                           : AppConfig::is_docked_now());
+    if (profile_tab) {
         const std::string res_str = AppConfig::resolution_to_string(prof.resolution) +
             " (" + std::to_string(prof.width()) + "x" + std::to_string(prof.height()) + ")";
         const char* res_ico = (prof.resolution == StreamResolution::Res1440p) ? "high-quality"
                             : ((prof.resolution == StreamResolution::Res1080p) ? "full-hd" : "hd");
-        const char* fps_ico = (prof.fps >= 60) ? "60fps" : "30fps";
+        const char* fps_ico = prof.fps > 60 ? "flash" : (prof.fps == 60 ? "60fps" : "30fps");
         const char* br_ico  = (prof.bitrate_kbps <= 0) ? "auto" : "network-check";
         rows = {
             {i18n_.tr("row_preset"),     preset_display_name(prof.preset),     "icons", "display-settings", "desc_preset"},
@@ -2046,7 +2048,6 @@ void AppUI::render_settings() {
             {i18n_.tr("row_wake_mac"), mac, "icons", "desktop", "desc_wake_mac"}
         };
     } else {
-        const char* vol_ico = (config_.ui_sound_volume == 0) ? "off" : "sound";
         const char* update_key = "act_select";
         switch (updater_.status()) {
             case UpdateStatus::Idle: break;
@@ -2058,7 +2059,7 @@ void AppUI::render_settings() {
         }
         rows = {
             {i18n_.tr("row_language"),    I18n::language_native_name(config_.language_index), "flags", flag_code_for_lang(config_.language_index), "desc_language"},
-            {i18n_.tr("row_ui_volume"),   config_.ui_sound_volume == 0 ? i18n_.tr("val_off") : (std::to_string(config_.ui_sound_volume) + "%"), "icons", vol_ico, "desc_ui_volume"},
+            {i18n_.tr("row_ui_volume"),   config_.ui_sound_volume == 0 ? i18n_.tr("val_off") : (std::to_string(config_.ui_sound_volume) + "%"), "icons", "sound", "desc_ui_volume"},
             {i18n_.tr("row_overlay"),     config_.overlay_enabled ? i18n_.tr("val_on") : i18n_.tr("val_off"), "icons", "overlay", "desc_overlay"},
             {i18n_.tr("row_low_lat_vid"), config_.low_latency_video ? i18n_.tr("val_low_lat") : i18n_.tr("val_standard"), "icons", "flash", "desc_low_lat_vid"},
             {i18n_.tr("row_low_lat_aud"), config_.low_latency_audio ? i18n_.tr("val_minimal") : i18n_.tr("val_standard"), "icons", "sound", "desc_low_lat_aud"},
@@ -2108,12 +2109,39 @@ void AppUI::render_settings() {
     deko_.draw_rect(static_cast<float>(insp.x + 28), static_cast<float>(insp.y + 214),
                     static_cast<float>(insp.w - 56), 1.0f, 70, 100, 148, 140);
 
-    draw_text_wrapped(fg.small, i18n_.tr(cur.desc_key),
-                      insp.x + 26, insp.y + 234, insp.w - 52, 26, SDL_Color{198, 214, 240, 245}, false);
+    const auto measure = [&](const std::string& text) {
+        int w = 0;
+        TTF_SizeUTF8(fg.small, text.c_str(), &w, nullptr);
+        return w;
+    };
+    const char* warning = profile_tab ? settings::warning_key(prof, cur.desc_key) : nullptr;
+    const auto description = settings::wrap(i18n_.tr(cur.desc_key), insp.w - 52, measure);
+    const auto notice = warning ? settings::wrap(i18n_.tr(warning), insp.w - 76, measure)
+                                : std::vector<std::string>{};
+    const bool show_sticks = controller_ && settings_tab_ == SettingsTab::App &&
+                             (settings_focus_ == 8 || settings_focus_ == 9);
+    int y = insp.y + 230;
+    const int bottom = insp.y + insp.h - (show_sticks ? 122 : 16);
+    const int lines = std::max(1, static_cast<int>(description.size() + notice.size()));
+    const int step = std::clamp((bottom - y - (warning ? 32 : 0)) / lines, 20, 25);
+    for (const auto& line : description) {
+        draw_text(fg.small, line, insp.x + 26, y, SDL_Color{198, 214, 240, 245});
+        y += step;
+    }
+    if (!notice.empty()) {
+        const SDL_Rect box{insp.x + 18, y + 12, insp.w - 36, static_cast<int>(notice.size()) * step + 20};
+        draw_rounded_card(box, SDL_Color{55, 42, 24, 244}, SDL_Color{155, 113, 48, 235}, 9, 1);
+        draw_text(fg.body, "*", box.x + 11, box.y + 10, kWarnYellow);
+        y = box.y + 10;
+        for (const auto& line : notice) {
+            draw_text(fg.small, line, box.x + 26, y, kWarnYellow);
+            y += step;
+        }
+    }
 
-    SDL_Rect sum_box{insp.x + 20, insp.y + insp.h - 112, insp.w - 40, 92};
-    draw_rect(sum_box, SDL_Color{10, 16, 28, 230}, SDL_Color{58, 84, 124, 170}, 1);
-    if (controller_ && settings_tab_ == SettingsTab::App && (settings_focus_ == 8 || settings_focus_ == 9)) {
+    if (show_sticks) {
+        const SDL_Rect sum_box{insp.x + 20, insp.y + insp.h - 112, insp.w - 40, 92};
+        draw_rect(sum_box, SDL_Color{10, 16, 28, 230}, SDL_Color{58, 84, 124, 170}, 1);
         const bool left = settings_focus_ == 8;
         const int zone = left ? config_.left_stick_deadzone : config_.right_stick_deadzone;
         const auto x = SDL_GameControllerGetAxis(controller_, left ? SDL_CONTROLLER_AXIS_LEFTX : SDL_CONTROLLER_AXIS_RIGHTX);
@@ -2129,18 +2157,10 @@ void AppUI::render_settings() {
         };
         draw_level(0, i18n_.tr("stick_input"), x, y, kTextPrimary);
         draw_level(1, "Steam", filtered[0], filtered[1], kGoodGreen);
-    } else {
-        const StreamProfile& act_p = settings_profile(AppConfig::is_docked_now());
-        draw_icon("icons", act_p.height() >= 1080 ? "full-hd" : "hd", sum_box.x + 16.0f, sum_box.y + 14.0f, 32.0f, 32.0f);
-        draw_text(fg.small, std::to_string(act_p.width()) + "x" + std::to_string(act_p.height()) + " @ " + std::to_string(act_p.fps) + " FPS",
-                  sum_box.x + 58, sum_box.y + 30, kTextPrimary, false, true);
-        draw_icon("icons", "hevc", sum_box.x + 16.0f, sum_box.y + 50.0f, 28.0f, 28.0f);
-        draw_text(fg.small, bitrate_display_name(act_p.bitrate_kbps) + " · " + filter_display_name(act_p.filter),
-                  sum_box.x + 58, sum_box.y + 64, kGoodGreen, false, true);
     }
     std::vector<std::pair<std::string, std::string>> right = {{"b", i18n_.tr("act_back")}};
     if (game_profile_draft_.game_id) right.emplace_back("y", i18n_.tr("act_reset_game_profile"));
-    draw_footer({{"a", i18n_.tr("act_select")}, {"dpad_left", ""}, {"dpad_right", i18n_.tr("act_change")}}, right);
+    draw_footer({{"a", i18n_.tr("act_select")}, {"dpad_left", ""}, {"dpad_right", i18n_.tr("act_change")}}, right, &prof);
 }
 
 void AppUI::render_network_test() {
@@ -2347,8 +2367,19 @@ bool AppUI::render_streaming() {
         const uint64_t ll_t0 = armGetSystemTick();
         const double render_reserve_ms = std::max(2.0, render_cpu_ms_) + std::max(1.0, deko_.last_gpu_ms()) + 2.0;
         double deadline_ms = std::clamp(kRefreshMs - render_reserve_ms, 0.0, 10.0);
-        if (decoded_interval_ms_ > 0.0 && last_decoded_tick_ != 0) {
-            const double next_frame_ms = decoded_interval_ms_ - elapsed_ms(last_decoded_tick_, ll_t0);
+        double frame_interval_ms = decoded_interval_ms_;
+        const auto stream_stats = telemetry_.snapshot();
+        if (stream_stats.requested_fps > 60) {
+            // Presentation samples are limited by the 60 Hz display. At
+            // higher stream rates use the actual decoder cadence for the
+            // late-latch decision, otherwise 90 FPS can look like alternating
+            // 11/22 ms gaps even while fresh frames arrive every 11 ms.
+            const double fps = stream_stats.fps > 0.0 ? stream_stats.fps :
+                (stream_stats.target_fps > 0.0 ? stream_stats.target_fps : stream_stats.requested_fps);
+            frame_interval_ms = 1000.0 / fps;
+        }
+        if (frame_interval_ms > 0.0 && last_decoded_tick_ != 0) {
+            const double next_frame_ms = frame_interval_ms - elapsed_ms(last_decoded_tick_, ll_t0);
             if (next_frame_ms > deadline_ms + 1.0) deadline_ms = 0.0;
         }
         while (true) {
@@ -2430,7 +2461,8 @@ void AppUI::render_overlay(const StreamStats& stats) {
 
     const auto& fg = active_fonts();
     constexpr int kLineStep = 24;
-    constexpr int kLineCount = 13;
+    const bool high_rate = stats.requested_fps > 60;
+    const int kLineCount = high_rate ? 14 : 13;
     SDL_Rect box{18, 18, 480, 16 + kLineCount * kLineStep};
     draw_rounded_card(box, SDL_Color{10, 14, 24, 210}, SDL_Color{90, 130, 200, 200}, 10, 2);
 
@@ -2453,7 +2485,7 @@ void AppUI::render_overlay(const StreamStats& stats) {
         draw_text(fg.small, oss.str(), x, y, kTextPrimary);
     }
     y += kLineStep;
-    { const int pct = std::min(100, static_cast<int>((stats.decode_ms / 16.667) * 100.0 + 0.5)); std::ostringstream oss; oss << i18n_.tr("ov_nvdec") << std::fixed << std::setprecision(2) << stats.decode_ms << " " << i18n_.tr("unit_ms") << " (" << pct << "%)"; draw_text(fg.small, oss.str(), x, y, kTextPrimary); } y += kLineStep;
+    { const int pct = std::min(100, static_cast<int>((stats.decode_ms * (stats.target_fps > 0.0 ? stats.target_fps : stats.requested_fps)) / 10.0 + 0.5)); std::ostringstream oss; oss << i18n_.tr("ov_nvdec") << std::fixed << std::setprecision(2) << stats.decode_ms << " " << i18n_.tr("unit_ms") << " (" << pct << "%)"; draw_text(fg.small, oss.str(), x, y, kTextPrimary); } y += kLineStep;
     { const int pct = std::min(100, static_cast<int>((disp_gpu_ms / 16.667) * 100.0 + 0.5)); std::ostringstream oss; oss << i18n_.tr("ov_gpu") << std::fixed << std::setprecision(2) << disp_gpu_ms << " " << i18n_.tr("unit_ms") << " (" << pct << "%)"; draw_text(fg.small, oss.str(), x, y, kTextPrimary); } y += kLineStep;
     { std::ostringstream oss; oss << i18n_.tr("ov_core0") << static_cast<int>(disp_c0_pct + 0.5) << "%"; draw_text(fg.small, oss.str(), x, y, kTextPrimary); } y += kLineStep;
     { std::ostringstream oss; oss << i18n_.tr("ov_core1") << static_cast<int>(stats.cpu_core1_pct + 0.5) << "%"; draw_text(fg.small, oss.str(), x, y, kTextPrimary); } y += kLineStep;
@@ -2466,6 +2498,15 @@ void AppUI::render_overlay(const StreamStats& stats) {
         if (stats.decode_queue_capacity > 0) oss << "/" << stats.decode_queue_capacity;
         oss << " | " << i18n_.tr("ov_audio") << stats.audio_buffer_ms << " " << i18n_.tr("unit_ms")
             << " | " << i18n_.tr("ov_drops") << stats.frames_dropped;
+        draw_text(fg.small, oss.str(), x, y, kTextMuted);
+    }
+    if (high_rate) {
+        y += kLineStep;
+        std::ostringstream oss;
+        oss << i18n_.tr("ov_target_fps");
+        if (stats.target_fps > 0.0) oss << std::fixed << std::setprecision(0) << stats.target_fps;
+        else oss << "—";
+        oss << " / " << stats.requested_fps << " FPS | " << i18n_.tr("ov_skipped") << stats.frames_skipped;
         draw_text(fg.small, oss.str(), x, y, kTextMuted);
     }
 }
@@ -2619,8 +2660,8 @@ int AppUI::draw_button_hint(const std::string& btn_icon, const std::string& labe
 }
 
 void AppUI::draw_footer(const std::vector<std::pair<std::string, std::string>>& left_actions,
-                        const std::vector<std::pair<std::string, std::string>>& right_globals) {
-    SDL_Rect bar{0, 654, 1280, 66};
+                        const std::vector<std::pair<std::string, std::string>>& right_globals,
+                        const StreamProfile* profile) {
     deko_.draw_rect(0.0f, 652.0f, 1280.0f, 68.0f, 6, 8, 14, 248);
     deko_.draw_rect(0.0f, 652.0f, 1280.0f, 1.0f, 64, 92, 138, 150);
 
@@ -2633,7 +2674,28 @@ void AppUI::draw_footer(const std::vector<std::pair<std::string, std::string>>& 
         rx -= draw_button_hint(right_globals[static_cast<size_t>(i)].first,
                                right_globals[static_cast<size_t>(i)].second, rx, 687, true);
     }
-    (void)bar;
+    if (!profile) return;
+
+    // Leave room for translated actions, including Reset in per-game settings.
+    const auto& fg = active_fonts();
+    const auto mode = AppConfig::resolution_to_string(profile->resolution) + " @ " +
+                      std::to_string(profile->fps) + " FPS";
+    const auto quality = bitrate_display_name(profile->bitrate_kbps) + " · " + filter_display_name(profile->filter);
+    const std::string summary = mode + " · " + quality;
+    const auto full = preset_display_name(profile->preset) + " · " + summary;
+    const SDL_Color color{188, 208, 236, 235};
+    auto centered = [&](const std::string& text, int cy) {
+        int width = 0;
+        TTF_SizeUTF8(fg.small, text.c_str(), &width, nullptr);
+        if (width > rx - lx) return false;
+        const int x = std::clamp(kLogicalW / 2 - width / 2, lx, rx - width);
+        draw_text(fg.small, text, x, cy, color, false, true);
+        return true;
+    };
+    if (!centered(full, 687) && !centered(summary, 687)) {
+        centered(mode, 675);
+        centered(quality, 699);
+    }
 }
 
 void AppUI::draw_text(TTF_Font* font, const std::string& text, int x, int y, SDL_Color color, bool center_x, bool center_y) {

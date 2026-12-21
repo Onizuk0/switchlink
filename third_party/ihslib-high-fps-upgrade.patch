@@ -1,0 +1,22 @@
+--- a/src/client/streaming.c
++++ b/src/client/streaming.c
+@@ -196,7 +196,7 @@
+     message.maximum_resolution_y = request.maxResolution.y;
+ 
+     message.has_maximum_framerate_numerator = true;
+-    message.maximum_framerate_numerator = (request.maxFps == 30 || request.maxFps == 60) ? (uint32_t)request.maxFps : 60;
++    message.maximum_framerate_numerator = (request.maxFps == 30 || request.maxFps == 60 || request.maxFps == 90 || request.maxFps == 120) ? (uint32_t)request.maxFps : 60;
+     message.has_maximum_framerate_denominator = true;
+     message.maximum_framerate_denominator = 1;
+ 
+--- a/src/session/channels/ch_control_negotiation.c
++++ b/src/session/channels/ch_control_negotiation.c
+@@ -109,7 +109,7 @@
+         ihsConf.autoBitrateLimitKbps < capsBitrate) {
+         capsBitrate = ihsConf.autoBitrateLimitKbps;
+     }
+-    const uint32_t fps = (ihsConf.maxFps == 30 || ihsConf.maxFps == 60) ? (uint32_t)ihsConf.maxFps : 60;
++    const uint32_t fps = (ihsConf.maxFps == 30 || ihsConf.maxFps == 60 || ihsConf.maxFps == 90 || ihsConf.maxFps == 120) ? (uint32_t)ihsConf.maxFps : 60;
+     const EStreamQualityPreference quality = (ihsConf.quality >= 1 && ihsConf.quality <= 3)
+                                              ? (EStreamQualityPreference)ihsConf.quality
+                                              : k_EStreamQualityBalanced;

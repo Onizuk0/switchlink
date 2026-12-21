@@ -20,7 +20,7 @@
 **SwitchLink** is a high-performance, native Nintendo Switch homebrew client (`.nro`) for **Steam Remote Play (In-Home Streaming)** built from the ground up around hardware-accelerated **HEVC (H.265)** decoding, direct **zero-copy `deko3d`** GPU rendering, **Late Latching**, **16-tap Lanczos2 + AMD FidelityFX CAS** upscaling, **Cauchy Reed-Solomon FEC**, and a modern console-grade dashboard UI. With [AnySteamLink](https://github.com/Onizuk0/anysteamlink), it can also stream non-Steam games and applications.
 
 > **Note on Development (AI / Vibe-Coded Project):**
-> SwitchLink is a vibe-coded project engineered iteratively with the assistance of AI, paired with real-hardware profiling on the Nintendo Switch (Tegra X1) and guarded by an automated host test suite of **200 strict unit and binary-contract tests** executed on every build.
+> SwitchLink is a vibe-coded project engineered iteratively with the assistance of AI, paired with real-hardware profiling on the Nintendo Switch (Tegra X1) and guarded by an automated host test suite of **223 strict unit and binary-contract tests** executed on every build.
 
 <p align="center">
   <img src="docs/images/main_menu.jpg" alt="SwitchLink Main Menu" width="860">
@@ -34,7 +34,30 @@ Measured on retail Nintendo Switch hardware (Horizon OS, Tegra X1 + BCM4356 5 GH
 
 - **1080p @ 60 FPS (HEVC, 30–40 Mbps):** NVDEC hardware decode in **2.4–3.7 ms**, `deko3d` GPU render (16-tap Lanczos2 + AMD CAS + dithering) in **~1.3–1.4 ms**, locked **60.0 FPS** with zero frame drops.
 - **720p @ 60 FPS (HEVC):** NVDEC hardware decode in **0.7–1.7 ms**, locked **60.0 FPS**.
-- **Supersampling Support:** **900p / 1080p** supersampling in Handheld mode (downsampled to 720p via 16-tap Lanczos2) and **1440p** supersampling in Docked mode (downsampled to 1080p).
+- **Supersampling Support:** **900p / 1080p** supersampling in Handheld mode (downsampled to 720p via 16-tap Lanczos2) and **1440p** supersampling in Docked mode (downsampled to 1080p; up to 60 FPS; not recommended for everyday streaming).
+- Game tiles preserve the original **616 × 353** cover aspect ratio; computer tiles retain their original size.
+
+### High frame rate streaming (v1.5.0)
+
+SwitchLink supports **30, 60, 90 and 120 FPS** stream requests (up to 1080p; 1440p is limited to 30/60 FPS). The Switch still displays at 60 Hz: a higher stream frame rate can deliver a more recent frame at each refresh and reduce latency. At 90/120 FPS, the decoder queue is limited to four waiting packets (two in low-latency mode), with an age limit based on the host's target frame rate. The renderer uses the latest decoded frame and counts intentionally skipped frames separately from actual drops.
+
+In a preliminary side-by-side timer test filmed with a Google Pixel 8 in 1/8-speed slow motion, the following display delays relative to the PC monitor were observed (three readings per mode):
+
+| Stream mode | Average display delay |
+| :--- | ---: |
+| 1080p @ 60 FPS | 53.7 ms |
+| 1080p @ 120 FPS | 38.7 ms |
+| 720p @ 120 FPS | 40.3 ms |
+
+These are estimates of the difference between the two displays, not measurements of total input-to-photon latency. Results depend on the host, network and decoding load.
+
+### Recommended streaming settings
+
+- **1080p @ 60 FPS, 30–35 Mbps or Auto bitrate** is the recommended starting point for both handheld and docked play.
+- **90/120 FPS:** optional latency-focused modes with greater decoding and network demands. If the stream stutters or latency builds up, lower the bitrate or return to 60 FPS. Testing at 1080p/120 FPS showed substantially better stability at 35 Mbps than at higher bitrates.
+- **Above 35 Mbps:** not recommended on stock hardware; higher values remain available for overclocked consoles but may cause frame drops even on a fast network.
+- **1440p:** optional docked supersampling, not recommended for everyday use due to the higher load. The **Very High** preset now uses 1080p/60 FPS at 35 Mbps in both modes; no built-in preset requires these demanding settings.
+- Settings show specific warnings for demanding selections, full descriptions and a current profile summary in the footer. The network benchmark reports average ping and limits recommended profiles to 35 Mbps.
 
 ---
 
@@ -172,7 +195,7 @@ cmake --build build-switch
 During `cmake --build build-switch`, CMake automatically:
 1. Generates RomFS `.rgba` assets and the Switch-compliant `icon_256.jpg` from `assets/`.
 2. Compiles GLSL shaders (`quad.vert`, `quad.frag`) via `uam` and builds **`build-switch/switchlink.nro`**.
-3. Compiles and runs the **200-test automated host verification suite** (`tests/run_tests.sh`).
+3. Compiles and runs the **223-test automated host verification suite** (`tests/run_tests.sh`).
 4. Packages the portable Linux, Windows, and macOS installers into **`dist/`** with the freshly built `switchlink.nro` embedded inside.
 
 ---

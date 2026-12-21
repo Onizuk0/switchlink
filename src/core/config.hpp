@@ -63,7 +63,9 @@ struct StreamProfile {
     void clamp(bool is_docked);
 
     void set_resolution_manual(StreamResolution r, bool is_docked);
+    int max_fps() const { return resolution == StreamResolution::Res1440p ? 60 : 120; }
     void set_fps_manual(int f);
+    void cycle_fps(int direction);
     void set_bitrate_manual(int kbps, bool is_docked);
     void set_lanczos_manual(bool enable);
     void set_filter_manual(VideoFilter f);
@@ -131,6 +133,7 @@ struct AppConfig {
 
     static constexpr int kMinBitrateKbps = 2000;
     static constexpr int kMaxBitrateKbps = 50000;
+    static constexpr int kRecommendedMaxBitrateKbps = 35000;
     static constexpr int kLanguageCount = 8;
 
     AppConfig();
