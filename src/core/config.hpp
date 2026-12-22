@@ -55,6 +55,7 @@ struct StreamProfile {
     bool lanczos = true;
     VideoFilter filter = VideoFilter::Lanczos2;
     QualityPreset host_quality = QualityPreset::Balanced;
+    bool dynamic_resolution = true;
 
     int width() const;
     int height() const;

@@ -1,0 +1,1139 @@
+diff --git a/include/ihslib/audio.h b/include/ihslib/audio.h
+index 44e382b..10f6f95 100644
+--- a/include/ihslib/audio.h
++++ b/include/ihslib/audio.h
+@@ -76,4 +76,6 @@ typedef struct IHS_StreamMicrophoneCallbacks {
+     int (*start)(IHS_Session *session, const IHS_StreamAudioConfig *config, void *context);
+ 
+     void (*stop)(IHS_Session *session, void *context);
+-} IHS_StreamMicrophoneCallbacks;
+\ No newline at end of file
++} IHS_StreamMicrophoneCallbacks;
++
++uint32_t IHS_SessionAudioTakeMissingFrames(IHS_Session *session);
+\ No newline at end of file
+diff --git a/include/ihslib/session.h b/include/ihslib/session.h
+index fd024bf..ddc7737 100644
+--- a/include/ihslib/session.h
++++ b/include/ihslib/session.h
+@@ -25,6 +25,7 @@ typedef struct IHS_SessionConfig {
+     int32_t maxFps;
+     bool enableFec;
+     bool lowLatencyVideo;
++    bool lowLatencyAudio;
+     uint32_t autoBitrateLimitKbps; // Optional cap advertised only with host autodetection.
+ } IHS_SessionConfig;
+ 
+@@ -77,7 +78,24 @@ void IHS_SessionReportVideoFrameStage(IHS_Session *session, uint16_t frameId,
+                                       IHS_VideoFrameStage stage, uint32_t timestamp);
+ void IHS_SessionReportVideoFrameComplete(IHS_Session *session, uint16_t frameId,
+                                          IHS_VideoFrameResult result);
++typedef struct IHS_SessionNetworkHealth {
++    uint64_t videoRxBytes;
++    uint32_t videoRxPackets;
++    uint32_t videoMissingPackets;
++    uint32_t videoDiscardedSlots;
++    uint32_t audioMissingPackets;
++    uint32_t audioDiscardedSlots;
++    uint32_t keyframeRequests;
++    uint32_t hostTargetBitrateKbps;
++    float pingMs;
++} IHS_SessionNetworkHealth;
++
+ void IHS_SessionStatsSetFullReporting(IHS_Session *session, bool enabled);
++void IHS_SessionSetLowLatencyAudio(IHS_Session *session, bool enabled);
++void IHS_SessionSetLinkBandwidthCap(IHS_Session *session, uint32_t capKbps);
++bool IHS_SessionUpdateStreamingConfig(IHS_Session *session, uint32_t width, uint32_t height,
++                                      int32_t bitrateKbps, int32_t quality);
++bool IHS_SessionGetNetworkHealth(IHS_Session *session, IHS_SessionNetworkHealth *outHealth);
+ // Includes control and audio so a static desktop does not look like a lost link.
+ uint64_t IHS_SessionReceiveIdleMs(IHS_Session *session);
+ bool IHS_SessionPeerDisconnected(IHS_Session *session);
+diff --git a/src/crypto/impl_mbedtls.c b/src/crypto/impl_mbedtls.c
+index 3d9b0a6..afbf5b3 100644
+--- a/src/crypto/impl_mbedtls.c
++++ b/src/crypto/impl_mbedtls.c
+@@ -65,13 +65,17 @@ int IHS_CryptoSymmetricEncryptWithIV(const uint8_t *in, size_t inLen, const uint
+     size_t offset = 0;
+     int ret;
+     if (withIV) {
+-        uint8_t *ivEnc = malloc(ivLen);
++        uint8_t stackIv[IHS_CRYPTO_AES_BLOCK_SIZE];
++        uint8_t *ivEnc = ivLen <= sizeof(stackIv) ? stackIv : (uint8_t *) malloc(ivLen);
++        if (ivEnc == NULL) {
++            return -1;
++        }
+         if ((ret = CryptoAES_ECB(iv, key, keyLen, ivEnc, true)) != 0) {
+-            free(ivEnc);
++            if (ivEnc != stackIv) free(ivEnc);
+             return ret;
+         }
+         memcpy(out + offset, ivEnc, ivLen);
+-        free(ivEnc);
++        if (ivEnc != stackIv) free(ivEnc);
+         offset += ivLen;
+     }
+     size_t cipherLen = *outLen - offset;
+diff --git a/src/hid/sdl/include/ihslib/hid/sdl.h b/src/hid/sdl/include/ihslib/hid/sdl.h
+index 77ab489..161723e 100644
+--- a/src/hid/sdl/include/ihslib/hid/sdl.h
++++ b/src/hid/sdl/include/ihslib/hid/sdl.h
+@@ -36,6 +36,10 @@ bool IHS_HIDSDLResendInput(IHS_Session *session, SDL_JoystickID joystickId);
+ bool IHS_HIDSDLInjectSensor(IHS_Session *session, SDL_JoystickID joystickId,
+                             const float gyro[3], const float accel[3]);
+ 
++bool IHS_HIDSDLSensorEnabled(IHS_Session *session, SDL_JoystickID joystickId);
++
++bool IHS_HIDSDLFlushDevice(IHS_Session *session, SDL_JoystickID joystickId);
++
+ void IHS_HIDSDLTickSwitchRumble(IHS_Session *session);
+ void IHS_HIDSDLZeroRumble(void);
+ bool IHS_HIDSDLSetGuideButton(IHS_Session *session, SDL_JoystickID joystickId, bool pressed);
+diff --git a/src/hid/sdl/src/sdl_hid_event.c b/src/hid/sdl/src/sdl_hid_event.c
+index a82dfe0..2dc6296 100644
+--- a/src/hid/sdl/src/sdl_hid_event.c
++++ b/src/hid/sdl/src/sdl_hid_event.c
+@@ -160,6 +160,11 @@ static bool HandleSensorEvent(IHS_HIDManager *manager, const SDL_ControllerSenso
+         IHS_HIDDeviceUnlock(managed->device);
+         return false;
+     }
++    if (!device->sensorEnabled) {
++        bool cleared = IHS_HIDReportSDLClearSensors(&device->states.current);
++        IHS_HIDDeviceUnlock(managed->device);
++        return cleared;
++    }
+     bool changed = false;
+     if (event->sensor == SDL_SENSOR_ACCEL) {
+         changed = IHS_HIDReportSDLSetAccel(&device->states.current, event->data);
+@@ -190,6 +195,11 @@ bool IHS_HIDSDLInjectSensor(IHS_Session *session, SDL_JoystickID joystickId,
+         IHS_HIDDeviceUnlock(managed->device);
+         return false;
+     }
++    if (!device->sensorEnabled) {
++        bool cleared = IHS_HIDReportSDLClearSensors(&device->states.current);
++        IHS_HIDDeviceUnlock(managed->device);
++        return cleared;
++    }
+     bool changed = false;
+     if (gyro == NULL && accel == NULL) {
+         changed = IHS_HIDReportSDLClearSensors(&device->states.current);
+@@ -210,6 +220,42 @@ bool IHS_HIDSDLInjectSensor(IHS_Session *session, SDL_JoystickID joystickId,
+     return changed;
+ }
+ 
++bool IHS_HIDSDLSensorEnabled(IHS_Session *session, SDL_JoystickID joystickId) {
++    if (session == NULL || session->hidManager == NULL || joystickId < 0) {
++        return false;
++    }
++    IHS_HIDManagedDevice *managed = IHS_HIDManagerDeviceByJoystickID(session->hidManager, joystickId);
++    if (managed == NULL || !IHS_HIDDeviceIsSDL(managed->device)) {
++        return false;
++    }
++    IHS_HIDDeviceSDL *device = (IHS_HIDDeviceSDL *) managed->device;
++    IHS_HIDDeviceLock(managed->device);
++    bool enabled = !managed->closed && device->sensorEnabled;
++    IHS_HIDDeviceUnlock(managed->device);
++    return enabled;
++}
++
++bool IHS_HIDSDLFlushDevice(IHS_Session *session, SDL_JoystickID joystickId) {
++    if (session == NULL || session->hidManager == NULL || joystickId < 0 || !IHS_SessionInputEnabled(session)) {
++        return false;
++    }
++    IHS_HIDManagedDevice *managed = IHS_HIDManagerDeviceByJoystickID(session->hidManager, joystickId);
++    if (managed == NULL || !IHS_HIDDeviceIsSDL(managed->device)) {
++        return false;
++    }
++    IHS_HIDDeviceLock(managed->device);
++    int polled = 0;
++    if (!managed->closed && managed->device->cls->poll != NULL) {
++        polled = managed->device->cls->poll(managed->device);
++    }
++    IHS_HIDDeviceUnlock(managed->device);
++    if (polled > 0) {
++        IHS_SessionHIDSendReport(session);
++        return true;
++    }
++    return false;
++}
++
+ bool IHS_HIDSDLSetGuideButton(IHS_Session *session, SDL_JoystickID joystickId, bool pressed) {
+     if (session == NULL || session->hidManager == NULL) return false;
+     IHS_HIDManagedDevice *managed = IHS_HIDManagerDeviceByJoystickID(session->hidManager, joystickId);
+diff --git a/src/ihs_queue.c b/src/ihs_queue.c
+index a800c60..2a4378e 100644
+--- a/src/ihs_queue.c
++++ b/src/ihs_queue.c
+@@ -35,6 +35,7 @@ typedef struct QueueNode {
+ struct IHS_Queue {
+     size_t itemSize;
+     QueueNode *head;
++    QueueNode *tail;
+ };
+ 
+ static IHS_QueueItem *ItemFromNode(QueueNode *node);
+@@ -67,14 +68,13 @@ void IHS_QueueAppend(IHS_Queue *queue, IHS_QueueItem *item) {
+     assert(item != NULL);
+     QueueNode *node = NodeFromItem(item);
+     assert(node->next == NULL);
+-    QueueNode *cur = queue->head;
+-    if (cur == NULL) {
++    if (queue->tail == NULL) {
++        assert(queue->head == NULL);
+         queue->head = node;
++        queue->tail = node;
+     } else {
+-        while (cur->next != NULL) {
+-            cur = cur->next;
+-        }
+-        cur->next = node;
++        queue->tail->next = node;
++        queue->tail = node;
+     }
+ }
+ 
+@@ -86,6 +86,9 @@ IHS_QueueItem *IHS_QueuePoll(IHS_Queue *queue) {
+     }
+     QueueNode *next = head->next;
+     queue->head = next;
++    if (next == NULL) {
++        queue->tail = NULL;
++    }
+ 
+     head->next = NULL;
+     return ItemFromNode(head);
+@@ -104,6 +107,10 @@ IHS_QueueItem *IHS_QueuePollBy(IHS_Queue *queue, IHS_QueuePredicateFunction *pre
+             } else {
+                 queue->head = next;
+             }
++            if (next == NULL) {
++                queue->tail = prev;
++            }
++            cur->next = NULL;
+             return item;
+         }
+         prev = cur;
+@@ -128,6 +135,9 @@ size_t IHS_QueuePollEach(IHS_Queue *queue, IHS_QueuePredicateFunction *predicate
+             } else {
+                 queue->head = next;
+             }
++            if (next == NULL) {
++                queue->tail = prev;
++            }
+             destroy(item, destroyContext);
+             free(cur);
+         } else {
+diff --git a/src/ihs_timer.c b/src/ihs_timer.c
+index 0fe8db5..7a5af7b 100644
+--- a/src/ihs_timer.c
++++ b/src/ihs_timer.c
+@@ -53,7 +53,24 @@ static struct {
+     IHS_Queue *timers;
+     IHS_Mutex *lock;
+     IHS_Thread *thread;
+-} state = {NULL, NULL, NULL};
++    IHS_Mutex *wakeMutex;
++    IHS_Cond *wakeCond;
++    bool wakeSignaled;
++} state = {NULL, NULL, NULL, NULL, NULL, false};
++
++typedef struct TimerExecContext {
++    uint64_t *earliestNext;
++} TimerExecContext;
++
++static void TimerWakeSignal(void) {
++    if (state.wakeMutex == NULL || state.wakeCond == NULL) {
++        return;
++    }
++    IHS_MutexLock(state.wakeMutex);
++    state.wakeSignaled = true;
++    IHS_CondSignal(state.wakeCond);
++    IHS_MutexUnlock(state.wakeMutex);
++}
+ 
+ static void TimerThreadWorker();
+ 
+@@ -72,13 +89,16 @@ static void TimerDestroy(IHS_Timer *timer, void *context);
+  * Task functions
+  */
+ 
+-static bool TaskExecute(IHS_TimerTask *task, IHS_Timer *timer);
++static bool TaskExecute(IHS_TimerTask *task, void *context);
+ 
+ static void TaskDestroy(IHS_TimerTask *task, IHS_Timer *timer);
+ 
+ void IHS_TimerInit() {
+     state.lock = IHS_MutexCreate();
+     state.timers = IHS_QueueCreate(sizeof(IHS_Timer));
++    state.wakeMutex = IHS_MutexCreate();
++    state.wakeCond = IHS_CondCreate();
++    state.wakeSignaled = false;
+ }
+ 
+ void IHS_TimerQuit() {
+@@ -86,6 +106,14 @@ void IHS_TimerQuit() {
+     IHS_QueueDestroy(state.timers, (IHS_QueueConsumerFunction *) TimerDestroy, NULL);
+     IHS_MutexUnlock(state.lock);
+     IHS_MutexDestroy(state.lock);
++    if (state.wakeCond != NULL) {
++        IHS_CondDestroy(state.wakeCond);
++        state.wakeCond = NULL;
++    }
++    if (state.wakeMutex != NULL) {
++        IHS_MutexDestroy(state.wakeMutex);
++        state.wakeMutex = NULL;
++    }
+ }
+ 
+ IHS_Timer *IHS_TimerCreate() {
+@@ -111,6 +139,7 @@ void IHS_TimerDestroy(IHS_Timer *timer) {
+     // All timer are removed
+     if (IHS_QueueIsEmpty(state.timers)) {
+         IHS_MutexUnlock(state.lock);
++        TimerWakeSignal();
+         IHS_ThreadJoin(state.thread);
+ 
+         IHS_MutexLock(state.lock);
+@@ -135,6 +164,7 @@ IHS_TimerTask *IHS_TimerTaskStart(IHS_Timer *timer, IHS_TimerRunFunction *run, I
+     task->nextExecution = IHS_TimerNow() + timeout;
+     IHS_QueueAppend(timer->tasks, (IHS_QueueItem *) task);
+     IHS_MutexUnlock(timer->mutex);
++    TimerWakeSignal();
+     return task;
+ }
+ 
+@@ -201,11 +231,27 @@ static void TimerThreadWorker() {
+ #endif
+     size_t iterated;
+     do {
++        uint64_t earliestNext = UINT64_MAX;
+         IHS_MutexLock(state.lock);
+-        iterated = IHS_QueuePollEach(state.timers, (IHS_QueuePredicateFunction *) TimerExecute, NULL,
++        iterated = IHS_QueuePollEach(state.timers, (IHS_QueuePredicateFunction *) TimerExecute, &earliestNext,
+                                      (IHS_QueueConsumerFunction *) TimerDestroy, NULL);
+         IHS_MutexUnlock(state.lock);
+-        usleep(2000);
++        if (iterated == 0) {
++            break;
++        }
++        uint64_t now = IHS_TimerNow();
++        uint32_t waitMs = 8;
++        if (earliestNext <= now) {
++            waitMs = 1;
++        } else if (earliestNext - now < 8) {
++            waitMs = (uint32_t) (earliestNext - now);
++        }
++        IHS_MutexLock(state.wakeMutex);
++        if (!state.wakeSignaled) {
++            IHS_CondWaitTimeout(state.wakeCond, state.wakeMutex, waitMs);
++        }
++        state.wakeSignaled = false;
++        IHS_MutexUnlock(state.wakeMutex);
+     } while (iterated > 0);
+ }
+ 
+@@ -218,12 +264,14 @@ static bool ItemIdentical(IHS_QueueItem *item, void *context) {
+  */
+ 
+ static bool TimerExecute(IHS_Timer *timer, void *context) {
+-    (void) context;
+     if (timer->tasks == NULL) {
+         return true;
+     }
++    TimerExecContext execCtx = {
++            .earliestNext = (uint64_t *) context,
++    };
+     IHS_MutexLock(timer->mutex);
+-    IHS_QueuePollEach(timer->tasks, (IHS_QueuePredicateFunction *) TaskExecute, timer,
++    IHS_QueuePollEach(timer->tasks, (IHS_QueuePredicateFunction *) TaskExecute, &execCtx,
+                       (IHS_QueueConsumerFunction *) TaskDestroy, timer);
+     IHS_MutexUnlock(timer->mutex);
+     return false;
+@@ -242,12 +290,16 @@ static void TimerDestroy(IHS_Timer *timer, void *context) {
+  * Task functions
+  */
+ 
+-static bool TaskExecute(IHS_TimerTask *task, IHS_Timer *timer) {
+-    (void) timer;
++static bool TaskExecute(IHS_TimerTask *task, void *context) {
++    TimerExecContext *execCtx = (TimerExecContext *) context;
+     if (task->nextExecution == 0) {
+         return true;
+     }
+-    if (task->nextExecution > IHS_TimerNow()) {
++    uint64_t now = IHS_TimerNow();
++    if (task->nextExecution > now) {
++        if (execCtx != NULL && execCtx->earliestNext != NULL && task->nextExecution < *execCtx->earliestNext) {
++            *execCtx->earliestNext = task->nextExecution;
++        }
+         return false;
+     }
+     uint64_t timeout = task->run(task->runCount, task->context);
+@@ -256,6 +308,9 @@ static bool TaskExecute(IHS_TimerTask *task, IHS_Timer *timer) {
+         return true;
+     }
+     task->nextExecution = IHS_TimerNow() + timeout;
++    if (execCtx != NULL && execCtx->earliestNext != NULL && task->nextExecution < *execCtx->earliestNext) {
++        *execCtx->earliestNext = task->nextExecution;
++    }
+     return false;
+ }
+ 
+diff --git a/src/session/callbacks.c b/src/session/callbacks.c
+index b265ecd..4229cb5 100644
+--- a/src/session/callbacks.c
++++ b/src/session/callbacks.c
+@@ -111,7 +111,7 @@ void IHS_SessionStatsSetFullReporting(IHS_Session *session, bool enabled) {
+ 
+ uint16_t IHS_SessionLastVideoFrameId(IHS_Session *session) {
+     if (!session) return 0;
+-    return session->lastVideoFrameId;
++    return __atomic_load_n(&session->lastVideoFrameId, __ATOMIC_RELAXED);
+ }
+ void IHS_SessionReportVideoFrameStageNow(IHS_Session *session, uint16_t frameId, IHS_VideoFrameStage stage) {
+     if (session && session->frameStats)
+diff --git a/src/session/channels/ch_control_negotiation.c b/src/session/channels/ch_control_negotiation.c
+index 7b32554..ce463d3 100644
+--- a/src/session/channels/ch_control_negotiation.c
++++ b/src/session/channels/ch_control_negotiation.c
+@@ -103,8 +103,9 @@ static void OnNegotiationInit(IHS_SessionChannel *channel, const CNegotiationIni
+     const uint32_t height = ihsConf.maxHeight > 0 ? (uint32_t)ihsConf.maxHeight : 720;
+     session->state.enableFec = ihsConf.enableFec;
+     session->state.lowLatencyVideo = ihsConf.lowLatencyVideo;
++    __atomic_store_n(&session->state.lowLatencyAudio, ihsConf.lowLatencyAudio, __ATOMIC_RELAXED);
+     const int32_t bitrate = (ihsConf.maxBitrateKbps == -1 || ihsConf.maxBitrateKbps == 0) ? ihsConf.maxBitrateKbps : (ihsConf.maxBitrateKbps > 0 ? ihsConf.maxBitrateKbps : 15000);
+-    uint32_t capsBitrate = (bitrate > 0) ? (uint32_t)bitrate : 45000u;
++    uint32_t capsBitrate = (bitrate > 0) ? (uint32_t)bitrate : 35000u;
+     if (bitrate == k_EStreamBitrateAutodetect && ihsConf.autoBitrateLimitKbps > 0 &&
+         ihsConf.autoBitrateLimitKbps < capsBitrate) {
+         capsBitrate = ihsConf.autoBitrateLimitKbps;
+@@ -114,6 +115,15 @@ static void OnNegotiationInit(IHS_SessionChannel *channel, const CNegotiationIni
+                                              ? (EStreamQualityPreference)ihsConf.quality
+                                              : k_EStreamQualityBalanced;
+ 
++    session->state.enableHevc = ihsConf.enableHevc;
++    session->state.enableAudio = ihsConf.enableAudio;
++    session->state.negotiatedFps = fps;
++    session->state.maxLinkCapsKbps = capsBitrate;
++    session->state.currentConfigWidth = width;
++    session->state.currentConfigHeight = height;
++    session->state.currentConfigBitrateKbps = bitrate;
++    session->state.currentConfigQuality = (int32_t)quality;
++
+     IHS_SessionLog(session, IHS_LogLevelInfo, "Negotiation",
+                    "Requesting codec=%d (enableHevc=%d) %ux%u@%u bitrate=%d kbps cap=%u kbps quality=%d",
+                    (int)videoCodec, (int)ihsConf.enableHevc, width, height, fps, bitrate, capsBitrate, (int)quality);
+@@ -205,3 +215,61 @@ static void OnConnected(IHS_SessionChannel *channel) {
+         session->callbacks.session->connected(session, session->callbackContexts.session);
+     }
+ }
++
++bool IHS_SessionUpdateStreamingConfig(IHS_Session *session, uint32_t width, uint32_t height,
++                                      int32_t bitrateKbps, int32_t quality) {
++    if (session == NULL || session->networkTestMode ||
++        session->state.connectionState != IHS_SessionConnectionStateConnected) {
++        return false;
++    }
++    const uint32_t targetW = width > 0 ? width : session->state.currentConfigWidth;
++    const uint32_t targetH = height > 0 ? height : session->state.currentConfigHeight;
++    const EStreamQualityPreference targetQual =
++        (quality >= 1 && quality <= 3)
++            ? (EStreamQualityPreference)quality
++            : (EStreamQualityPreference)session->state.currentConfigQuality;
++
++    if (targetW == session->state.currentConfigWidth &&
++        targetH == session->state.currentConfigHeight &&
++        bitrateKbps == session->state.currentConfigBitrateKbps &&
++        (int32_t)targetQual == session->state.currentConfigQuality) {
++        return true;
++    }
++
++    CStreamingClientConfig clientConfig = CSTREAMING_CLIENT_CONFIG__INIT;
++    PROTOBUF_C_SET_VALUE(clientConfig, quality, targetQual);
++    PROTOBUF_C_SET_VALUE(clientConfig, desired_resolution_x, targetW);
++    PROTOBUF_C_SET_VALUE(clientConfig, desired_resolution_y, targetH);
++    PROTOBUF_C_SET_VALUE(clientConfig, desired_framerate_numerator,
++                         session->state.negotiatedFps > 0 ? session->state.negotiatedFps : 60u);
++    PROTOBUF_C_SET_VALUE(clientConfig, desired_framerate_denominator, 1);
++    PROTOBUF_C_SET_VALUE(clientConfig, desired_bitrate_kbps, bitrateKbps);
++    PROTOBUF_C_SET_VALUE(clientConfig, enable_hardware_decoding, true);
++    PROTOBUF_C_SET_VALUE(clientConfig, enable_performance_overlay, true);
++    PROTOBUF_C_SET_VALUE(clientConfig, enable_video_streaming, true);
++    PROTOBUF_C_SET_VALUE(clientConfig, enable_input_streaming, true);
++    PROTOBUF_C_SET_VALUE(clientConfig, enable_audio_streaming, session->state.enableAudio);
++    if (session->state.enableAudio) {
++        PROTOBUF_C_SET_VALUE(clientConfig, audio_channels, 2);
++    }
++    if (session->callbacks.microphone != NULL) {
++        PROTOBUF_C_SET_VALUE(clientConfig, enable_microphone_streaming, true);
++    }
++    PROTOBUF_C_SET_VALUE(clientConfig, enable_video_hevc, session->state.enableHevc);
++    PROTOBUF_C_SET_VALUE(clientConfig, enable_unreliable_fec, session->state.enableFec);
++    clientConfig.controller_overlay_hotkey = "auto";
++
++    CSetStreamingClientConfig msg = CSET_STREAMING_CLIENT_CONFIG__INIT;
++    msg.config = &clientConfig;
++
++    if (!IHS_SessionSendControlMessage(session, k_EStreamControlSetStreamingClientConfig,
++                                       (const ProtobufCMessage *)&msg)) {
++        return false;
++    }
++
++    session->state.currentConfigWidth = targetW;
++    session->state.currentConfigHeight = targetH;
++    session->state.currentConfigBitrateKbps = bitrateKbps;
++    session->state.currentConfigQuality = (int32_t)targetQual;
++    return true;
++}
+diff --git a/src/session/channels/ch_control_video.c b/src/session/channels/ch_control_video.c
+index f0d68ac..52840bd 100644
+--- a/src/session/channels/ch_control_video.c
++++ b/src/session/channels/ch_control_video.c
+@@ -113,6 +113,9 @@ void IHS_SessionChannelControlOnVideo(IHS_SessionChannel *channel, EStreamContro
+                 IHS_SessionLog(session, IHS_LogLevelWarn, "Video", "Malformed CSetTargetBitrateMsg");
+                 break;
+             }
++            if (message->bitrate > 0) {
++                __atomic_store_n(&session->hostTargetBitrateKbps, (uint32_t)message->bitrate, __ATOMIC_RELAXED);
++            }
+             const IHS_StreamVideoCallbacks *callbacks = session->callbacks.video;
+             if (callbacks && callbacks->setTargetBitrate) {
+                 callbacks->setTargetBitrate(session, message->bitrate, session->callbackContexts.video);
+diff --git a/src/session/channels/ch_data.c b/src/session/channels/ch_data.c
+index 9876bbd..001bef8 100644
+--- a/src/session/channels/ch_data.c
++++ b/src/session/channels/ch_data.c
+@@ -11,8 +11,21 @@
+ #include <switch.h>
+ #endif
+ 
+-// 100ms receive delay budget (6553 ticks in 1/65536s units, matching official StartAudio/VideoData)
+-#define DISCARD_DIFF (((IHS_SessionChannel *)channel)->session->state.lowLatencyVideo ? IHS_SESSION_PACKET_TIMESTAMP_FROM_MILLIS(50) : IHS_SESSION_PACKET_TIMESTAMP_FROM_MILLIS(100))
++// Separate receive delay budgets so a single lost audio packet never stalls playback for 100ms
++// and lost video slots trigger timely NACK/recovery instead of multi-frame head-of-line freezes.
++static inline int32_t ChannelDiscardDiff(const IHS_SessionChannelData *channel) {
++    if (channel->base.type == IHS_SessionChannelTypeDataAudio) {
++        const bool lowLat = __atomic_load_n(&channel->base.session->state.lowLatencyAudio, __ATOMIC_RELAXED);
++        return lowLat ? IHS_SESSION_PACKET_TIMESTAMP_FROM_MILLIS(24)
++                      : IHS_SESSION_PACKET_TIMESTAMP_FROM_MILLIS(36);
++    }
++    if (channel->base.type == IHS_SessionChannelTypeDataVideo) {
++        return channel->base.session->state.lowLatencyVideo
++                   ? IHS_SESSION_PACKET_TIMESTAMP_FROM_MILLIS(35)
++                   : IHS_SESSION_PACKET_TIMESTAMP_FROM_MILLIS(55);
++    }
++    return IHS_SESSION_PACKET_TIMESTAMP_FROM_MILLIS(55);
++}
+ 
+ static void DataThreadWorker(IHS_SessionChannelData *channel);
+ static void DataThreadInterrupt(IHS_SessionChannelData *channel);
+@@ -34,6 +47,11 @@ void IHS_SessionChannelDataInit(IHS_SessionChannel *channel, uint16_t windowCapa
+     dataCh->window = IHS_SessionPacketsWindowCreate(windowCapacity);
+     dataCh->interrupted = false;
+     dataCh->lastNackTimeMs = 0;
++    dataCh->inHole = false;
++    dataCh->rxBytes = 0;
++    dataCh->rxPackets = 0;
++    dataCh->missingHoles = 0;
++    dataCh->discardedSlots = 0;
+     IHS_FecDecoderInit(&dataCh->fec);
+     dataCh->fecHead = 0;
+     dataCh->fecCount = 0;
+@@ -63,6 +81,14 @@ void IHS_SessionChannelDataReceived(IHS_SessionChannel *channel, IHS_SessionPack
+     IHS_SessionChannelData *dataCh = (IHS_SessionChannelData *) channel;
+     assert(dataCh->window != NULL);
+     IHS_SessionPacketType type = packet->header.type;
++    const uint64_t wireBytes = packet->body.size + IHS_PACKET_HEADER_SIZE + (packet->header.hasCrc ? 4u : 0u);
++    __atomic_fetch_add(&dataCh->rxBytes, wireBytes, __ATOMIC_RELAXED);
++    __atomic_fetch_add(&dataCh->rxPackets, 1u, __ATOMIC_RELAXED);
++    if (channel->type == IHS_SessionChannelTypeDataVideo) {
++        __atomic_fetch_add(&channel->session->videoRxBytesTotal, wireBytes, __ATOMIC_RELAXED);
++        __atomic_fetch_add(&channel->session->videoRxPacketsTotal, 1u, __ATOMIC_RELAXED);
++    }
++
+     if (type == IHS_SessionPacketTypeUnreliableFEC) {
+         uint8_t *assembled = NULL;
+         size_t assembledLen = 0;
+@@ -94,16 +120,30 @@ void IHS_SessionChannelDataReceived(IHS_SessionChannel *channel, IHS_SessionPack
+     IHS_MediaFeedback feedback;
+ 
+     IHS_MutexLock(dataCh->windowLock);
++    const uint16_t sizeBefore = IHS_SessionPacketsWindowSize(dataCh->window);
++    const uint16_t nextSeqBefore = sizeBefore > 0
++                                       ? (uint16_t)(IHS_SessionPacketsWindowNextNeededPacketId(dataCh->window) + sizeBefore)
++                                       : packet->header.packetId;
+     if (!IHS_SessionPacketsWindowAdd(dataCh->window, packet)) {
+         availBefore = IHS_SessionPacketsWindowAvailable(dataCh->window);
+         IHS_SessionPacketsWindowReset(dataCh->window);
+         IHS_SessionPacketsWindowAdd(dataCh->window, packet);
++        dataCh->inHole = false;
+         didResync = true;
+-    } else if (IHS_SessionPacketsWindowMediaFeedback(dataCh->window, &feedback)) {
+-        uint64_t nowMs = IHS_TimerNow();
+-        if (dataCh->lastNackTimeMs == 0 || (nowMs - dataCh->lastNackTimeMs) >= 10) {
+-            dataCh->lastNackTimeMs = nowMs;
+-            sendNack = true;
++    } else {
++        const bool newlySkipped = (sizeBefore > 0 && (int16_t)(packet->header.packetId - nextSeqBefore) > 0);
++        if (newlySkipped || dataCh->inHole) {
++            const uint64_t nowMs = IHS_TimerNow();
++            const bool firstHoleDetection = (!dataCh->inHole && newlySkipped);
++            if (firstHoleDetection || dataCh->lastNackTimeMs == 0 || (nowMs - dataCh->lastNackTimeMs) >= 8) {
++                if (IHS_SessionPacketsWindowMediaFeedback(dataCh->window, &feedback)) {
++                    dataCh->inHole = true;
++                    dataCh->lastNackTimeMs = nowMs;
++                    sendNack = true;
++                } else {
++                    dataCh->inHole = false;
++                }
++            }
+         }
+     }
+     IHS_CondSignal(dataCh->windowCond);
+@@ -130,6 +170,19 @@ void IHS_SessionChannelDataReceived(IHS_SessionChannel *channel, IHS_SessionPack
+ }
+ 
+ void IHS_SessionChannelDataLost(IHS_SessionChannel *channel) {
++    if (channel->type == IHS_SessionChannelTypeDataVideo && !channel->session->networkTestMode) {
++        const uint64_t nowMs = IHS_TimerNow();
++        const uint64_t lastMs = __atomic_load_n(&channel->session->lastVideoDataLostMs, __ATOMIC_RELAXED);
++        const uint32_t retries = __atomic_load_n(&channel->session->keyframeRetryCount, __ATOMIC_RELAXED);
++        const uint32_t clampedRetries = retries > 3u ? 3u : retries;
++        const uint64_t minIntervalMs = 180ULL + (uint64_t)clampedRetries * 110ULL;
++        if (lastMs != 0 && nowMs >= lastMs && (nowMs - lastMs) < minIntervalMs) {
++            return;
++        }
++        __atomic_store_n(&channel->session->lastVideoDataLostMs, nowMs, __ATOMIC_RELAXED);
++        __atomic_fetch_add(&channel->session->videoKeyframeRequests, 1u, __ATOMIC_RELAXED);
++        __atomic_fetch_add(&channel->session->keyframeRetryCount, 1u, __ATOMIC_RELAXED);
++    }
+     CStreamDataLostMsg message = CSTREAM_DATA_LOST_MSG__INIT;
+     IHS_SessionPacket packet;
+     bool useCrc = channel->session->state.crcRequired;
+@@ -195,12 +248,23 @@ static void DataThreadWorker(IHS_SessionChannelData *channel) {
+             if ((hasFrame = IHS_SessionPacketsWindowPoll(channel->window, &frame))) {
+                 break;
+             }
+-            uint16_t discarded = IHS_SessionPacketsWindowDiscard(channel->window, DISCARD_DIFF);
++            uint16_t missingHoles = 0;
++            uint16_t discarded = IHS_SessionPacketsWindowDiscardEx(channel->window, ChannelDiscardDiff(channel), &missingHoles);
+             if (discarded > 0) {
+                 discardedAccum += discarded;
++                __atomic_fetch_add(&channel->discardedSlots, discarded, __ATOMIC_RELAXED);
++                __atomic_fetch_add(&channel->missingHoles, missingHoles, __ATOMIC_RELAXED);
+                 lastRem = IHS_SessionPacketsWindowSize(channel->window);
++                if (lastRem == 0) {
++                    channel->inHole = false;
++                }
+                 if (channel->base.type == IHS_SessionChannelTypeDataVideo) {
++                    __atomic_fetch_add(&channel->base.session->videoWindowDiscards, discarded, __ATOMIC_RELAXED);
++                    __atomic_fetch_add(&channel->base.session->videoMissingPacketsTotal, missingHoles, __ATOMIC_RELAXED);
+                     videoDiscarded = true;
++                } else if (channel->base.type == IHS_SessionChannelTypeDataAudio) {
++                    __atomic_fetch_add(&channel->base.session->audioWindowDiscards, discarded, __ATOMIC_RELAXED);
++                    __atomic_fetch_add(&channel->base.session->audioMissingPacketsTotal, missingHoles, __ATOMIC_RELAXED);
+                 }
+                 if ((hasFrame = IHS_SessionPacketsWindowPoll(channel->window, &frame))) {
+                     break;
+diff --git a/src/session/channels/ch_data.h b/src/session/channels/ch_data.h
+index 4685d0b..5178666 100644
+--- a/src/session/channels/ch_data.h
++++ b/src/session/channels/ch_data.h
+@@ -58,6 +58,11 @@ typedef struct IHS_SessionChannelData {
+ 
+     uint32_t lastPacketTimestamp;
+     uint64_t lastNackTimeMs;
++    bool inHole;
++    uint64_t rxBytes;
++    uint32_t rxPackets;
++    uint32_t missingHoles;
++    uint32_t discardedSlots;
+     IHS_FecDecoder fec;
+     IHS_FecReadyFrame fecReady[IHS_FEC_READY_CAP];
+     unsigned fecHead;
+diff --git a/src/session/channels/ch_data_audio.c b/src/session/channels/ch_data_audio.c
+index 892898d..ac8cc6a 100644
+--- a/src/session/channels/ch_data_audio.c
++++ b/src/session/channels/ch_data_audio.c
+@@ -34,6 +34,8 @@
+ typedef struct ChannelAudio {
+     IHS_SessionChannelData base;
+     IHS_StreamAudioConfig config;
++    bool hasLastSeq;
++    uint16_t lastSeq;
+ } ChannelAudio;
+ 
+ static void ChannelAudioInit(IHS_SessionChannel *channel, const void *config);
+@@ -89,15 +91,34 @@ static void ChannelAudioDeinit(IHS_SessionChannel *channel) {
+ static bool DataStart(struct IHS_SessionChannel *channel) {
+     ChannelAudio *audioCh = (ChannelAudio *) channel;
+     IHS_Session *session = channel->session;
++    audioCh->hasLastSeq = false;
++    audioCh->lastSeq = 0;
++    __atomic_store_n(&session->audioMissingFrames, 0u, __ATOMIC_RELAXED);
+     const IHS_StreamAudioCallbacks *callbacks = session->callbacks.audio;
+     if (!callbacks || !callbacks->start) return true;
+     return callbacks->start(session, &audioCh->config, session->callbackContexts.audio) == 0;
+ }
+ 
+ static void DataReceived(IHS_SessionChannel *channel, const IHS_SessionDataFrameHeader *header, IHS_Buffer *body) {
++    ChannelAudio *audioCh = (ChannelAudio *) channel;
+     IHS_Session *session = channel->session;
+     const IHS_StreamAudioCallbacks *callbacks = session->callbacks.audio;
+     if (!callbacks || !callbacks->submit) return;
++    uint32_t missing = 0;
++    if (header != NULL) {
++        if (audioCh->hasLastSeq) {
++            uint16_t delta = (uint16_t) (header->id - audioCh->lastSeq);
++            if (delta == 0 || delta > 0x8000u) {
++                return;
++            }
++            if (delta > 1u) {
++                missing = (uint32_t) (delta - 1u);
++            }
++        }
++        audioCh->lastSeq = header->id;
++        audioCh->hasLastSeq = true;
++    }
++    __atomic_store_n(&session->audioMissingFrames, missing, __ATOMIC_RELAXED);
+     callbacks->submit(session, body, session->callbackContexts.audio);
+ }
+ 
+diff --git a/src/session/channels/video/ch_data_video.c b/src/session/channels/video/ch_data_video.c
+index 5067c9f..1687bbb 100644
+--- a/src/session/channels/video/ch_data_video.c
++++ b/src/session/channels/video/ch_data_video.c
+@@ -52,6 +52,9 @@ typedef struct IHS_SessionChannelVideo {
+         uint16_t frameCounter;
+         uint64_t waitingKeyFrame;
+         uint64_t lastStatsTime;
++        uint64_t prevStatsRxBytes;
++        uint32_t prevStatsRxPackets;
++        uint32_t prevStatsMissingHoles;
+         bool frameStarted;
+         bool frameFinished;
+     } states;
+@@ -209,13 +212,15 @@ static void DataReceived(IHS_SessionChannel *channel, const IHS_SessionDataFrame
+ 
+     IHS_MutexLock(videoCh->stateMutex);
+ 
+-    if (vhead.flags & VideoFrameFlagKeyFrame) {
++    if ((vhead.flags & VideoFrameFlagKeyFrame) &&
++        (videoCh->states.waitingKeyFrame == 0 || vhead.subFrameStart == 0)) {
+         bool wasWaiting = videoCh->states.waitingKeyFrame > 0;
+         if (vhead.subFrameStart == 0 || wasWaiting) {
+             DiscardPending(videoCh);
+         }
+         videoCh->states.waitingKeyFrame = 0;
+         videoCh->states.expectedSequence = vhead.sequence;
++        __atomic_store_n(&channel->session->keyframeRetryCount, 0u, __ATOMIC_RELAXED);
+         if (wasWaiting) {
+             IHS_SessionLog(channel->session, IHS_LogLevelInfo, "Video",
+                            "Recovered keyframe (seq=%u, flags=0x%02x, sub=%u..%u)",
+@@ -225,9 +230,10 @@ static void DataReceived(IHS_SessionChannel *channel, const IHS_SessionDataFrame
+         }
+     }
+     if (videoCh->states.waitingKeyFrame > 0) {
+-        // Wait for 200ms after requesting keyframe. Then request again.
+         uint64_t now = IHS_TimerNow();
+-        if (now - videoCh->states.waitingKeyFrame >= 200) {
++        const uint32_t retries = __atomic_load_n(&channel->session->keyframeRetryCount, __ATOMIC_RELAXED);
++        const uint64_t waitBudgetMs = 220ULL + (uint64_t)(retries > 3u ? 3u : retries) * 110ULL;
++        if (now - videoCh->states.waitingKeyFrame >= waitBudgetMs) {
+             IHS_SessionLog(channel->session, IHS_LogLevelWarn, "Video", "Keyframe wait timeout, re-request keyframe");
+             IHS_SessionChannelDataLost(channel);
+             videoCh->states.waitingKeyFrame = IHS_TimerNow();
+@@ -273,7 +279,10 @@ static void DataReceived(IHS_SessionChannel *channel, const IHS_SessionDataFrame
+     if (AssembleFrame(channel)) {
+         // Report the completed frame's ID, which can differ from the fragment
+         // that unblocked assembly. The receive sample starts at assembly.
+-        channel->session->lastVideoFrameId = videoCh->states.lastFrameId;
++        __atomic_store_n(&channel->session->lastVideoFrameId, videoCh->states.lastFrameId, __ATOMIC_RELAXED);
++        if (videoCh->frame.flags & IHS_StreamVideoFrameKeyFrame) {
++            __atomic_store_n(&channel->session->keyframeRetryCount, 0u, __ATOMIC_RELAXED);
++        }
+         IHS_SessionReportVideoFrameStageNow(channel->session,
+                                            videoCh->states.lastFrameId, IHS_VideoFrameStageReceive);
+         IHS_StreamVideoSubmitResult result = SubmitFrame(channel, &videoCh->frame.buffer, videoCh->frame.flags);
+@@ -485,34 +494,89 @@ static uint64_t ReportVideoStats(int runCount, void *data) {
+     IHS_SessionLog(channel->session, IHS_LogLevelVerbose, "Video", "%.2f FPS", fps);
+     videoCh->states.frameCounter = 0;
+     videoCh->states.lastStatsTime = now;
++
++    const uint64_t curRxBytes = __atomic_load_n(&videoCh->base.rxBytes, __ATOMIC_RELAXED);
++    const uint32_t curRxPkts = __atomic_load_n(&videoCh->base.rxPackets, __ATOMIC_RELAXED);
++    const uint32_t curMissing = __atomic_load_n(&videoCh->base.missingHoles, __ATOMIC_RELAXED);
++    const uint64_t deltaBytes = curRxBytes >= videoCh->states.prevStatsRxBytes
++                                    ? (curRxBytes - videoCh->states.prevStatsRxBytes) : 0;
++    const uint32_t deltaPkts = curRxPkts - videoCh->states.prevStatsRxPackets;
++    const uint32_t deltaMissing = curMissing - videoCh->states.prevStatsMissingHoles;
++    videoCh->states.prevStatsRxBytes = curRxBytes;
++    videoCh->states.prevStatsRxPackets = curRxPkts;
++    videoCh->states.prevStatsMissingHoles = curMissing;
+     IHS_MutexUnlock(videoCh->stateMutex);
+ 
+-    /* Drain the per-frame stats aggregator into the accumulator and ship one
+-     * CFrameStatsListMsg over the stats channel. Matches Steam's
+-     * CStreamClient::SendFrameEvents (0x001fb4f0) — 1 Hz, video only, packet
+-     * suppressed when nothing was folded. */
+     if (session->frameStats == NULL) {
+         return 1000;
+     }
+     uint16_t latest = 0;
+     size_t folded = IHS_FrameStatsAggregatorDrain(session->frameStats, &latest);
+-    if (folded == 0) {
++    if (folded == 0 && deltaPkts == 0 && deltaMissing == 0) {
+         return 1000;
+     }
++    if (folded == 0) {
++        latest = __atomic_load_n(&session->lastVideoFrameId, __ATOMIC_RELAXED);
++    }
+     IHS_SessionChannel *stats = IHS_SessionChannelFor(session, IHS_SessionChannelIdStats);
+     if (stats == NULL) {
+         return 1000;
+     }
+ 
++    const float clientKbps = elapsedMs > 0 ? (float) ((double) deltaBytes * 8.0 / (double) elapsedMs) : 0.0f;
++    const uint32_t hostTarget = __atomic_load_n(&session->hostTargetBitrateKbps, __ATOMIC_RELAXED);
++    const float serverKbps = hostTarget > 0 ? (float) hostTarget : clientKbps;
++    const uint32_t expectedPkts = deltaPkts + deltaMissing;
++    float lossPct = expectedPkts > 0 ? ((float) deltaMissing * 100.0f / (float) expectedPkts) : 0.0f;
++    if (lossPct < 0.0f) lossPct = 0.0f;
++    if (lossPct > 100.0f) lossPct = 100.0f;
++
++    const uint32_t pingUs = __atomic_load_n(&session->pingEwmaUs, __ATOMIC_RELAXED);
++    const float pingMs = pingUs > 0 ? ((float) pingUs / 1000.0f) : 2.5f;
++
++    uint32_t capKbps = __atomic_load_n(&session->adaptiveLinkCapKbps, __ATOMIC_RELAXED);
++    if (capKbps == 0) {
++        capKbps = session->state.maxLinkCapsKbps > 0 ? session->state.maxLinkCapsKbps : 30000u;
++    }
++    float linkBwKbps = (float) capKbps;
++    if (lossPct > 2.0f && clientKbps > 2000.0f) {
++        const float cappedLoss = lossPct > 35.0f ? 35.0f : lossPct;
++        const float observed = clientKbps * (1.0f - cappedLoss * 0.01f);
++        if (observed < linkBwKbps) {
++            linkBwKbps = observed > 3500.0f ? observed : 3500.0f;
++        }
++    }
++
+     CFrameStatsListMsg message = CFRAME_STATS_LIST_MSG__INIT;
+     message.data_type = k_EStreamingVideoData;
+     message.latest_frame_id = latest;
+ 
+-    /* Pull the accumulator snapshot under the aggregator's lock by walking it
+-     * directly; the drain already populated it. Build the repeated
+-     * accumulated_stats field with one row per non-empty slot. */
+     IHS_MutexLock(session->frameStats->lock);
+     IHS_FrameStatsAccumulator *accum = &session->frameStats->accumulator;
++    if (accum->slots[k_EFrameStatFPS].count == 0) {
++        accum->slots[k_EFrameStatFPS].count = 1;
++        accum->slots[k_EFrameStatFPS].sum = fps;
++    }
++    if (accum->slots[k_EFrameStatPingTimeMS].count == 0) {
++        accum->slots[k_EFrameStatPingTimeMS].count = 1;
++        accum->slots[k_EFrameStatPingTimeMS].sum = pingMs;
++    }
++    if (accum->slots[k_EFrameStatServerBitrateKbitPerSec].count == 0) {
++        accum->slots[k_EFrameStatServerBitrateKbitPerSec].count = 1;
++        accum->slots[k_EFrameStatServerBitrateKbitPerSec].sum = serverKbps;
++    }
++    if (accum->slots[k_EFrameStatClientBitrateKbitPerSec].count == 0) {
++        accum->slots[k_EFrameStatClientBitrateKbitPerSec].count = 1;
++        accum->slots[k_EFrameStatClientBitrateKbitPerSec].sum = clientKbps;
++    }
++    if (accum->slots[k_EFrameStatLinkBandwidthKbitPerSec].count == 0) {
++        accum->slots[k_EFrameStatLinkBandwidthKbitPerSec].count = 1;
++        accum->slots[k_EFrameStatLinkBandwidthKbitPerSec].sum = linkBwKbps;
++    }
++    if (accum->slots[k_EFrameStatPacketLossPercentage].count == 0) {
++        accum->slots[k_EFrameStatPacketLossPercentage].count = 1;
++        accum->slots[k_EFrameStatPacketLossPercentage].sum = lossPct;
++    }
+     CFrameStatAccumulatedValue accumRows[IHS_FRAME_STATS_ACCUM_SLOTS];
+     CFrameStatAccumulatedValue *accumPtrs[IHS_FRAME_STATS_ACCUM_SLOTS];
+     size_t rowCount = 0;
+diff --git a/src/session/frame_crypto.c b/src/session/frame_crypto.c
+index b8b8cd5..4c63686 100644
+--- a/src/session/frame_crypto.c
++++ b/src/session/frame_crypto.c
+@@ -36,8 +36,12 @@ int IHS_SessionFrameEncrypt(IHS_Session *session, const uint8_t *in, size_t inLe
+                             uint64_t sequence) {
+     int ret;
+ 
++    uint8_t stackBuf[512];
+     size_t plainLen = sizeof(uint64_t) + inLen;
+-    uint8_t *plain = malloc(plainLen);
++    uint8_t *plain = plainLen <= sizeof(stackBuf) ? stackBuf : (uint8_t *) malloc(plainLen);
++    if (plain == NULL) {
++        return -1;
++    }
+     IHS_WriteUInt64LE(plain, sequence);
+     memcpy(&plain[sizeof(uint64_t)], in, inLen);
+ 
+@@ -59,7 +63,9 @@ int IHS_SessionFrameEncrypt(IHS_Session *session, const uint8_t *in, size_t inLe
+     }
+     *outLen = ivLen + encLen;
+     exit:
+-    free(plain);
++    if (plain != stackBuf) {
++        free(plain);
++    }
+     return ret;
+ }
+ 
+diff --git a/src/session/retransmission.c b/src/session/retransmission.c
+index 3a04173..58fc529 100644
+--- a/src/session/retransmission.c
++++ b/src/session/retransmission.c
+@@ -1,8 +1,10 @@
+ #include "retransmission.h"
+ #include "session_pri.h"
+ 
+-#define RETRANSMISSION_INTERVAL 10
+-#define RETRANSMISSION_ATTEMPTS 20
++#define RETRANSMISSION_BASE_INTERVAL 22
++#define RETRANSMISSION_STEP_INTERVAL 12
++#define RETRANSMISSION_MAX_INTERVAL  120
++#define RETRANSMISSION_ATTEMPTS 15
+ 
+ typedef struct IHS_QueueItem {
+     IHS_SessionPacket packet;
+@@ -86,9 +88,14 @@ bool IHS_RetransmissionQueue(IHS_SessionRetransmission *retransmission, IHS_Sess
+     IHS_BufferTransferOwnership(&packet->body, &pending->packet.body);
+     IHS_MutexUnlock(retransmission->lock);
+ 
++    uint64_t delayMs = RETRANSMISSION_BASE_INTERVAL +
++                       (uint64_t)(pending->packet.header.retransmitCount - 1u) * RETRANSMISSION_STEP_INTERVAL;
++    if (delayMs > RETRANSMISSION_MAX_INTERVAL) {
++        delayMs = RETRANSMISSION_MAX_INTERVAL;
++    }
+     IHS_TimerTask *task = IHS_TimerTaskStart(retransmission->session->timers,
+                                              RetransmissionTimerRun, RetransmissionTimerEnd,
+-                                             RETRANSMISSION_INTERVAL, pending);
++                                             delayMs, pending);
+ 
+     IHS_MutexLock(retransmission->lock);
+     if (task == NULL || pending->expired || retransmission->queue == NULL) {
+diff --git a/src/session/session.c b/src/session/session.c
+index c42eb96..a98d48d 100644
+--- a/src/session/session.c
++++ b/src/session/session.c
+@@ -31,6 +31,7 @@
+ #include "base.h"
+ #include "packet.h"
+ #include "crypto.h"
++#include "endianness.h"
+ 
+ #include "session_pri.h"
+ #include "frame_stats.h"
+@@ -44,6 +45,10 @@
+ 
+ #include "hid/manager.h"
+ 
++#ifdef __SWITCH__
++#include <switch.h>
++#endif
++
+ typedef struct IHS_QueueItem {
+     IHS_SessionPacket packet;
+     bool retransmit;
+@@ -232,6 +237,36 @@ const IHS_SessionInfo *IHS_SessionGetInfo(const IHS_Session *session) {
+     return &session->info;
+ }
+ 
++void IHS_SessionSetLowLatencyAudio(IHS_Session *session, bool enabled) {
++    if (!session) return;
++    __atomic_store_n(&session->state.lowLatencyAudio, enabled, __ATOMIC_RELAXED);
++}
++
++void IHS_SessionSetLinkBandwidthCap(IHS_Session *session, uint32_t capKbps) {
++    if (!session) return;
++    __atomic_store_n(&session->adaptiveLinkCapKbps, capKbps, __ATOMIC_RELAXED);
++}
++
++bool IHS_SessionGetNetworkHealth(IHS_Session *session, IHS_SessionNetworkHealth *outHealth) {
++    if (!session || !outHealth) return false;
++    outHealth->videoRxBytes = __atomic_load_n(&session->videoRxBytesTotal, __ATOMIC_RELAXED);
++    outHealth->videoRxPackets = __atomic_load_n(&session->videoRxPacketsTotal, __ATOMIC_RELAXED);
++    outHealth->videoMissingPackets = __atomic_load_n(&session->videoMissingPacketsTotal, __ATOMIC_RELAXED);
++    outHealth->videoDiscardedSlots = __atomic_load_n(&session->videoWindowDiscards, __ATOMIC_RELAXED);
++    outHealth->audioMissingPackets = __atomic_load_n(&session->audioMissingPacketsTotal, __ATOMIC_RELAXED);
++    outHealth->audioDiscardedSlots = __atomic_load_n(&session->audioWindowDiscards, __ATOMIC_RELAXED);
++    outHealth->keyframeRequests = __atomic_load_n(&session->videoKeyframeRequests, __ATOMIC_RELAXED);
++    outHealth->hostTargetBitrateKbps = __atomic_load_n(&session->hostTargetBitrateKbps, __ATOMIC_RELAXED);
++    const uint32_t pingUs = __atomic_load_n(&session->pingEwmaUs, __ATOMIC_RELAXED);
++    outHealth->pingMs = pingUs > 0 ? ((float)pingUs / 1000.0f) : 0.0f;
++    return true;
++}
++
++uint32_t IHS_SessionAudioTakeMissingFrames(IHS_Session *session) {
++    if (!session) return 0;
++    return __atomic_exchange_n(&session->audioMissingFrames, 0u, __ATOMIC_RELAXED);
++}
++
+ static void SessionRecvCallback(IHS_Base *base, const IHS_SocketAddress *address, IHS_Buffer *data) {
+     (void) address;
+     IHS_Session *session = (IHS_Session *) base;
+@@ -264,6 +299,18 @@ static void SessionRecvCallback(IHS_Base *base, const IHS_SocketAddress *address
+     IHS_SessionChannelId channelId = packet.header.channelId;
+     IHS_SessionPacketType packetType = packet.header.type;
+     if (packetType == IHS_SessionPacketTypeACK || packetType == IHS_SessionPacketTypeNACK) {
++        if (packetType == IHS_SessionPacketTypeACK && packet.header.retransmitCount == 0 && packet.body.size >= 4) {
++            uint32_t echoedTs = 0;
++            IHS_ReadUInt32LE(IHS_BufferPointer(&packet.body), &echoedTs);
++            const uint32_t nowTs = IHS_SessionPacketTimestamp();
++            const int32_t deltaTicks = (int32_t)(nowTs - echoedTs);
++            if (deltaTicks >= 0 && deltaTicks < (int32_t)(65536 * 2)) {
++                const uint32_t rttUs = (uint32_t)(((uint64_t)(uint32_t)deltaTicks * 1000000ULL) / 65536ULL);
++                const uint32_t prevUs = __atomic_load_n(&session->pingEwmaUs, __ATOMIC_RELAXED);
++                const uint32_t nextUs = prevUs == 0 ? rttUs : (uint32_t)((prevUs * 7ULL + rttUs) / 8ULL);
++                __atomic_store_n(&session->pingEwmaUs, nextUs, __ATOMIC_RELAXED);
++            }
++        }
+         // Stop retransmission task
+         IHS_SessionCancelRetransmission(session, channelId, packet.header.packetId, packet.header.fragmentId);
+     }
+@@ -390,6 +437,9 @@ static void SessionFinalized(IHS_Base *base, void *context) {
+ }
+ 
+ static void SessionSendWorker(void *context) {
++#ifdef __SWITCH__
++    svcSetThreadCoreMask(CUR_THREAD_HANDLE, 2, 0x7);
++#endif
+     IHS_Session *session = (IHS_Session *) context;
+     while (!session->base.interrupted) {
+         IHS_MutexLock(session->sendQueueMutex);
+diff --git a/src/session/session_pri.h b/src/session/session_pri.h
+index 29be47f..bd38fc8 100644
+--- a/src/session/session_pri.h
++++ b/src/session/session_pri.h
+@@ -75,6 +75,15 @@ typedef struct IHS_SessionState {
+     bool streamingVideo;
+     bool enableFec;
+     bool lowLatencyVideo;
++    bool lowLatencyAudio;
++    bool enableHevc;
++    bool enableAudio;
++    uint32_t negotiatedFps;
++    uint32_t maxLinkCapsKbps;
++    uint32_t currentConfigWidth;
++    uint32_t currentConfigHeight;
++    int32_t currentConfigBitrateKbps;
++    int32_t currentConfigQuality;
+ } IHS_SessionState;
+ 
+ struct IHS_FrameStatsAggregator;
+@@ -109,6 +118,19 @@ struct IHS_Session {
+     uint64_t networkTestWindowBytes;
+     uint16_t networkTestLastFrameId;
+     uint16_t lastVideoFrameId;
++    uint32_t audioMissingFrames;
++    uint32_t pingEwmaUs;
++    uint32_t hostTargetBitrateKbps;
++    uint32_t adaptiveLinkCapKbps;
++    uint64_t lastVideoDataLostMs;
++    uint32_t videoKeyframeRequests;
++    uint32_t keyframeRetryCount;
++    uint64_t videoRxBytesTotal;
++    uint32_t videoRxPacketsTotal;
++    uint32_t videoMissingPacketsTotal;
++    uint32_t videoWindowDiscards;
++    uint32_t audioMissingPacketsTotal;
++    uint32_t audioWindowDiscards;
+     struct {
+         const IHS_StreamSessionCallbacks *session;
+         const IHS_StreamAudioCallbacks *audio;
+diff --git a/src/session/window.c b/src/session/window.c
+index ca3e38c..13c3667 100644
+--- a/src/session/window.c
++++ b/src/session/window.c
+@@ -32,11 +32,7 @@ static inline void FrameItemRecycle(WindowItem *item);
+ static bool FrameHeadIsPollable(const IHS_SessionPacketsWindow *window, uint16_t size);
+ 
+ static inline int AdvancePos(int pos, int count, uint16_t capacity) {
+-    pos += count;
+-    if (pos > (int)capacity) {
+-        pos %= (int)capacity;
+-    }
+-    return pos;
++    return 1 + ((pos + count - 1) % (int)capacity);
+ }
+ 
+ IHS_SessionPacketsWindow *IHS_SessionPacketsWindowCreate(uint16_t capacity) {
+@@ -177,10 +173,27 @@ bool IHS_SessionPacketsWindowPoll(IHS_SessionPacketsWindow *window, IHS_SessionF
+ }
+ 
+ uint16_t IHS_SessionPacketsWindowDiscard(IHS_SessionPacketsWindow *window, uint32_t diff) {
++    return IHS_SessionPacketsWindowDiscardEx(window, diff, NULL);
++}
++
++uint16_t IHS_SessionPacketsWindowDiscardEx(IHS_SessionPacketsWindow *window, uint32_t diff, uint16_t *outMissingHoles) {
++    if (outMissingHoles != NULL) {
++        *outMissingHoles = 0;
++    }
+     uint16_t size = IHS_SessionPacketsWindowSize(window);
+     if (!size) return 0;
+     if (diff == 0) {
++        uint16_t missing = 0;
++        for (uint16_t i = 0; i < size; ++i) {
++            const WindowItem *it = &window->data[(window->head.pos + i) % window->capacity];
++            if (!FrameItemIsUsed(it)) {
++                missing++;
++            }
++        }
+         IHS_SessionPacketsWindowReset(window);
++        if (outMissingHoles != NULL) {
++            *outMissingHoles = missing;
++        }
+         return size;
+     }
+     const uint64_t nowMs = IHS_TimerNow();
+@@ -190,6 +203,7 @@ uint16_t IHS_SessionPacketsWindowDiscard(IHS_SessionPacketsWindow *window, uint3
+     }
+     const uint32_t newestStamp = (window->tail.pos >= 0) ? window->data[window->tail.pos].senderTimestamp : 0;
+     uint16_t discarded = 0;
++    uint16_t missing = 0;
+ 
+     while (discarded < size) {
+         uint16_t remaining = (uint16_t)(size - discarded);
+@@ -226,6 +240,9 @@ uint16_t IHS_SessionPacketsWindowDiscard(IHS_SessionPacketsWindow *window, uint3
+         int span = (FrameItemIsUsed(item) && FrameItemIsHead(item) && item->header.fragmentId > 0)
+                    ? (1 + item->header.fragmentId)
+                    : 1;
++        if (!FrameItemIsUsed(item)) {
++            missing++;
++        }
+         FrameItemRecycle(item);
+         window->head.pos = AdvancePos(window->head.pos, 1, window->capacity);
+         discarded++;
+@@ -235,11 +252,17 @@ uint16_t IHS_SessionPacketsWindowDiscard(IHS_SessionPacketsWindow *window, uint3
+             if (FrameItemIsUsed(sub) && FrameItemIsHead(sub)) {
+                 break;
+             }
++            if (!FrameItemIsUsed(sub)) {
++                missing++;
++            }
+             FrameItemRecycle(sub);
+             window->head.pos = AdvancePos(window->head.pos, 1, window->capacity);
+             discarded++;
+         }
+     }
++    if (outMissingHoles != NULL) {
++        *outMissingHoles = missing;
++    }
+     return discarded;
+ }
+ 
+diff --git a/src/session/window.h b/src/session/window.h
+index 5e9d4e6..2b741eb 100644
+--- a/src/session/window.h
++++ b/src/session/window.h
+@@ -27,6 +27,7 @@ bool IHS_SessionPacketsWindowAdd(IHS_SessionPacketsWindow *window, IHS_SessionPa
+ bool IHS_SessionPacketsWindowPoll(IHS_SessionPacketsWindow *window, IHS_SessionFrame *frame);
+ 
+ uint16_t IHS_SessionPacketsWindowDiscard(IHS_SessionPacketsWindow *window, uint32_t diff);
++uint16_t IHS_SessionPacketsWindowDiscardEx(IHS_SessionPacketsWindow *window, uint32_t diff, uint16_t *outMissingHoles);
+ 
+ void IHS_SessionPacketsWindowReleaseFrame(IHS_SessionFrame *frame);
+ 

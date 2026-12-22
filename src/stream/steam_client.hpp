@@ -4,6 +4,8 @@
 #include "core/i18n.hpp"
 #include "core/logger.hpp"
 #include "core/telemetry.hpp"
+#include "stream/audio_pacer.hpp"
+#include "stream/stream_governor.hpp"
 #include "video/video_decoder.hpp"
 #include "video/decode_queue_policy.hpp"
 
@@ -74,6 +76,7 @@ private:
     bool start_connect_attempt(uint64_t game_id);
     void stop_transport();
     void tick_reconnect();
+    void tick_stream_governor();
     bool load_or_create_identity();
     bool save_identity(IHS_Client* client);
     std::string generate_pin() const;
@@ -157,6 +160,12 @@ private:
     int audio_channels_ = 2;
     int audio_freq_ = 48000;
     bool audio_is_raw_ = false;
+    int last_opus_samples_ = 480;
+    AudioPacer audio_pacer_;
+    std::atomic<uint32_t> last_audio_queued_ms_{0};
+    std::atomic<int32_t> last_audio_resample_ppm_{0};
+    std::atomic<uint64_t> audio_plc_frames_{0};
+    std::atomic<uint64_t> audio_underruns_{0};
 
     std::mutex state_mutex_;
     std::vector<std::function<bool(AppConfig&)>> config_updates_;
@@ -207,11 +216,18 @@ private:
     DecodedFrameNV12 latest_frame_;
     bool has_new_frame_ = false;
     bool hid_input_dirty_ = false;
+    std::chrono::steady_clock::time_point last_hid_flush_{};
     std::atomic<bool> hid_resync_requested_{false};
     unsigned hid_resync_attempts_ = 0;
     std::chrono::steady_clock::time_point next_hid_resync_{};
     bool touch_mouse_down_ = false;
     uint64_t touch_primary_finger_ = 0;
+    float touch_last_sent_x_ = 0.0f;
+    float touch_last_sent_y_ = 0.0f;
+    bool touch_pending_motion_ = false;
+    float touch_pending_x_ = 0.0f;
+    float touch_pending_y_ = 0.0f;
+    std::chrono::steady_clock::time_point touch_last_send_time_{};
     std::unordered_map<uint64_t, std::pair<float, float>> active_touches_;
     bool video_started_ = false;
     std::chrono::steady_clock::time_point session_connected_at_{};
@@ -229,6 +245,18 @@ private:
     uint64_t last_core2_net_ticks_ = 0;
 
     uint64_t pending_game_id_ = 0;
+    uint64_t active_game_id_ = 0;
+    StreamGovernor governor_;
+    IHS_SessionNetworkHealth prev_net_health_{};
+    uint64_t prev_gov_drops_ = 0;
+    uint64_t prev_gov_aud_underruns_ = 0;
+    std::chrono::steady_clock::time_point next_governor_tick_{};
+    std::chrono::steady_clock::time_point last_governor_tick_{};
+    std::chrono::steady_clock::time_point next_health_log_{};
+    IHS_SessionNetworkHealth prev_log_health_{};
+    uint64_t prev_log_aud_plc_ = 0;
+    uint64_t prev_log_aud_underruns_ = 0;
+    uint32_t quiet_health_intervals_ = 0;
     std::atomic<bool> net_test_mode_{false};
     std::atomic<bool> host_disconnected_{false};
     std::atomic<bool> session_lost_{false};

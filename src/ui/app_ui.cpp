@@ -548,12 +548,12 @@ void AppUI::begin_connect_to_host(const std::string& ip, uint64_t game_id, bool 
 
 int AppUI::current_tab_row_count() const {
     switch (settings_tab_) {
-        case SettingsTab::Handheld: return 6;
-        case SettingsTab::Docked:   return 6;
+        case SettingsTab::Handheld: return 7;
+        case SettingsTab::Docked:   return 7;
         case SettingsTab::Network:  return 6;
         case SettingsTab::App:      return 11;
     }
-    return 6;
+    return 7;
 }
 
 void AppUI::switch_settings_tab(int delta) {
@@ -1306,6 +1306,10 @@ void AppUI::adjust_setting(int row, int dir) {
                 prof.set_filter_manual(static_cast<VideoFilter>(f));
                 break;
             }
+            case 6: {
+                prof.dynamic_resolution = !prof.dynamic_resolution;
+                break;
+            }
             default: break;
         }
     } else if (settings_tab_ == SettingsTab::Network) {
@@ -2030,12 +2034,13 @@ void AppUI::render_settings() {
         const char* fps_ico = prof.fps > 60 ? "flash" : (prof.fps == 60 ? "60fps" : "30fps");
         const char* br_ico  = (prof.bitrate_kbps <= 0) ? "auto" : "network-check";
         rows = {
-            {i18n_.tr("row_preset"),     preset_display_name(prof.preset),     "icons", "display-settings", "desc_preset"},
-            {i18n_.tr("row_resolution"), res_str,                              "icons", res_ico,            "desc_resolution"},
-            {i18n_.tr("row_fps"),        std::to_string(prof.fps) + " FPS",    "icons", fps_ico,            "desc_fps"},
-            {i18n_.tr("row_bitrate"),    bitrate_display_name(prof.bitrate_kbps), "icons", br_ico,          "desc_bitrate"},
-            {i18n_.tr("row_quality"),    quality_display_name(prof.host_quality), "icons", "stars",         "desc_quality"},
-            {i18n_.tr("row_filter"),     filter_display_name(prof.filter),     "icons", "panorama",         "desc_filter"}
+            {i18n_.tr("row_preset"),      preset_display_name(prof.preset),        "icons", "display-settings", "desc_preset"},
+            {i18n_.tr("row_resolution"),  res_str,                                 "icons", res_ico,            "desc_resolution"},
+            {i18n_.tr("row_fps"),         std::to_string(prof.fps) + " FPS",       "icons", fps_ico,            "desc_fps"},
+            {i18n_.tr("row_bitrate"),     bitrate_display_name(prof.bitrate_kbps), "icons", br_ico,             "desc_bitrate"},
+            {i18n_.tr("row_quality"),     quality_display_name(prof.host_quality), "icons", "stars",            "desc_quality"},
+            {i18n_.tr("row_filter"),      filter_display_name(prof.filter),        "icons", "panorama",         "desc_filter"},
+            {i18n_.tr("row_dynamic_res"), prof.dynamic_resolution ? i18n_.tr("val_on") : i18n_.tr("val_off"), "icons", "auto", "desc_dynamic_res"}
         };
     } else if (settings_tab_ == SettingsTab::Network) {
         const char* codec_ico = (config_.codec == CodecPreference::Auto) ? "auto" : "hevc";

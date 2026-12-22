@@ -86,7 +86,7 @@ void Logger::log(LogLevel level, const std::string& message) {
 
     stream_ << "[" << format_time(now) << "] " << prefix << message << "\n";
     const bool check_size = ++writes_since_size_check_ >= 200;
-    if (level != LogLevel::Info || check_size) stream_.flush();
+    if (level == LogLevel::Error || check_size) stream_.flush();
     if (check_size) {
         writes_since_size_check_ = 0;
         trim_if_too_large_locked();

@@ -470,11 +470,13 @@ bool AppConfig::save(const std::string& path) const {
         << "handheld_fps=" << handheld.fps << "\n"
         << "handheld_bitrate_kbps=" << handheld.bitrate_kbps << "\n"
         << "handheld_lanczos=" << (handheld.lanczos ? "1" : "0") << "\n"
+        << "handheld_dynamic_res=" << (handheld.dynamic_resolution ? "1" : "0") << "\n"
         << "docked_preset=" << preset_to_string(docked.preset) << "\n"
         << "docked_res=" << resolution_to_string(docked.resolution) << "\n"
         << "docked_fps=" << docked.fps << "\n"
         << "docked_bitrate_kbps=" << docked.bitrate_kbps << "\n"
-        << "docked_lanczos=" << (docked.lanczos ? "1" : "0") << "\n";
+        << "docked_lanczos=" << (docked.lanczos ? "1" : "0") << "\n"
+        << "docked_dynamic_res=" << (docked.dynamic_resolution ? "1" : "0") << "\n";
 
     std::ostringstream hosts_oss;
     for (size_t i = 0; i < saved_hosts.size(); ++i) {
@@ -501,7 +503,8 @@ bool AppConfig::save(const std::string& path) const {
         out << "game_profile=" << profile.game_id;
         write_game_mode(out, profile.handheld);
         write_game_mode(out, profile.docked);
-        out << '\n';
+        out << ' ' << (profile.handheld.dynamic_resolution ? 1 : 0)
+            << ' ' << (profile.docked.dynamic_resolution ? 1 : 0) << '\n';
     }
     out.flush();
     const bool ok = out.good();
@@ -584,6 +587,11 @@ bool AppConfig::load(const std::string& path) {
             std::istringstream entry(val);
             if ((entry >> profile.game_id) && read_game_mode(entry, false, profile.handheld) &&
                 read_game_mode(entry, true, profile.docked)) {
+                int hh_dyn = 1, dk_dyn = 1;
+                if (entry >> hh_dyn >> dk_dyn) {
+                    profile.handheld.dynamic_resolution = (hh_dyn != 0);
+                    profile.docked.dynamic_resolution = (dk_dyn != 0);
+                }
                 save_game_profile(profile);
             }
         } else if (key == "ui_sound_volume") {
@@ -619,6 +627,8 @@ bool AppConfig::load(const std::string& path) {
             try { handheld.bitrate_kbps = std::stoi(val); } catch (...) {}
         } else if (key == "handheld_lanczos") {
             handheld.lanczos = (val == "1" || val == "true" || val == "yes");
+        } else if (key == "handheld_dynamic_res") {
+            handheld.dynamic_resolution = (val == "1" || val == "true" || val == "yes");
         } else if (key == "docked_preset") {
             saw_new_profile_keys = true;
             docked.preset = preset_from_string(val);
@@ -631,6 +641,8 @@ bool AppConfig::load(const std::string& path) {
             try { docked.bitrate_kbps = std::stoi(val); } catch (...) {}
         } else if (key == "docked_lanczos") {
             docked.lanczos = (val == "1" || val == "true" || val == "yes");
+        } else if (key == "docked_dynamic_res") {
+            docked.dynamic_resolution = (val == "1" || val == "true" || val == "yes");
         } else if (key == "saved_hosts") {
             saved_hosts.clear();
             std::stringstream ss(val);

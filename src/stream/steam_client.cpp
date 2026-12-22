@@ -60,6 +60,9 @@ struct SwitchSixAxisRuntime {
     int active_index = -1;
     u64 last_sampling_number = 0;
     bool logged_first = false;
+    bool has_last_sent = false;
+    bool resting_zeroed = false;
+    float last_accel[3]{};
 };
 
 SwitchSixAxisRuntime g_sixaxis;
@@ -74,8 +77,14 @@ void stop_switch_sixaxis() {
 }
 
 bool poll_switch_sixaxis(IHS_Session* session, SDL_JoystickID instance_id, Logger& logger) {
-    if (!session || instance_id < 0) {
-        stop_switch_sixaxis();
+    if (!session || instance_id < 0 || !IHS_HIDSDLSensorEnabled(session, instance_id)) {
+        if (g_sixaxis.started) {
+            stop_switch_sixaxis();
+            if (session && instance_id >= 0) {
+                IHS_HIDSDLInjectSensor(session, instance_id, nullptr, nullptr);
+            }
+            logger.info("Switch 6-axis IMU sensor stopped (disabled by Steam host)");
+        }
         return false;
     }
 
@@ -180,6 +189,29 @@ bool poll_switch_sixaxis(IHS_Session* session, SDL_JoystickID instance_id, Logge
         -st.acceleration.z * kStandardGravity,
          st.acceleration.y * kStandardGravity
     };
+
+    constexpr float kGyroRestThreshold = 0.006f; // ~0.34 deg/s stationary deadband
+    constexpr float kAccelRestDelta = 0.08f;     // m/s^2 stationary deadband
+    const bool gyro_quiet = std::fabs(gyro[0]) < kGyroRestThreshold &&
+                            std::fabs(gyro[1]) < kGyroRestThreshold &&
+                            std::fabs(gyro[2]) < kGyroRestThreshold;
+    const bool accel_quiet = g_sixaxis.has_last_sent &&
+                             std::fabs(accel[0] - g_sixaxis.last_accel[0]) < kAccelRestDelta &&
+                             std::fabs(accel[1] - g_sixaxis.last_accel[1]) < kAccelRestDelta &&
+                             std::fabs(accel[2] - g_sixaxis.last_accel[2]) < kAccelRestDelta;
+    if (gyro_quiet && accel_quiet) {
+        if (g_sixaxis.resting_zeroed) {
+            return false;
+        }
+        const float zero_gyro[3] = {0.0f, 0.0f, 0.0f};
+        g_sixaxis.resting_zeroed = true;
+        return IHS_HIDSDLInjectSensor(session, instance_id, zero_gyro, g_sixaxis.last_accel);
+    }
+    g_sixaxis.has_last_sent = true;
+    g_sixaxis.resting_zeroed = false;
+    g_sixaxis.last_accel[0] = accel[0];
+    g_sixaxis.last_accel[1] = accel[1];
+    g_sixaxis.last_accel[2] = accel[2];
 
     if (IHS_HIDSDLInjectSensor(session, instance_id, gyro, accel)) {
         if (!g_sixaxis.logged_first) {
@@ -356,14 +388,7 @@ void SteamClient::decode_worker_loop() {
                     std::lock_guard<std::mutex> qlock(decode_mutex_);
                     q_depth = static_cast<uint32_t>(packet_queue_.size());
                 }
-                {
-                    std::lock_guard<std::mutex> lock(audio_mutex_);
-                    if (audio_dev_ != 0 && audio_freq_ > 0 && audio_channels_ > 0) {
-                        const uint32_t queued_bytes = SDL_GetQueuedAudioSize(audio_dev_);
-                        const uint32_t bytes_per_sec = static_cast<uint32_t>(audio_freq_ * audio_channels_ * 2);
-                        aud_ms = (queued_bytes * 1000u) / bytes_per_sec;
-                    }
-                }
+                aud_ms = last_audio_queued_ms_.load(std::memory_order_relaxed);
                 u64 total_mem = 0, used_mem = 0;
                 svcGetInfo(&total_mem, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
                 svcGetInfo(&used_mem, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
@@ -457,11 +482,14 @@ void SteamClient::close_audio() {
         opus_decoder_ = nullptr;
     }
     audio_is_raw_ = false;
+    last_audio_queued_ms_.store(0, std::memory_order_relaxed);
+    last_audio_resample_ppm_.store(0, std::memory_order_relaxed);
 }
 
 bool SteamClient::init_ihs_client(uint64_t game_id) {
     stop_transport();
 
+    active_game_id_ = game_id;
     requested_profile_ = config_.active_profile();
     if (const auto* profile = config_.find_game_profile(game_id)) {
         requested_profile_ = AppConfig::is_docked_now() ? profile->docked : profile->handheld;
@@ -782,10 +810,13 @@ void SteamClient::stop_transport() {
     stream_pin_needed_.store(false);
     guide_pulse_phase_ = 0;
     hid_input_dirty_ = false;
+    last_hid_flush_ = {};
     hid_resync_requested_.store(false);
     hid_resync_attempts_ = 0;
     next_hid_resync_ = {};
     touch_mouse_down_ = false;
+    touch_pending_motion_ = false;
+    touch_last_send_time_ = {};
     active_touches_.clear();
     apply_config_updates();
     session_lost_.store(false);
@@ -880,7 +911,11 @@ void SteamClient::tick_reconnect() {
 
 void SteamClient::tick() {
     apply_config_updates();
-    low_latency_audio_.store(config_.low_latency_audio);
+    const bool low_lat_aud = config_.low_latency_audio;
+    low_latency_audio_.store(low_lat_aud, std::memory_order_relaxed);
+    if (session_) {
+        IHS_SessionSetLowLatencyAudio(session_, low_lat_aud);
+    }
     if (net_test_stop_requested_.exchange(false)) {
         net_test_mode_.store(false);
         stop();
@@ -917,6 +952,17 @@ void SteamClient::tick() {
             }
             IHS_HIDSDLTickSwitchRumble(session_);
             poll_fast_input();
+            if (touch_mouse_down_ && touch_pending_motion_ && !net_test_mode_.load()) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now - touch_last_send_time_ >= std::chrono::milliseconds(16)) {
+                    touch_pending_motion_ = false;
+                    touch_last_sent_x_ = touch_pending_x_;
+                    touch_last_sent_y_ = touch_pending_y_;
+                    touch_last_send_time_ = now;
+                    IHS_SessionSendMousePosition(session_, touch_pending_x_, touch_pending_y_);
+                }
+            }
+            tick_stream_governor();
             bool capture_timed_out = false;
             {
                 std::lock_guard<std::mutex> lock(state_mutex_);
@@ -1144,9 +1190,14 @@ void SteamClient::poll_fast_input() {
     if (poll_switch_sixaxis(session_, id, logger_)) {
         hid_input_dirty_ = true;
     }
-    if (hid_input_dirty_) {
-        hid_input_dirty_ = false;
-        IHS_SessionHIDSendReport(session_);
+    if (hid_input_dirty_ && id >= 0) {
+        const auto now = std::chrono::steady_clock::now();
+        if (last_hid_flush_ == std::chrono::steady_clock::time_point{} ||
+            now - last_hid_flush_ >= std::chrono::milliseconds(8)) {
+            hid_input_dirty_ = false;
+            last_hid_flush_ = now;
+            IHS_HIDSDLFlushDevice(session_, id);
+        }
     }
 }
 
@@ -1179,16 +1230,15 @@ void SteamClient::on_focus_lost() {
             if (jid >= 0) IHS_HIDSDLSetGuideButton(session_, jid, false);
         }
         IHS_HIDResetSDLGameControllers(session_);
-        for (const auto& [fid, pos] : active_touches_) {
-            IHS_SessionSendTouchUp(session_, fid, pos.first, pos.second);
-        }
         active_touches_.clear();
+        touch_pending_motion_ = false;
         if (touch_mouse_down_) {
             IHS_SessionSendMouseUp(session_, IHS_MOUSE_BUTTON_LEFT);
             touch_mouse_down_ = false;
         }
     } else {
         active_touches_.clear();
+        touch_pending_motion_ = false;
         touch_mouse_down_ = false;
     }
 }
@@ -1197,28 +1247,57 @@ void SteamClient::send_touch_event(int kind, uint64_t finger_id, float x, float 
     if (!session_ || net_test_mode_.load() || !config_.touch_input_enabled) return;
     x = std::clamp(x, 0.0f, 1.0f);
     y = std::clamp(y, 0.0f, 1.0f);
+    const auto now = std::chrono::steady_clock::now();
     if (kind == 0) {
         active_touches_[finger_id] = {x, y};
-        IHS_SessionSendTouchDown(session_, finger_id, x, y);
         if (!touch_mouse_down_) {
             touch_mouse_down_ = true;
             touch_primary_finger_ = finger_id;
+            touch_last_sent_x_ = x;
+            touch_last_sent_y_ = y;
+            touch_pending_motion_ = false;
+            touch_last_send_time_ = now;
             IHS_SessionSendMousePosition(session_, x, y);
             IHS_SessionSendMouseDown(session_, IHS_MOUSE_BUTTON_LEFT);
         }
     } else if (kind == 1) {
         active_touches_[finger_id] = {x, y};
-        IHS_SessionSendTouchMotion(session_, finger_id, x, y);
         if (touch_mouse_down_ && finger_id == touch_primary_finger_) {
-            IHS_SessionSendMousePosition(session_, x, y);
+            constexpr float kDeadbandX = 1.2f / 1280.0f;
+            constexpr float kDeadbandY = 1.2f / 720.0f;
+            if (std::fabs(x - touch_last_sent_x_) < kDeadbandX &&
+                std::fabs(y - touch_last_sent_y_) < kDeadbandY) {
+                return;
+            }
+            if (touch_last_send_time_ == std::chrono::steady_clock::time_point{} ||
+                now - touch_last_send_time_ >= std::chrono::milliseconds(16)) {
+                touch_pending_motion_ = false;
+                touch_last_sent_x_ = x;
+                touch_last_sent_y_ = y;
+                touch_last_send_time_ = now;
+                IHS_SessionSendMousePosition(session_, x, y);
+            } else {
+                touch_pending_motion_ = true;
+                touch_pending_x_ = x;
+                touch_pending_y_ = y;
+            }
         }
     } else {
         active_touches_.erase(finger_id);
-        IHS_SessionSendTouchUp(session_, finger_id, x, y);
         if (touch_mouse_down_ && finger_id == touch_primary_finger_) {
-            IHS_SessionSendMousePosition(session_, x, y);
+            constexpr float kFlushEpsX = 0.75f / 1280.0f;
+            constexpr float kFlushEpsY = 0.75f / 720.0f;
+            const float final_x = touch_pending_motion_ ? touch_pending_x_ : x;
+            const float final_y = touch_pending_motion_ ? touch_pending_y_ : y;
+            if (touch_pending_motion_ ||
+                std::fabs(final_x - touch_last_sent_x_) >= kFlushEpsX ||
+                std::fabs(final_y - touch_last_sent_y_) >= kFlushEpsY) {
+                IHS_SessionSendMousePosition(session_, final_x, final_y);
+            }
             IHS_SessionSendMouseUp(session_, IHS_MOUSE_BUTTON_LEFT);
             touch_mouse_down_ = false;
+            touch_pending_motion_ = false;
+            touch_last_send_time_ = now;
         }
     }
 }
@@ -1589,12 +1668,40 @@ void SteamClient::on_session_configuring(IHS_Session* /*session*/, IHS_SessionCo
     config->quality = static_cast<int32_t>(prof.host_quality);
     config->enableFec = self->requested_fec_;
     config->lowLatencyVideo = self->requested_low_latency_video_;
+    config->lowLatencyAudio = self->low_latency_audio_.load(std::memory_order_relaxed);
     const bool docked = AppConfig::is_docked_now();
-    if (config->maxBitrateKbps == -1) {
+    uint32_t auto_cap_kbps = docked ? 35000u : 28000u;
+    {
         std::lock_guard<std::mutex> lock(self->state_mutex_);
-        if (self->session_host_ip_ == self->tested_host_ip_ && docked == self->network_test_docked_ &&
-            std::chrono::steady_clock::now() - self->network_test_completed_ < std::chrono::minutes(10)) {
-            config->autoBitrateLimitKbps = self->tested_bitrate_limit_kbps_;
+        if (self->tested_bitrate_limit_kbps_ > 0 &&
+            self->session_host_ip_ == self->tested_host_ip_ &&
+            docked == self->network_test_docked_) {
+            auto_cap_kbps = self->tested_bitrate_limit_kbps_;
+        }
+        if (config->maxBitrateKbps == -1) {
+            config->autoBitrateLimitKbps = auto_cap_kbps;
+        }
+        if (!self->net_test_mode_.load()) {
+            const auto now_tp = std::chrono::steady_clock::now();
+            const uint64_t now_ms = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(now_tp.time_since_epoch()).count());
+            self->governor_.reset(static_cast<uint32_t>(config->maxWidth),
+                                  static_cast<uint32_t>(config->maxHeight),
+                                  config->maxBitrateKbps,
+                                  auto_cap_kbps,
+                                  config->quality,
+                                  prof.dynamic_resolution,
+                                  now_ms);
+            self->prev_net_health_ = {};
+            self->prev_log_health_ = {};
+            self->prev_gov_drops_ = 0;
+            self->prev_gov_aud_underruns_ = 0;
+            self->prev_log_aud_plc_ = 0;
+            self->prev_log_aud_underruns_ = 0;
+            self->quiet_health_intervals_ = 0;
+            self->last_governor_tick_ = now_tp;
+            self->next_governor_tick_ = now_tp + std::chrono::milliseconds(500);
+            self->next_health_log_ = now_tp + std::chrono::seconds(5);
         }
     }
 
@@ -1603,8 +1710,156 @@ void SteamClient::on_session_configuring(IHS_Session* /*session*/, IHS_SessionCo
                        "): enableHevc=" + std::string(config->enableHevc ? "true" : "false") +
                        " bitrate=" + std::to_string(config->maxBitrateKbps) +
                        " autoCapKbps=" + std::to_string(config->autoBitrateLimitKbps) +
+                       " dynRes=" + std::string(prof.dynamic_resolution ? "true" : "false") +
                        " res=" + std::to_string(config->maxWidth) + "x" + std::to_string(config->maxHeight) +
                        "@" + std::to_string(config->maxFps));
+}
+
+void SteamClient::tick_stream_governor() {
+    if (!session_ || !session_had_video_.load() || session_lost_.load() || net_test_mode_.load()) {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    bool dyn_enabled = config_.active_profile().dynamic_resolution;
+    if (const auto* gp = config_.find_game_profile(active_game_id_)) {
+        dyn_enabled = AppConfig::is_docked_now() ? gp->docked.dynamic_resolution : gp->handheld.dynamic_resolution;
+    }
+
+    const uint64_t now_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count());
+
+    StreamGovernorDecision toggle_dec{};
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        toggle_dec = governor_.set_dynamic_resolution(dyn_enabled, now_ms);
+    }
+    if (toggle_dec.config_changed) {
+        IHS_SessionUpdateStreamingConfig(session_, toggle_dec.width, toggle_dec.height,
+                                         toggle_dec.desired_bitrate_kbps, toggle_dec.desired_quality);
+        logger_.info("StreamGovernor restored target resolution to " +
+                     std::to_string(toggle_dec.width) + "x" + std::to_string(toggle_dec.height) +
+                     " (Dynamic Resolution disabled)");
+    }
+
+    if (now < next_governor_tick_) {
+        return;
+    }
+
+    IHS_SessionNetworkHealth cur{};
+    if (!IHS_SessionGetNetworkHealth(session_, &cur)) {
+        return;
+    }
+
+    const uint64_t cur_drops = total_frames_dropped_.load(std::memory_order_relaxed);
+    const uint64_t cur_aud_und = audio_underruns_.load(std::memory_order_relaxed);
+    const uint64_t cur_aud_plc = audio_plc_frames_.load(std::memory_order_relaxed);
+
+    StreamGovernorDecision dec{};
+    uint32_t cur_cap = 0;
+    uint32_t ceiling_cap = 0;
+    uint32_t cur_w = 0;
+    uint32_t cur_h = 0;
+    bool emit_health_log = false;
+    uint64_t log_rx_kbps = 0;
+    uint32_t log_vpkts = 0, log_vmiss = 0, log_vdisc = 0;
+    uint32_t log_amiss = 0, log_adisc = 0, log_kf = 0;
+    uint64_t log_plc = 0, log_und = 0;
+
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        const uint64_t dt_ms = static_cast<uint64_t>(std::max<int64_t>(
+            100, std::chrono::duration_cast<std::chrono::milliseconds>(now - last_governor_tick_).count()));
+        last_governor_tick_ = now;
+        next_governor_tick_ = now + std::chrono::milliseconds(500);
+
+        const uint64_t d_bytes = cur.videoRxBytes >= prev_net_health_.videoRxBytes
+                                     ? (cur.videoRxBytes - prev_net_health_.videoRxBytes) : 0;
+        StreamGovernorSample sample{};
+        sample.now_ms = now_ms;
+        sample.dt_ms = dt_ms;
+        sample.rx_bitrate_kbps = static_cast<uint32_t>((static_cast<double>(d_bytes) * 8.0) / static_cast<double>(dt_ms));
+        sample.video_rx_packets = cur.videoRxPackets - prev_net_health_.videoRxPackets;
+        sample.video_missing_packets = cur.videoMissingPackets - prev_net_health_.videoMissingPackets;
+        sample.video_discarded_slots = cur.videoDiscardedSlots - prev_net_health_.videoDiscardedSlots;
+        sample.audio_missing_packets = cur.audioMissingPackets - prev_net_health_.audioMissingPackets;
+        sample.audio_discarded_slots = cur.audioDiscardedSlots - prev_net_health_.audioDiscardedSlots;
+        sample.audio_underruns_delta = static_cast<uint32_t>(cur_aud_und - prev_gov_aud_underruns_);
+        sample.keyframe_requests_delta = cur.keyframeRequests - prev_net_health_.keyframeRequests;
+        sample.decode_drops_delta = static_cast<uint32_t>(cur_drops - prev_gov_drops_);
+        sample.ping_ms = cur.pingMs;
+
+        prev_net_health_ = cur;
+        prev_gov_drops_ = cur_drops;
+        prev_gov_aud_underruns_ = cur_aud_und;
+
+        dec = governor_.evaluate(sample);
+        cur_cap = governor_.current_cap_kbps();
+        ceiling_cap = governor_.ceiling_kbps();
+        cur_w = governor_.current_width();
+        cur_h = governor_.current_height();
+
+        if (now >= next_health_log_) {
+            next_health_log_ = now + std::chrono::seconds(5);
+            const uint64_t l_bytes = cur.videoRxBytes >= prev_log_health_.videoRxBytes
+                                         ? (cur.videoRxBytes - prev_log_health_.videoRxBytes) : 0;
+            log_rx_kbps = (l_bytes * 8ULL) / 5000ULL;
+            log_vpkts = cur.videoRxPackets - prev_log_health_.videoRxPackets;
+            log_vmiss = cur.videoMissingPackets - prev_log_health_.videoMissingPackets;
+            log_vdisc = cur.videoDiscardedSlots - prev_log_health_.videoDiscardedSlots;
+            log_amiss = cur.audioMissingPackets - prev_log_health_.audioMissingPackets;
+            log_adisc = cur.audioDiscardedSlots - prev_log_health_.audioDiscardedSlots;
+            log_kf = cur.keyframeRequests - prev_log_health_.keyframeRequests;
+            log_plc = cur_aud_plc - prev_log_aud_plc_;
+            log_und = cur_aud_und - prev_log_aud_underruns_;
+
+            prev_log_health_ = cur;
+            prev_log_aud_plc_ = cur_aud_plc;
+            prev_log_aud_underruns_ = cur_aud_und;
+
+            const bool noteworthy = (log_vmiss > 0 || log_vdisc > 0 || log_amiss > 0 ||
+                                     log_adisc > 0 || log_kf > 0 || log_plc > 0 ||
+                                     log_und > 0 || cur_cap < ceiling_cap);
+            if (noteworthy || ++quiet_health_intervals_ >= 6u) {
+                quiet_health_intervals_ = 0;
+                emit_health_log = true;
+            }
+        }
+    }
+
+    if (dec.cap_changed) {
+        IHS_SessionSetLinkBandwidthCap(session_, dec.effective_cap_kbps);
+    }
+    if (dec.config_changed) {
+        IHS_SessionUpdateStreamingConfig(session_, dec.width, dec.height,
+                                         dec.desired_bitrate_kbps, dec.desired_quality);
+        char loss_buf[24];
+        std::snprintf(loss_buf, sizeof(loss_buf), "%.2f", static_cast<double>(dec.loss_pct));
+        char ping_buf[24];
+        std::snprintf(ping_buf, sizeof(ping_buf), "%.1f", static_cast<double>(cur.pingMs));
+        logger_.info("StreamGovernor adapted: target=" + std::to_string(dec.width) + "x" +
+                     std::to_string(dec.height) + " cap=" + std::to_string(dec.effective_cap_kbps) +
+                     "kbps desiredBr=" + std::to_string(dec.desired_bitrate_kbps) +
+                     " qual=" + std::to_string(dec.desired_quality) +
+                     " loss=" + loss_buf + "% ping=" + ping_buf + "ms");
+    }
+
+    if (emit_health_log) {
+        const uint32_t tot_vp = log_vpkts + log_vmiss;
+        const double v_loss = tot_vp > 0 ? (100.0 * static_cast<double>(log_vmiss) / static_cast<double>(tot_vp)) : 0.0;
+        char summary[256];
+        std::snprintf(summary, sizeof(summary),
+                      "StreamHealth: rx=%llukbps cap=%u/%ukbps res=%ux%u loss=%.2f%%(miss=%u,disc=%u) "
+                      "kf=%u ping=%.1fms aud=%ums(miss=%u,plc=%llu,und=%llu,ppm=%d)",
+                      static_cast<unsigned long long>(log_rx_kbps),
+                      cur_cap, ceiling_cap, cur_w, cur_h, v_loss, log_vmiss, log_vdisc,
+                      log_kf, static_cast<double>(cur.pingMs),
+                      last_audio_queued_ms_.load(std::memory_order_relaxed),
+                      log_amiss,
+                      static_cast<unsigned long long>(log_plc),
+                      static_cast<unsigned long long>(log_und),
+                      static_cast<int>(last_audio_resample_ppm_.load(std::memory_order_relaxed)));
+        logger_.info(summary);
+    }
 }
 
 void SteamClient::on_session_connected(IHS_Session* session, void* context) {
@@ -1876,7 +2131,15 @@ int SteamClient::on_audio_start(IHS_Session* /*session*/, const IHS_StreamAudioC
 
     self->audio_dev_ = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
     if (self->audio_dev_ != 0) {
-        SDL_PauseAudioDevice(self->audio_dev_, 0);
+        const bool low_lat = self->low_latency_audio_.load(std::memory_order_relaxed);
+        self->last_opus_samples_ = std::max(120, (self->audio_freq_ * 10) / 1000);
+        self->audio_pacer_.reset(self->audio_freq_, self->audio_channels_, low_lat);
+        self->last_audio_queued_ms_.store(0, std::memory_order_relaxed);
+        self->last_audio_resample_ppm_.store(0, std::memory_order_relaxed);
+        self->audio_plc_frames_.store(0, std::memory_order_relaxed);
+        self->audio_underruns_.store(0, std::memory_order_relaxed);
+        // Keep device paused until AudioPacer prefill reaches target cushion (38ms / 22ms low-lat).
+        SDL_PauseAudioDevice(self->audio_dev_, 1);
         self->logger_.info(std::string("Audio started: ") + (is_raw ? "PCM " : "Opus ") +
                            std::to_string(self->audio_freq_) + "Hz " +
                            std::to_string(self->audio_channels_) + "ch");
@@ -1884,9 +2147,10 @@ int SteamClient::on_audio_start(IHS_Session* /*session*/, const IHS_StreamAudioC
     return 0;
 }
 
-int SteamClient::on_audio_submit(IHS_Session* /*session*/, IHS_Buffer* data, void* context) {
+int SteamClient::on_audio_submit(IHS_Session* session, IHS_Buffer* data, void* context) {
     auto* self = static_cast<SteamClient*>(context);
     if (self->net_test_mode_.load() || !data || data->size == 0) {
+        if (session) IHS_SessionAudioTakeMissingFrames(session);
         return 0;
     }
 
@@ -1895,33 +2159,72 @@ int SteamClient::on_audio_submit(IHS_Session* /*session*/, IHS_Buffer* data, voi
         std::lock_guard<std::mutex> lock(self->audio_mutex_);
         if (self->audio_dev_ == 0 || self->audio_channels_ < 1 || self->audio_channels_ > 2 ||
             self->audio_freq_ < 8000 || self->audio_freq_ > 48000) {
+            if (session) IHS_SessionAudioTakeMissingFrames(session);
             return 0;
         }
-        const uint32_t cap_ms = self->low_latency_audio_.load() ? 65u : 125u;
-        const Uint32 max_queued_bytes = static_cast<Uint32>(
-            (static_cast<uint64_t>(self->audio_freq_) * static_cast<uint64_t>(self->audio_channels_) *
-             sizeof(int16_t) * static_cast<uint64_t>(cap_ms)) / 1000ULL);
+        const bool low_lat = self->low_latency_audio_.load(std::memory_order_relaxed);
+        self->audio_pacer_.set_low_latency(low_lat);
+        const uint32_t cap_ms = low_lat ? 65u : 125u;
+        const size_t frame_bytes = static_cast<size_t>(self->audio_channels_) * sizeof(int16_t);
+
+        auto feed_pcm = [&](const int16_t* pcm, size_t frames) {
+            const Uint32 queued_before = SDL_GetQueuedAudioSize(self->audio_dev_);
+            const AudioPacerResult pr = self->audio_pacer_.process_frame(pcm, frames, queued_before, cap_ms);
+            if (pr.pcm_data && pr.pcm_frames > 0) {
+                SDL_QueueAudio(self->audio_dev_, pr.pcm_data,
+                               static_cast<Uint32>(pr.pcm_frames * frame_bytes));
+            }
+            if (pr.unpause_device) {
+                SDL_PauseAudioDevice(self->audio_dev_, 0);
+            }
+            if (pr.had_underrun) {
+                self->audio_underruns_.fetch_add(1, std::memory_order_relaxed);
+            }
+            self->last_audio_queued_ms_.store(pr.estimated_queued_ms, std::memory_order_relaxed);
+            self->last_audio_resample_ppm_.store(pr.resample_ppm, std::memory_order_relaxed);
+        };
+
+        const uint32_t missing = session ? IHS_SessionAudioTakeMissingFrames(session) : 0u;
         if (self->audio_is_raw_) {
-            const size_t frame_bytes = static_cast<size_t>(self->audio_channels_) * sizeof(int16_t);
-            const size_t aligned_bytes = (data->size / frame_bytes) * frame_bytes;
-            if (aligned_bytes > 0 && aligned_bytes <= 65536 &&
-                SDL_GetQueuedAudioSize(self->audio_dev_) < max_queued_bytes) {
-                SDL_QueueAudio(self->audio_dev_, IHS_BufferPointer(data), static_cast<Uint32>(aligned_bytes));
+            const size_t in_frames = data->size / frame_bytes;
+            if (in_frames > 0 && in_frames * frame_bytes <= 65536) {
+                feed_pcm(reinterpret_cast<const int16_t*>(IHS_BufferPointer(data)), in_frames);
             }
         } else if (self->opus_decoder_) {
+            const uint8_t* payload = IHS_BufferPointer(data);
+            const opus_int32 payload_len = static_cast<opus_int32>(data->size);
+            if (missing > 0 && self->audio_pacer_.started()) {
+                int pkt_samples = opus_decoder_get_nb_samples(self->opus_decoder_, payload, payload_len);
+                if (pkt_samples <= 0 || pkt_samples > 2880) {
+                    pkt_samples = self->last_opus_samples_;
+                }
+                const uint32_t conceal = std::min<uint32_t>(missing, 3u);
+                int16_t conceal_pcm[2880 * 2];
+                for (uint32_t i = 0; i + 1 < conceal; ++i) {
+                    const int plc_samples = opus_decode(self->opus_decoder_, nullptr, 0, conceal_pcm, pkt_samples, 0);
+                    if (plc_samples > 0) {
+                        feed_pcm(conceal_pcm, static_cast<size_t>(plc_samples));
+                        self->audio_plc_frames_.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+                const int fec_samples = opus_decode(self->opus_decoder_, payload, payload_len, conceal_pcm, pkt_samples, 1);
+                if (fec_samples > 0) {
+                    feed_pcm(conceal_pcm, static_cast<size_t>(fec_samples));
+                    self->audio_plc_frames_.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
             int16_t pcm[2880 * 2];
             const int samples = opus_decode(
                 self->opus_decoder_,
-                IHS_BufferPointer(data),
-                static_cast<opus_int32>(data->size),
+                payload,
+                payload_len,
                 pcm,
                 2880,
                 0
             );
-            if (samples > 0 && SDL_GetQueuedAudioSize(self->audio_dev_) < max_queued_bytes) {
-                SDL_QueueAudio(self->audio_dev_, pcm,
-                               static_cast<Uint32>(static_cast<size_t>(samples) *
-                                                   static_cast<size_t>(self->audio_channels_) * sizeof(int16_t)));
+            if (samples > 0) {
+                self->last_opus_samples_ = samples;
+                feed_pcm(pcm, static_cast<size_t>(samples));
             }
         }
     }
