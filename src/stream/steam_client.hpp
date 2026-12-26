@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/config.hpp"
+#include "core/game_icon.hpp"
 #include "core/i18n.hpp"
 #include "core/logger.hpp"
 #include "core/telemetry.hpp"
@@ -75,6 +76,7 @@ private:
     bool init_ihs_client(uint64_t game_id = 0);
     bool start_connect_attempt(uint64_t game_id);
     void stop_transport();
+    void destroy_session();
     void tick_reconnect();
     void tick_stream_governor();
     bool load_or_create_identity();
@@ -102,7 +104,7 @@ private:
 
     // IHS_Client callbacks
     static void on_discovered(IHS_Client* client, const IHS_HostInfo* host, void* context);
-    static void on_auth_progress(IHS_Client* client, const IHS_HostInfo* host, void* context);
+    static void on_auth_retry(IHS_Client* client, const IHS_HostInfo* host, const char* pin, void* context);
     static void on_auth_success(IHS_Client* client, const IHS_HostInfo* host, uint64_t steam_id, void* context);
     static void on_auth_failed(IHS_Client* client, const IHS_HostInfo* host, IHS_AuthorizationResult result, void* context);
     static void on_stream_progress(IHS_Client* client, const IHS_HostInfo* host, void* context);
@@ -114,6 +116,9 @@ private:
     static void on_session_configuring(IHS_Session* session, IHS_SessionConfig* config, void* context);
     static void on_session_connected(IHS_Session* session, void* context);
     static void on_session_disconnected(IHS_Session* session, void* context);
+    static void on_game_icon(IHS_Session*, uint64_t game_id, uint32_t side,
+                             const uint8_t* data, size_t size, void* context);
+    std::deque<game_icon::StreamIcon> stream_icons_;
     static void on_activity_changed(IHS_Session* session, uint64_t game_id, const char* game_name, void* context);
     static void on_net_test_packet(uint32_t bytes, uint16_t packet_id, uint32_t host_target_kbps, void* context);
 
@@ -162,6 +167,8 @@ private:
     bool audio_is_raw_ = false;
     int last_opus_samples_ = 480;
     AudioPacer audio_pacer_;
+    int stream_volume_ = 100;
+    std::vector<int16_t> scaled_audio_;
     std::atomic<uint32_t> last_audio_queued_ms_{0};
     std::atomic<int32_t> last_audio_resample_ppm_{0};
     std::atomic<uint64_t> audio_plc_frames_{0};
@@ -188,7 +195,6 @@ private:
     bool host_locked_ = false;
     bool connect_on_discover_ = false;
     IHS_HostInfo current_host_{};
-    std::string current_pin_ = "0000";
     std::string stream_pin_;
     bool stream_pin_rejected_ = false;
     bool has_pin_target_host_ = false;

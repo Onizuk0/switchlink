@@ -2,12 +2,73 @@
 
 #include "core/config.hpp"
 
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
 
+namespace switchlink {
+enum class SettingsTab {
+    Root, App, Game, Handheld, Docked, Network, Language, Volume, Controls, Logs, Update,
+    AddApplication, AddGame, RemoveRecent
+};
+} // namespace switchlink
+
 namespace switchlink::settings {
+inline constexpr char kAddToHomeIcon[] = "add_to_home";
+
+struct Tile {
+    SettingsTab action;
+    const char* label;
+    const char* icon;
+};
+
+inline std::span<const Tile> tiles(SettingsTab page) {
+    using enum SettingsTab;
+    static constexpr Tile root[] = {
+        {Handheld, "stream_quality", "display-settings"}, {Network, "tab_network", "network-check"},
+        {App, "tab_app", "settings"}
+    };
+    static constexpr Tile app[] = {
+        {Language, "row_language", "language"}, {Volume, "volume_title", "sound"},
+        {Controls, "controls_title", "controller"}, {AddApplication, "app_shortcut_tile", kAddToHomeIcon},
+        {Logs, "row_clear_log", "delete"}, {Update, "row_update", "update"}
+    };
+    static constexpr Tile game[] = {
+        {Handheld, "stream_quality", "display-settings"}, {AddGame, "game_shortcut_tile", kAddToHomeIcon},
+        {RemoveRecent, "remove_recent", "delete"}
+    };
+    if (page == Root) return root;
+    if (page == App) return app;
+    if (page == Game) return game;
+    return {};
+}
+
+inline bool quality(SettingsTab page) {
+    return page == SettingsTab::Handheld || page == SettingsTab::Docked;
+}
+
+inline int move_tile(SettingsTab page, int focus, int dx, int dy) {
+    const int rows = static_cast<int>(tiles(page).size()) / 3;
+    if (rows == 0) return focus;
+    return ((focus / 3 + dy + rows) % rows) * 3 + (focus % 3 + dx + 3) % 3;
+}
+
+struct Parent { SettingsTab page; int focus; };
+inline Parent parent(SettingsTab page, bool game) {
+    if (quality(page) && game) return {SettingsTab::Game, 0};
+    if (page == SettingsTab::Docked) page = SettingsTab::Handheld;
+    for (auto group : {SettingsTab::Root, SettingsTab::App}) {
+        int index = 0;
+        for (const auto& tile : tiles(group)) {
+            if (tile.action == page) return {group, index};
+            ++index;
+        }
+    }
+    return {SettingsTab::Root, 0};
+}
+
 
 inline const char* warning_key(const StreamProfile& profile, std::string_view description) {
     const bool high_bitrate = profile.bitrate_kbps > AppConfig::kRecommendedMaxBitrateKbps;

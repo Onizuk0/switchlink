@@ -1,6 +1,9 @@
 #pragma once
 
 #include "core/config.hpp"
+#include "core/game_shortcuts.hpp"
+#include "ui/settings_layout.hpp"
+#include "ui/shortcut_editor.hpp"
 #include "core/cover_loader.hpp"
 #include "core/i18n.hpp"
 #include "core/logger.hpp"
@@ -37,19 +40,13 @@ enum class UiScreen {
     Streaming
 };
 
-enum class SettingsTab {
-    Handheld = 0,
-    Docked = 1,
-    Network = 2,
-    App = 3
-};
-
 class AppUI {
 public:
     AppUI(AppConfig& config, Logger& logger, TelemetryStore& telemetry, I18n& i18n);
     ~AppUI();
 
     bool init();
+    bool launch_home_game();
     void shutdown();
 
     void set_connect_callback(std::function<void(uint64_t)> cb) { on_connect_ = std::move(cb); }
@@ -119,6 +116,15 @@ private:
     SDL_Rect main_tile_rect(int index, bool focused) const;
     void center_main_tile();
     void switch_settings_tab(int delta);
+    void open_settings(SettingsTab tab, int focus = 0);
+    const GameShortcut* settings_shortcut() const;
+    void select_settings_tile();
+    void render_settings_tiles();
+    SDL_Rect settings_tile_rect(int index) const;
+    SDL_Rect settings_row_rect(int index) const;
+    std::string settings_heading() const;
+    void show_toast(const char* key, uint64_t duration = 3200, bool bottom = false);
+    std::array<SDL_Rect, 2> main_tabs() const;
     void apply_net_test_recommendations();
     void handle_main_secondary();
     bool edit_wake_mac(SavedHost& host);
@@ -157,6 +163,10 @@ private:
     void render_forget_host_popup();
 
     void render_first_run();
+    void render_language_picker(bool first_run);
+    bool language_picker_open() const;
+    void confirm_language();
+    int language_before_picker_ = 0;
     void render_first_run_net_offer();
     void render_main_menu();
     void scan_hosts();
@@ -182,6 +192,7 @@ private:
     TelemetryStore& telemetry_;
     I18n& i18n_;
     ReleaseUpdater updater_;
+    GameShortcuts shortcuts_;
 
     DekoRenderer deko_;
     UiSounds sounds_;
@@ -217,9 +228,14 @@ private:
 
     UiScreen screen_ = UiScreen::MainMenu;
     UiScreen net_test_return_screen_ = UiScreen::Settings;
-    SettingsTab settings_tab_ = SettingsTab::Handheld;
+    SettingsTab settings_tab_ = SettingsTab::Root;
+    float settings_entrance_ = 0, main_tab_pos_ = 0;
+    std::array<float, 6> settings_lift_{};
+    RecentGame settings_game_;
+    friend class ShortcutEditor;
+    ShortcutEditor editor_{*this};
+    SDL_Rect btn_customize_{};
     GameProfile game_profile_draft_;
-    std::string game_profile_title_;
     bool game_profile_dirty_ = false;
 
     int main_tab_ = 0; // 0: Games, 1: Users (PCs)
@@ -238,6 +254,7 @@ private:
     uint64_t pending_stream_game_id_ = 0;
     std::string log_clear_status_;
     std::string toast_text_;
+    bool toast_bottom_ = false;
     uint64_t toast_until_ms_ = 0;
 
     std::unordered_map<uint64_t, DekoTexture*> cover_textures_;
@@ -253,6 +270,8 @@ private:
     SDL_Rect btn_offer_run_{260, 440, 350, 68};
     SDL_Rect btn_offer_skip_{670, 440, 350, 68};
     SDL_Rect btn_forget_host_{};
+    SDL_Rect btn_main_secondary_{}, btn_main_scan_{}, btn_main_home_{}, btn_main_settings_{};
+    SDL_Rect btn_settings_back_{};
 
     std::function<void(uint64_t)> on_connect_;
     std::function<void()> on_scan_hosts_;

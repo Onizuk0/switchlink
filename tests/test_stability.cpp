@@ -11,7 +11,11 @@
 #include <vector>
 
 extern "C" {
+#include "crypto.h"
 #include "ihs_queue.h"
+#include "session/frame.h"
+#include "session/packet.h"
+#include "session/session_pri.h"
 #include "session/window.h"
 
 static uint64_t g_test_timer_now_ms = 1000;
@@ -449,4 +453,186 @@ SL_TEST("ihslib: PacketsWindow wraps cleanly at exact capacity and counts true m
 
     IHS_BufferClear(&frame.body, true);
     IHS_SessionPacketsWindowDestroy(win);
+}
+
+SL_TEST("AudioPacer: normal Switch SDL chunk drains & DTX pauses avoid false underruns and cap pitch <= 3500 ppm") {
+    AudioPacer pacer;
+    pacer.reset(48000, 2, false);
+
+    constexpr double kPi = 3.14159265358979323846;
+    uint64_t cursor = 0;
+    auto next_sine = [&](std::vector<int16_t>& buf, size_t frames) {
+        buf.resize(frames * 2);
+        for (size_t i = 0; i < frames; ++i) {
+            const int16_t s = static_cast<int16_t>(
+                std::lround(16000.0 * std::sin(2.0 * kPi * 440.0 * static_cast<double>(cursor++) / 48000.0)));
+            buf[i * 2] = s;
+            buf[i * 2 + 1] = s;
+        }
+    };
+
+    std::vector<int16_t> pkt;
+    uint64_t t_ms = 1000;
+    uint32_t q_bytes = 0;
+    for (int i = 0; i < 5; ++i) {
+        next_sine(pkt, 480);
+        auto r = pacer.process_frame(pkt.data(), 480, q_bytes, 125, t_ms);
+        q_bytes += static_cast<uint32_t>(r.pcm_frames * 4);
+        t_ms += 10;
+    }
+    SL_EXPECT(pacer.started());
+
+    // 1. Normal Switch SDL2 audren chunk drain: queued_bytes hits 0 while packets arrive right on 10ms schedule!
+    // Must NOT count an underrun, must NOT inject a 14ms silence gap, and must keep waveform C0-continuous.
+    int16_t prev = pkt.back();
+    next_sine(pkt, 480);
+    auto sdl_drain = pacer.process_frame(pkt.data(), 480, 0, 125, t_ms);
+    SL_EXPECT(!sdl_drain.had_underrun);
+    SL_EXPECT_EQ(pacer.underruns(), 0u);
+    SL_EXPECT(sdl_drain.pcm_frames >= 478u && sdl_drain.pcm_frames <= 483u);
+    int32_t max_jump = 0;
+    for (size_t f = 0; f < sdl_drain.pcm_frames; ++f) {
+        const int16_t cur = sdl_drain.pcm_data[f * 2];
+        max_jump = std::max<int32_t>(max_jump, std::abs(static_cast<int32_t>(cur) - static_cast<int32_t>(prev)));
+        prev = cur;
+    }
+    SL_EXPECT(max_jump < 1300);
+
+    // 2. Intentional DTX silence pause (>=130ms gap): must NOT count an underrun or inject 14ms zero delay
+    t_ms += 500;
+    next_sine(pkt, 480);
+    auto dtx_resume = pacer.process_frame(pkt.data(), 480, 0, 125, t_ms);
+    SL_EXPECT(!dtx_resume.had_underrun);
+    SL_EXPECT_EQ(pacer.underruns(), 0u);
+    SL_EXPECT_EQ(dtx_resume.pcm_frames, 480u);
+
+    // 3. Genuine packet stall (80ms gap during active audio at 0 queued bytes): DOES trigger underrun cushion
+    t_ms += 80;
+    next_sine(pkt, 480);
+    auto real_stall = pacer.process_frame(pkt.data(), 480, 0, 125, t_ms);
+    SL_EXPECT(real_stall.had_underrun);
+    SL_EXPECT_EQ(pacer.underruns(), 1u);
+
+    // 4. Maximum drift rate is strictly bounded within +/-3500 ppm (+/-0.35%) to prevent audible pitch warble
+    for (int i = 0; i < 80; ++i) {
+        t_ms += 10;
+        next_sine(pkt, 480);
+        auto hi = pacer.process_frame(pkt.data(), 480, 5600 * 4, 125, t_ms);
+        SL_EXPECT(std::abs(hi.resample_ppm) <= 3500);
+    }
+}
+
+SL_TEST("StreamGovernor: VBR visual-novel 0%-loss immunity, Auto capped-VBR, and fixed-1080p clean floor") {
+    // 1. Auto bitrate (-1) on a static VBR visual novel (rx=1500 kbps while cap=28000 kbps, 0% wire loss)
+    // must keep full 28000 kbps desired_bitrate_kbps and Beautiful(3) quality without ever slashing bitrate!
+    StreamGovernor gov;
+    gov.reset(1920, 1080, -1, 28000, 3, true, 1000);
+    for (int i = 0; i < 30; ++i) {
+        StreamGovernorSample s{};
+        s.now_ms = 3500 + static_cast<uint64_t>(i) * 500u;
+        s.dt_ms = 500;
+        s.rx_bitrate_kbps = 1500;      // Static dialogue screen in visual novel
+        s.video_rx_packets = 65;
+        s.video_missing_packets = 0;   // 0.00% wire loss!
+        s.video_discarded_slots = (i == 5) ? 4u : 0u; // SPS change flush without wire loss
+        s.audio_underruns_delta = (i % 4 == 0) ? 1u : 0u; // Local SDL drain without wire audio loss
+        s.ping_ms = 2.5f;
+        auto d = gov.evaluate(s);
+        SL_EXPECT(!d.cap_changed);
+        SL_EXPECT(!d.resolution_changed);
+        SL_EXPECT_EQ(d.effective_cap_kbps, 28000u);
+        SL_EXPECT_EQ(d.desired_bitrate_kbps, 28000);
+        SL_EXPECT_EQ(d.desired_quality, 3);
+        SL_EXPECT_EQ(d.width, 1920u);
+        SL_EXPECT_EQ(d.height, 1080u);
+    }
+
+    // 2. Dynamic Resolution OFF at 1080p: moderate loss (2%) never crushes 1080p below its clean floor (8050 kbps)
+    gov.reset(1920, 1080, -1, 28000, 3, false, 1000);
+    for (int i = 0; i < 25; ++i) {
+        StreamGovernorSample s{};
+        s.now_ms = 3500 + static_cast<uint64_t>(i) * 1000u;
+        s.dt_ms = 500;
+        s.rx_bitrate_kbps = 3200;
+        s.video_rx_packets = 98;
+        s.video_missing_packets = 2; // 2% moderate loss
+        s.ping_ms = 4.0f;
+        auto d = gov.evaluate(s);
+        SL_EXPECT_EQ(d.width, 1920u);
+        SL_EXPECT_EQ(d.height, 1080u);
+        SL_EXPECT(d.effective_cap_kbps >= 8050u);
+        SL_EXPECT(d.desired_quality >= 2);
+    }
+}
+
+SL_TEST("Security: AES key validation, constant-time HMAC & short-frame underflow guard, and PingRequest MTU cap") {
+    // 1. Reject empty/weak AES keys (0, 8, 15 bytes) and round-trip valid 16/32-byte keys
+    const uint8_t msg[23] = "SwitchLinkSecurityTest";
+    uint8_t cipher[128]{};
+    uint8_t plain[128]{};
+    uint8_t bad_key[15]{1, 2, 3};
+    size_t clen = sizeof(cipher);
+    SL_EXPECT(IHS_CryptoSymmetricEncrypt(msg, sizeof(msg), nullptr, 0, cipher, &clen) != 0);
+    clen = sizeof(cipher);
+    SL_EXPECT(IHS_CryptoSymmetricEncrypt(msg, sizeof(msg), bad_key, sizeof(bad_key), cipher, &clen) != 0);
+
+    uint8_t key16[16];
+    for (size_t i = 0; i < sizeof(key16); ++i) key16[i] = static_cast<uint8_t>(0xA0u + i);
+    clen = sizeof(cipher);
+    SL_EXPECT_EQ(IHS_CryptoSymmetricEncrypt(msg, sizeof(msg), key16, sizeof(key16), cipher, &clen), 0);
+    size_t plen = sizeof(plain);
+    SL_EXPECT_EQ(IHS_CryptoSymmetricDecrypt(cipher, clen, key16, sizeof(key16), plain, &plen), 0);
+    SL_EXPECT_EQ(plen, sizeof(msg));
+    SL_EXPECT_EQ(std::memcmp(plain, msg, sizeof(msg)), 0);
+
+    // 2. IHS_SessionFrameEncrypt / Decrypt: guard <32-byte runt frames (no size_t underflow), verify HMAC & sequence
+    IHS_Session fake_sess{};
+    std::memcpy(fake_sess.info.sessionKey, key16, sizeof(key16));
+    fake_sess.info.sessionKeyLen = sizeof(key16);
+
+    IHS_Buffer runt{};
+    IHS_Buffer out{};
+    IHS_BufferInit(&runt, 32, 64);
+    IHS_BufferInit(&out, 64, 256);
+    const uint8_t five_bytes[5] = {1, 2, 3, 4, 5};
+    IHS_BufferAppendMem(&runt, five_bytes, sizeof(five_bytes));
+    uint64_t actual_seq = 0;
+    SL_EXPECT_EQ(IHS_SessionFrameDecrypt(&fake_sess, &runt, &out, 0, &actual_seq), IHS_SessionFrameDecryptFailed);
+
+    uint8_t frame_cipher[128]{};
+    size_t fclen = sizeof(frame_cipher);
+    SL_EXPECT_EQ(IHS_SessionFrameEncrypt(&fake_sess, msg, sizeof(msg), frame_cipher, &fclen, 42ULL), 0);
+
+    IHS_Buffer enc_buf{};
+    IHS_BufferInit(&enc_buf, 128, 256);
+    IHS_BufferAppendMem(&enc_buf, frame_cipher, fclen);
+    SL_EXPECT_EQ(IHS_SessionFrameDecrypt(&fake_sess, &enc_buf, &out, 42ULL, &actual_seq), IHS_SessionFrameDecryptOK);
+    SL_EXPECT_EQ(actual_seq, 42ULL);
+    SL_EXPECT_EQ(out.size, sizeof(msg));
+    SL_EXPECT_EQ(std::memcmp(IHS_BufferPointer(&out), msg, sizeof(msg)), 0);
+
+    // Old / replayed sequence is rejected as OldSequence
+    IHS_BufferClear(&out, false);
+    SL_EXPECT_EQ(IHS_SessionFrameDecrypt(&fake_sess, &enc_buf, &out, 43ULL, &actual_seq),
+                 IHS_SessionFrameDecryptOldSequence);
+
+    // 1-bit HMAC tamper is rejected as HashMismatch and zeroizes unauthenticated output
+    IHS_BufferPointer(&enc_buf)[0] ^= 0x01;
+    IHS_BufferClear(&out, false);
+    SL_EXPECT_EQ(IHS_SessionFrameDecrypt(&fake_sess, &enc_buf, &out, 42ULL, &actual_seq),
+                 IHS_SessionFrameDecryptHashMismatch);
+    SL_EXPECT_EQ(out.size, 0u);
+
+    IHS_BufferClear(&runt, true);
+    IHS_BufferClear(&enc_buf, true);
+    IHS_BufferClear(&out, true);
+
+    // 3. IHS_SessionPacketPadTo clamps maliciously large requested sizes (e.g. 100 MB) to <= 1472 MTU without crashing
+    IHS_SessionPacket ping_resp{};
+    IHS_SessionPacketBodyInitialize(&ping_resp.body, true);
+    const uint8_t b2 = 0x02;
+    IHS_BufferAppendMem(&ping_resp.body, &b2, 1);
+    IHS_SessionPacketPadTo(&ping_resp, 100u * 1024u * 1024u);
+    SL_EXPECT_EQ(IHS_PACKET_HEADER_SIZE + ping_resp.body.size, 1472u);
+    IHS_SessionPacketClear(&ping_resp, true);
 }

@@ -1,0 +1,80 @@
+diff --git a/include/ihslib/session.h b/include/ihslib/session.h
+--- a/include/ihslib/session.h
++++ b/include/ihslib/session.h
+@@ -37,6 +37,8 @@
+     void (*disconnected)(IHS_Session *session, void *context);
+     void (*finalized)(IHS_Session *session, void *context);
+     void (*activityChanged)(IHS_Session *session, uint64_t gameId, const char *gameName, void *context);
++    void (*gameIcon)(IHS_Session *session, uint64_t gameId, uint32_t side,
++                     const uint8_t *data, size_t size, void *context);
+ } IHS_StreamSessionCallbacks;
+ 
+ IHS_Session *IHS_SessionCreate(const IHS_ClientConfig *clientConfig, const IHS_SessionInfo *sessionInfo);
+diff --git a/src/session/channels/ch_control.h b/src/session/channels/ch_control.h
+--- a/src/session/channels/ch_control.h
++++ b/src/session/channels/ch_control.h
+@@ -42,6 +42,8 @@
+     IHS_TimerTask *keepAliveTimer;
+     bool overflowed;
+     uint64_t lastNackTimeMs;
++    CSetIconMsg *pendingIcon;
++    uint64_t pendingIconMs;
+ } IHS_SessionChannelControl;
+ 
+ IHS_SessionChannel *IHS_SessionChannelControlCreate(IHS_Session *session);
+diff --git a/src/session/channels/ch_control.c b/src/session/channels/ch_control.c
+--- a/src/session/channels/ch_control.c
++++ b/src/session/channels/ch_control.c
+@@ -147,10 +147,13 @@
+     control->framePacketWindow = IHS_SessionPacketsWindowCreateReliable(2048, 0);
+     control->overflowed = false;
+     control->lastNackTimeMs = 0;
++    control->pendingIcon = NULL;
++    control->pendingIconMs = 0;
+ }
+ 
+ static void OnControlDeinit(IHS_SessionChannel *channel) {
+     IHS_SessionChannelControl *control = (IHS_SessionChannelControl *) channel;
++    if (control->pendingIcon) cset_icon_msg__free_unpacked(control->pendingIcon, NULL);
+     IHS_SessionPacketsWindowDestroy(control->framePacketWindow);
+ }
+ 
+@@ -428,9 +431,18 @@
+             cset_title_msg__free_unpacked(message, NULL);
+             break;
+         }
+-        case k_EStreamControlSetIcon:
+-            break;
++        case k_EStreamControlSetIcon: {
++            IHS_SessionChannelControl *control = (IHS_SessionChannelControl *) channel;
++            if (control->pendingIcon) cset_icon_msg__free_unpacked(control->pendingIcon, NULL);
++            control->pendingIcon = IHS_UNPACK_BUFFER(cset_icon_msg__unpack, payload);
++            control->pendingIconMs = IHS_TimerNow();
++            break;
++        }
+         case k_EStreamControlSetActivity: {
++            // SetIcon has no game ID. Consume it only once, in this same state update.
++            IHS_SessionChannelControl *control = (IHS_SessionChannelControl *) channel;
++            CSetIconMsg *icon = control->pendingIcon;
++            control->pendingIcon = NULL;
+             CSetActivityMsg *message = IHS_UNPACK_BUFFER(cset_activity_msg__unpack, payload);
+             if (message != NULL) {
+                 uint64_t gid = message->has_gameid ? message->gameid : 0;
+@@ -442,8 +454,17 @@
+                     channel->session->callbacks.session->activityChanged(
+                         channel->session, gid, gname, channel->session->callbackContexts.session);
+                 }
++                if (gid && message->activity == k_EStreamActivityGame && icon &&
++                    IHS_TimerNow() - control->pendingIconMs <= 250 &&
++                    icon->width == icon->height && icon->width >= 32 && icon->width <= 512 &&
++                    icon->has_image && icon->image.len && icon->image.len <= 1024 * 1024 &&
++                    channel->session->callbacks.session && channel->session->callbacks.session->gameIcon) {
++                    channel->session->callbacks.session->gameIcon(channel->session, gid, icon->width,
++                        icon->image.data, icon->image.len, channel->session->callbackContexts.session);
++                }
+                 cset_activity_msg__free_unpacked(message, NULL);
+             }
++            if (icon) cset_icon_msg__free_unpacked(icon, NULL);
+             break;
+         }
+         case k_EStreamControlRemoteHID: {

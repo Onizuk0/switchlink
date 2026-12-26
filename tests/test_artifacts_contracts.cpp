@@ -100,7 +100,8 @@ SL_TEST("Assets: every draw_icon(\"cat\",\"name\") in app_ui.cpp exists in RomFS
     const char* extra_icons[] = {
         "display-settings", "hd", "full-hd", "high-quality", "30fps", "60fps", "auto",
         "network-check", "stars", "panorama", "hevc", "desktop", "fix", "off", "sound",
-        "overlay", "flash", "touch", "delete", "add", "check", "error", "info", "wifi-4-bar"
+        "overlay", "flash", "touch", "delete", "add", "check", "error", "info", "wifi-4-bar",
+        "update"
     };
     for (const char* name : extra_icons) {
         fs::path p = fs::path("build-switch/romfs/icons") / (std::string(name) + ".rgba");
@@ -192,11 +193,17 @@ SL_TEST("Shaders: quad_vert.dksh & quad_frag.dksh valid DKSH + AMD CAS & TPDF di
     SL_EXPECT(fsrc.find("yuv_to_dithered_rgb") != std::string::npos);
 }
 
-SL_TEST("Contracts: DekoRenderer batch limits >= 2048 quads / 256 descriptors") {
+SL_TEST("Contracts: DekoRenderer batch limits >= 2048 quads / 256 descriptors & trilinear premultiplied icon mips") {
     std::string h = read_text("src/ui/deko_renderer.hpp");
     SL_EXPECT(h.find("kMaxQuads = 2048;") != std::string::npos);
     SL_EXPECT(h.find("kMaxDescriptors = 256;") != std::string::npos);
     SL_EXPECT(h.find("kDataBytes = 540672;") != std::string::npos);
+    SL_EXPECT(h.find("kMaxMips = 6;") != std::string::npos);
+    std::string fsrc = read_text("src/ui/shaders/quad.frag");
+    SL_EXPECT(fsrc.find("mix(s0, s1, p.options.z)") != std::string::npos);
+    std::string ui = read_text("src/ui/app_ui.cpp");
+    SL_EXPECT(ui.find("{i18n_.tr(\"row_bitrate\"),     bitrate_display_name(prof.bitrate_kbps), \"icons\", \"network-check\",    \"desc_bitrate\"}") != std::string::npos);
+    SL_EXPECT(ui.find("{i18n_.tr(\"row_update\"), update_val, \"icons\", \"update\", \"desc_update\"}") != std::string::npos);
 }
 
 SL_TEST("Contracts: Audio crackle-free 960 Opus period & UiSounds suspend/resume lifecycle") {

@@ -14,11 +14,15 @@ struct AVFrame;
 namespace switchlink {
 
 struct DekoTexture {
+    static constexpr uint32_t kMaxMips = 6;
     DkMemBlock mem = nullptr;
     DkImage image{};
+    DkImage mips[kMaxMips]{};
+    uint32_t mip_count = 0;
     int width = 0;
     int height = 0;
     uint32_t capacity = 0;
+    bool premultiplied = false;
 };
 
 class DekoRenderer {
@@ -40,7 +44,7 @@ public:
     void draw_texture(const DekoTexture* tex, float x, float y, float w, float h, uint8_t a = 255);
     uint64_t end_frame();
 
-    DekoTexture* create_rgba_texture(const void* rgba, int width, int height, int src_pitch);
+    DekoTexture* create_rgba_texture(const void* rgba, int width, int height, int src_pitch, bool mipmapped = true);
     bool update_rgba_texture(DekoTexture* tex, const void* rgba, int width, int height, int src_pitch);
     void destroy_texture(DekoTexture* tex);
 
@@ -100,6 +104,7 @@ private:
     };
 
     DkMemBlock alloc_mem(uint32_t bytes, uint32_t flags, void* storage = nullptr);
+    void retire_texture_memory(DkMemBlock mem);
     bool load_shader(DkShader& out, const unsigned char* code, size_t size, uint32_t offset);
     void release_import_group_idle();
     bool draw_quad(const ShaderParams& params, const DkImage* img0, const DkImage* img1, bool alpha_blend);

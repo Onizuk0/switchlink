@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(switchlink VERSION 1.5.2 LANGUAGES C CXX)
+project(switchlink VERSION 1.6.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -14,7 +14,10 @@ find_package(Git REQUIRED)
 # Upgrade an already-patched 1.4.1 / 1.5.1 dependency before checking the full patch.
 # A clean checkout or an upgraded dependency does not match these hunks.
 foreach(ihslib_upgrade IN ITEMS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ihslib-high-fps-upgrade.patch"
-                                "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ihslib-stability-upgrade.patch")
+                                "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ihslib-stability-upgrade.patch"
+                                "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ihslib-security-upgrade.patch"
+                                "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ihslib-game-icon-upgrade.patch"
+                                "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ihslib-pin-retry-upgrade.patch")
     execute_process(
         COMMAND "${GIT_EXECUTABLE}" apply --check --directory=third_party/ihslib "${ihslib_upgrade}"
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -113,6 +116,11 @@ add_library(switchlink_core STATIC
     src/core/i18n.cpp
     src/core/cover_loader.cpp
     src/core/ui_sounds.cpp
+    src/core/shortcut_options.cpp
+    src/core/shortcut_package.cpp
+    src/core/game_icon.cpp
+    src/core/icon_source.cpp
+    src/core/game_shortcuts.cpp
     src/core/shortcut_installer.cpp
     src/core/shortcut_template.c
     src/core/platform.cpp
@@ -120,6 +128,10 @@ add_library(switchlink_core STATIC
     src/video/video_decoder.cpp
     src/stream/steam_client.cpp
 )
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS cmake/shortcut_characters.py)
+execute_process(COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/cmake/shortcut_characters.py"
+    "${CMAKE_CURRENT_BINARY_DIR}" COMMAND_ERROR_IS_FATAL ANY)
+target_include_directories(switchlink_core PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 target_include_directories(switchlink_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_definitions(switchlink_core PUBLIC SWITCHLINK_VERSION="${PROJECT_VERSION}")
 target_link_libraries(switchlink_core PUBLIC
@@ -135,6 +147,7 @@ add_executable(switchlink
     src/main.cpp
     src/ui/deko_renderer.cpp
     src/ui/app_ui.cpp
+    src/ui/shortcut_editor.cpp
     ${EMBEDDED_SHADERS}
 )
 target_link_libraries(switchlink PRIVATE
@@ -145,7 +158,11 @@ target_link_libraries(switchlink PRIVATE
 )
 target_compile_options(switchlink PRIVATE -Wall -Wextra -Werror -Wno-unknown-pragmas)
 
-execute_process(COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/cmake/prepare_assets.py" "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    cmake/prepare_assets.py assets/ico_64x64_nobg.png assets/ico_512x512.png
+    assets/icons/language_512x512.png assets/icons/add_to_home_512x512.png)
+execute_process(COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/cmake/prepare_assets.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}" COMMAND_ERROR_IS_FATAL ANY)
 
 nx_generate_nacp(switchlink.nacp
     NAME "SwitchLink"
@@ -158,7 +175,7 @@ nx_create_nro(switchlink
     ROMFS "${CMAKE_CURRENT_BINARY_DIR}/romfs"
 )
 
-target_link_libraries(switchlink_core PUBLIC curl jpeg mbedtls mbedx509 mbedcrypto z)
+target_link_libraries(switchlink_core PUBLIC curl jpeg png mbedtls mbedx509 mbedcrypto z)
 
 add_custom_target(switchlink_tests ALL
     COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_tests.sh"

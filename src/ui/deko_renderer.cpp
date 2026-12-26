@@ -576,6 +576,26 @@ void DekoRenderer::draw_rect(float x, float y, float w, float h, uint8_t r, uint
 
 void DekoRenderer::draw_texture(const DekoTexture* tex, float x, float y, float w, float h, uint8_t a) {
     if (!recording_ || !tex || !tex->mem || w <= 0.0f || h <= 0.0f) return;
+    const float phys_w = std::max(1.0f, w * (static_cast<float>(output_w_) / static_cast<float>(kLogicalW)));
+    const float phys_h = std::max(1.0f, h * (static_cast<float>(output_h_) / static_cast<float>(kLogicalH)));
+    const DkImage* img0 = &tex->image;
+    const DkImage* img1 = nullptr;
+    float lod_frac = 0.0f;
+    if (tex->mip_count > 1) {
+        const float scale = std::max(static_cast<float>(tex->width) / phys_w,
+                                     static_cast<float>(tex->height) / phys_h);
+        if (scale > 1.0f) {
+            const float max_lod = static_cast<float>(tex->mip_count - 1u);
+            const float lod = std::clamp(std::log2(scale), 0.0f, max_lod);
+            const uint32_t mip0 = std::min<uint32_t>(static_cast<uint32_t>(lod), tex->mip_count - 1u);
+            const uint32_t mip1 = std::min<uint32_t>(mip0 + 1u, tex->mip_count - 1u);
+            img0 = &tex->mips[mip0];
+            img1 = (mip1 != mip0) ? &tex->mips[mip1] : nullptr;
+            lod_frac = (mip1 != mip0) ? (lod - static_cast<float>(mip0)) : 0.0f;
+        } else {
+            img0 = &tex->mips[0];
+        }
+    }
     ShaderParams p{};
     p.destination[0] = x;
     p.destination[1] = y;
@@ -590,8 +610,9 @@ void DekoRenderer::draw_texture(const DekoTexture* tex, float x, float y, float 
     p.viewport[0] = static_cast<float>(kLogicalW);
     p.viewport[1] = static_cast<float>(kLogicalH);
     p.options[0] = 1.0f;
-    p.options[1] = 0.0f;
-    draw_quad(p, &tex->image, nullptr, true);
+    p.options[1] = tex->premultiplied ? 1.0f : 0.0f;
+    p.options[2] = lod_frac;
+    draw_quad(p, img0, img1, true);
 }
 
 uint64_t DekoRenderer::end_frame() {
@@ -611,13 +632,140 @@ uint64_t DekoRenderer::end_frame() {
     return submitted_tick;
 }
 
-DekoTexture* DekoRenderer::create_rgba_texture(const void* rgba, int width, int height, int src_pitch) {
-    if (!device_ || !rgba || width <= 0 || height <= 0) return nullptr;
-    auto* tex = new DekoTexture{};
-    if (!update_rgba_texture(tex, rgba, width, height, src_pitch)) {
-        delete tex;
+DekoTexture* DekoRenderer::create_rgba_texture(const void* rgba, int width, int height, int src_pitch, bool mipmapped) {
+    if (!device_ || !rgba || width <= 0 || height <= 0 || width > 4096 || height > 4096 ||
+        src_pitch < width * 4) {
         return nullptr;
     }
+    if (!mipmapped || (width <= 1 && height <= 1)) {
+        auto* tex = new DekoTexture{};
+        if (!update_rgba_texture(tex, rgba, width, height, src_pitch)) {
+            delete tex;
+            return nullptr;
+        }
+        return tex;
+    }
+
+    DkImageLayout layouts[DekoTexture::kMaxMips]{};
+    uint32_t offsets[DekoTexture::kMaxMips]{};
+    uint32_t strides[DekoTexture::kMaxMips]{};
+    int mip_w[DekoTexture::kMaxMips]{};
+    int mip_h[DekoTexture::kMaxMips]{};
+    uint32_t mip_count = 0;
+    uint32_t total_bytes = 0;
+
+    int cur_w = width;
+    int cur_h = height;
+    while (mip_count < DekoTexture::kMaxMips) {
+        const uint32_t stride = align_up(static_cast<uint32_t>(cur_w) * 4u, 64u);
+        DkImageLayoutMaker maker;
+        dkImageLayoutMakerDefaults(&maker, device_);
+        maker.format = DkImageFormat_RGBA8_Unorm;
+        maker.dimensions[0] = static_cast<uint32_t>(cur_w);
+        maker.dimensions[1] = static_cast<uint32_t>(cur_h);
+        maker.flags = DkImageFlags_PitchLinear;
+        maker.pitchStride = stride;
+        dkImageLayoutInitialize(&layouts[mip_count], &maker);
+
+        const uint32_t lvl_align = std::max<uint32_t>(64u, dkImageLayoutGetAlignment(&layouts[mip_count]));
+        total_bytes = align_up(total_bytes, lvl_align);
+        offsets[mip_count] = total_bytes;
+        strides[mip_count] = stride;
+        mip_w[mip_count] = cur_w;
+        mip_h[mip_count] = cur_h;
+        total_bytes += static_cast<uint32_t>(dkImageLayoutGetSize(&layouts[mip_count]));
+        ++mip_count;
+
+        if (cur_w == 1 && cur_h == 1) break;
+        cur_w = std::max(1, cur_w / 2);
+        cur_h = std::max(1, cur_h / 2);
+    }
+
+    const uint32_t needed = align_up(std::max<uint32_t>(total_bytes, 65536u), DK_MEMBLOCK_ALIGNMENT);
+    DkMemBlock mem = alloc_mem(needed,
+                               DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image);
+    if (!mem) return nullptr;
+
+    auto* tex = new DekoTexture{};
+    tex->mem = mem;
+    tex->capacity = needed;
+    tex->width = width;
+    tex->height = height;
+    tex->mip_count = mip_count;
+    tex->premultiplied = true;
+    ui_vram_bytes_ += needed;
+
+    auto* gpu_dst = static_cast<uint8_t*>(dkMemBlockGetCpuAddr(mem));
+    const auto* src_bytes = static_cast<const uint8_t*>(rgba);
+
+    // Build premultiplied mip pyramid in cached CPU RAM before writing sequentially to CpuUncached memory
+    std::vector<uint8_t> prev_buf(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
+    for (int y = 0; y < height; ++y) {
+        const uint8_t* srow = src_bytes + static_cast<size_t>(y) * static_cast<size_t>(src_pitch);
+        uint8_t* prow = prev_buf.data() + static_cast<size_t>(y) * static_cast<size_t>(width) * 4u;
+        for (int x = 0; x < width; ++x) {
+            const uint32_t a = srow[x * 4 + 3];
+            prow[x * 4 + 0] = static_cast<uint8_t>((static_cast<uint32_t>(srow[x * 4 + 0]) * a + 127u) / 255u);
+            prow[x * 4 + 1] = static_cast<uint8_t>((static_cast<uint32_t>(srow[x * 4 + 1]) * a + 127u) / 255u);
+            prow[x * 4 + 2] = static_cast<uint8_t>((static_cast<uint32_t>(srow[x * 4 + 2]) * a + 127u) / 255u);
+            prow[x * 4 + 3] = static_cast<uint8_t>(a);
+        }
+        std::memcpy(gpu_dst + offsets[0] + static_cast<size_t>(y) * strides[0],
+                    prow, static_cast<size_t>(width) * 4u);
+    }
+    dkImageInitialize(&tex->mips[0], &layouts[0], mem, offsets[0]);
+
+    std::vector<uint8_t> next_buf;
+    static constexpr uint32_t kTapWeights[4] = {1u, 7u, 7u, 1u};
+    for (uint32_t lvl = 1; lvl < mip_count; ++lvl) {
+        const int pw = mip_w[lvl - 1];
+        const int ph = mip_h[lvl - 1];
+        const int nw = mip_w[lvl];
+        const int nh = mip_h[lvl];
+        next_buf.resize(static_cast<size_t>(nw) * static_cast<size_t>(nh) * 4u);
+
+        for (int oy = 0; oy < nh; ++oy) {
+            const int ys[4] = {
+                std::clamp(2 * oy - 1, 0, ph - 1),
+                std::clamp(2 * oy,     0, ph - 1),
+                std::clamp(2 * oy + 1, 0, ph - 1),
+                std::clamp(2 * oy + 2, 0, ph - 1),
+            };
+            uint8_t* drow = next_buf.data() + static_cast<size_t>(oy) * static_cast<size_t>(nw) * 4u;
+            for (int ox = 0; ox < nw; ++ox) {
+                const int xs[4] = {
+                    std::clamp(2 * ox - 1, 0, pw - 1),
+                    std::clamp(2 * ox,     0, pw - 1),
+                    std::clamp(2 * ox + 1, 0, pw - 1),
+                    std::clamp(2 * ox + 2, 0, pw - 1),
+                };
+                uint32_t acc[4]{0, 0, 0, 0};
+                for (int ky = 0; ky < 4; ++ky) {
+                    const uint32_t wy = kTapWeights[ky];
+                    const uint8_t* srow = prev_buf.data() + static_cast<size_t>(ys[ky]) * static_cast<size_t>(pw) * 4u;
+                    for (int kx = 0; kx < 4; ++kx) {
+                        const uint32_t wxy = wy * kTapWeights[kx];
+                        const uint8_t* sp = srow + static_cast<size_t>(xs[kx]) * 4u;
+                        acc[0] += sp[0] * wxy;
+                        acc[1] += sp[1] * wxy;
+                        acc[2] += sp[2] * wxy;
+                        acc[3] += sp[3] * wxy;
+                    }
+                }
+                const uint8_t out_a = static_cast<uint8_t>((acc[3] + 128u) >> 8);
+                drow[ox * 4 + 0] = std::min<uint8_t>(out_a, static_cast<uint8_t>((acc[0] + 128u) >> 8));
+                drow[ox * 4 + 1] = std::min<uint8_t>(out_a, static_cast<uint8_t>((acc[1] + 128u) >> 8));
+                drow[ox * 4 + 2] = std::min<uint8_t>(out_a, static_cast<uint8_t>((acc[2] + 128u) >> 8));
+                drow[ox * 4 + 3] = out_a;
+            }
+            std::memcpy(gpu_dst + offsets[lvl] + static_cast<size_t>(oy) * strides[lvl],
+                        drow, static_cast<size_t>(nw) * 4u);
+        }
+        dkImageInitialize(&tex->mips[lvl], &layouts[lvl], mem, offsets[lvl]);
+        prev_buf.swap(next_buf);
+    }
+
+    tex->image = tex->mips[0];
     return tex;
 }
 
@@ -643,13 +791,7 @@ bool DekoRenderer::update_rgba_texture(DekoTexture* tex, const void* rgba, int w
         DkMemBlock mem = alloc_mem(needed,
                                    DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image);
         if (!mem) return false;
-        if (tex->mem) {
-            if (queue_) {
-                batches_[batch_idx_].retired_mem.push_back(tex->mem);
-            } else {
-                dkMemBlockDestroy(tex->mem);
-            }
-        }
+        retire_texture_memory(tex->mem);
         if (tex->capacity > 0 && ui_vram_bytes_ >= tex->capacity) {
             ui_vram_bytes_ -= tex->capacity;
         }
@@ -660,16 +802,25 @@ bool DekoRenderer::update_rgba_texture(DekoTexture* tex, const void* rgba, int w
 
     auto* dst = static_cast<uint8_t*>(dkMemBlockGetCpuAddr(tex->mem));
     const auto* src = static_cast<const uint8_t*>(rgba);
-    const size_t row_bytes = static_cast<size_t>(width) * 4u;
+    std::vector<uint8_t> row_buf(static_cast<size_t>(width) * 4u);
     for (int row = 0; row < height; ++row) {
-        std::memcpy(dst + static_cast<size_t>(row) * stride,
-                    src + static_cast<size_t>(row) * static_cast<size_t>(src_pitch),
-                    row_bytes);
+        const uint8_t* srow = src + static_cast<size_t>(row) * static_cast<size_t>(src_pitch);
+        for (int x = 0; x < width; ++x) {
+            const uint32_t a = srow[x * 4 + 3];
+            row_buf[x * 4 + 0] = static_cast<uint8_t>((static_cast<uint32_t>(srow[x * 4 + 0]) * a + 127u) / 255u);
+            row_buf[x * 4 + 1] = static_cast<uint8_t>((static_cast<uint32_t>(srow[x * 4 + 1]) * a + 127u) / 255u);
+            row_buf[x * 4 + 2] = static_cast<uint8_t>((static_cast<uint32_t>(srow[x * 4 + 2]) * a + 127u) / 255u);
+            row_buf[x * 4 + 3] = static_cast<uint8_t>(a);
+        }
+        std::memcpy(dst + static_cast<size_t>(row) * stride, row_buf.data(), row_buf.size());
     }
 
     tex->width = width;
     tex->height = height;
+    tex->mip_count = 1;
+    tex->premultiplied = true;
     dkImageInitialize(&tex->image, &layout, tex->mem, 0);
+    tex->mips[0] = tex->image;
     return true;
 }
 
@@ -681,20 +832,23 @@ uint32_t DekoRenderer::vram_used_mb() const {
     return static_cast<uint32_t>((total + (512u * 1024u)) / (1024u * 1024u));
 }
 
+void DekoRenderer::retire_texture_memory(DkMemBlock mem) {
+    if (!mem) return;
+    // Between frames batch_idx_ already points to the next frame. Its fence
+    // can complete before the last submitted draw that sampled this texture.
+    const auto last = recording_ ? batch_idx_ : (batch_idx_ + kBatches - 1u) % kBatches;
+    if (queue_ && (recording_ || batches_[last].submitted))
+        batches_[last].retired_mem.push_back(mem);
+    else
+        dkMemBlockDestroy(mem);
+}
+
 void DekoRenderer::destroy_texture(DekoTexture* tex) {
     if (!tex) return;
     if (tex->capacity > 0 && ui_vram_bytes_ >= tex->capacity) {
         ui_vram_bytes_ -= tex->capacity;
     }
-    if (tex->mem) {
-        if (device_ && queue_) {
-            // Defer destruction until the next cycle of the current batch so in-flight GPU reads stay valid
-            batches_[batch_idx_].retired_mem.push_back(tex->mem);
-        } else {
-            dkMemBlockDestroy(tex->mem);
-        }
-        tex->mem = nullptr;
-    }
+    retire_texture_memory(tex->mem);
     delete tex;
 }
 

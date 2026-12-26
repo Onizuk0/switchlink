@@ -28,7 +28,9 @@ void main() {
     if (p.options.x < 0.5) {
         color = p.tint; color.rgb *= color.a;
     } else if (p.options.x < 1.5) {
-        color = texture(tex0, uv) * p.tint;
+        vec4 s0 = texture(tex0, uv);
+        vec4 s1 = (p.options.z > 0.001) ? texture(tex1, uv) : s0;
+        color = mix(s0, s1, p.options.z) * p.tint;
         if (p.options.y < 0.5) color.rgb *= color.a; else color.rgb *= p.tint.a;
     } else if (p.options.x < 3.5) {
         vec2 st = p.viewport.zw, uvMax = p.uvrect.zw;

@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -79,6 +80,31 @@ struct RecentGame {
     std::string title;
 };
 
+// Literal colors occupy the entire RGB range. Accent is resolved per source image.
+enum class IconBackground : uint32_t {
+    White = 0xffffff, Original = 0x0a101c, Black = 0, Accent = 0x1000000
+};
+
+constexpr std::array<uint8_t, 3> icon_background_rgb(IconBackground bg) {
+    const auto rgb = uint32_t(bg);
+    return {uint8_t(rgb >> 16), uint8_t(rgb >> 8), uint8_t(rgb)};
+}
+
+// HOME entries outlive the recent list. The system ID names the (PC, game) pair.
+struct GameShortcut {
+    static constexpr uint64_t prefix = 0x0100580000000000ULL;
+    static constexpr uint64_t slots = 0x000000ffffffe000ULL;
+    static bool valid_id(uint64_t id) { return (id & ~slots) == prefix; }
+    uint64_t program_id = 0;
+    RecentGame game;
+    int icon_size = 0; // native pixels, never the size after resampling
+    // Older entries have no recorded choice. Recompose them on the next manual install.
+    std::optional<IconBackground> background = std::nullopt;
+    std::string icon_file{}; // Nonempty for user-selected artwork. Never auto-replace it.
+    bool show_badge = true;
+    bool can_upgrade() const { return icon_file.empty() && icon_size < 512; }
+};
+
 struct SavedHost {
     std::string hostname;
     std::string ip;
@@ -114,6 +140,7 @@ struct AppConfig {
     int left_stick_deadzone = 0;
     int right_stick_deadzone = 0;
     int ui_sound_volume = 80;
+    int stream_volume = 100;
 
     int language_index = 1; // 0: EN, 1: RU, ... 9: KO
     bool first_run = true;
@@ -126,6 +153,11 @@ struct AppConfig {
     std::set<uint64_t> forgotten_host_ids;
     std::vector<RecentGame> recent_games;
     std::vector<GameProfile> game_profiles;
+    std::vector<GameShortcut> game_shortcuts;
+    const GameShortcut* shortcut_by_id(uint64_t program_id) const;
+    const GameShortcut* shortcut_for(uint64_t host, uint64_t game) const;
+    bool select_shortcut_host(const GameShortcut& shortcut);
+    bool remove_recent(const RecentGame& game);
 
     // Legacy mirror fields synced with active_profile()
     int bitrate_kbps = 15000;

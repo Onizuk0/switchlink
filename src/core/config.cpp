@@ -1,4 +1,5 @@
 #include "core/config.hpp"
+#include "core/shortcut_options.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -34,6 +35,28 @@ std::string sanitize_field(const std::string& s) {
     std::string out = s;
     for (char& c : out) {
         if (c == '|' || c == ';' || c == '\n' || c == '\r') c = ' ';
+    }
+    return trim(out);
+}
+
+// The title is the last field in each recent-games record. Earlier versions
+// removed both separators, so a pipe here can unambiguously escape punctuation.
+std::string encode_game_title(const std::string& title) {
+    std::string out;
+    for (char c : title) {
+        if (c == '|') out += "||";
+        else if (c == ';') out += "|s";
+        else out += (c == '\n' || c == '\r') ? ' ' : c;
+    }
+    return trim(out);
+}
+
+std::string decode_game_title(const std::string& text) {
+    std::string out;
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '|' && i + 1 < text.size() && (text[i + 1] == '|' || text[i + 1] == 's'))
+            out += text[++i] == 's' ? ';' : '|';
+        else out += text[i];
     }
     return trim(out);
 }
@@ -285,6 +308,7 @@ void AppConfig::clamp() {
     handheld.clamp(false);
     docked.clamp(true);
     language_index = std::clamp(language_index, 0, kLanguageCount - 1);
+    stream_volume = std::clamp(stream_volume, 0, 100);
     ui_sound_volume = std::clamp(ui_sound_volume, 0, 100);
     left_stick_deadzone = std::clamp(left_stick_deadzone, 0, 30);
     right_stick_deadzone = std::clamp(right_stick_deadzone, 0, 30);
@@ -369,6 +393,33 @@ void AppConfig::upsert_recent_game(uint64_t game_id, const std::string& title, u
     }
     recent_games.insert(recent_games.begin(), RecentGame{game_id, host_client_id, title});
     if (recent_games.size() > 12) recent_games.resize(12);
+}
+
+const GameShortcut* AppConfig::shortcut_by_id(uint64_t id) const {
+    for (const auto& entry : game_shortcuts) if (entry.program_id == id) return &entry;
+    return nullptr;
+}
+
+const GameShortcut* AppConfig::shortcut_for(uint64_t host, uint64_t game) const {
+    for (const auto& entry : game_shortcuts)
+        if (entry.game.host_client_id == host && entry.game.game_id == game) return &entry;
+    return nullptr;
+}
+
+bool AppConfig::select_shortcut_host(const GameShortcut& shortcut) {
+    const auto id = shortcut.game.host_client_id;
+    if (!id || forgotten_host_ids.count(id)) return false;
+    const auto* host = find_saved_host({}, id);
+    if (!host) return false;
+    select_host(*host);
+    return true;
+}
+
+bool AppConfig::remove_recent(const RecentGame& game) {
+    const auto id = game.game_id, host = game.host_client_id;
+    return std::erase_if(recent_games, [=](const RecentGame& item) {
+        return item.game_id == id && item.host_client_id == host;
+    }) != 0;
 }
 
 std::vector<RecentGame> AppConfig::recent_games_for_selected() const {
@@ -457,6 +508,7 @@ bool AppConfig::save(const std::string& path) const {
         << "auto_reconnect=" << (auto_reconnect ? "1" : "0") << "\n"
         << "left_stick_deadzone=" << left_stick_deadzone << "\n"
         << "right_stick_deadzone=" << right_stick_deadzone << "\n"
+        << "stream_volume=" << stream_volume << "\n"
         << "ui_sound_volume=" << ui_sound_volume << "\n"
         << "handheld_filter=" << static_cast<int>(handheld.filter) << "\n"
         << "handheld_quality=" << quality_to_string(handheld.host_quality) << "\n"
@@ -495,9 +547,19 @@ bool AppConfig::save(const std::string& path) const {
     std::ostringstream games_oss;
     for (size_t i = 0; i < recent_games.size(); ++i) {
         if (i > 0) games_oss << ";";
-        games_oss << recent_games[i].game_id << "|" << recent_games[i].host_client_id << "|" << sanitize_field(recent_games[i].title);
+        games_oss << recent_games[i].game_id << "|" << recent_games[i].host_client_id << "|" << encode_game_title(recent_games[i].title);
     }
     out << "recent_games=" << games_oss.str() << "\n";
+    for (const auto& entry : game_shortcuts) {
+        out << "game_shortcut=" << entry.program_id << ' ' << entry.game.host_client_id << ' '
+            << entry.game.game_id << ' ' << entry.icon_size << ' ' << encode_game_title(entry.game.title) << '\n';
+        if (entry.background)
+            out << "game_shortcut_color=" << entry.program_id << ' ' << uint32_t(*entry.background) << '\n';
+        if (!entry.show_badge)
+            out << "game_shortcut_badge=" << entry.program_id << " 0\n";
+        if (shortcut::image_path(entry.icon_file))
+            out << "game_shortcut_file=" << entry.program_id << ' ' << entry.icon_file << '\n';
+    }
     for (const auto id : forgotten_host_ids) out << "forgotten_host_id=" << id << '\n';
     for (const auto& profile : game_profiles) {
         out << "game_profile=" << profile.game_id;
@@ -537,6 +599,7 @@ bool AppConfig::load(const std::string& path) {
 
     bool saw_new_profile_keys = false;
     game_profiles.clear();
+    game_shortcuts.clear();
     forgotten_host_ids.clear();
     int legacy_bitrate = 15000;
     bool saw_legacy_bitrate = false;
@@ -582,6 +645,44 @@ bool AppConfig::load(const std::string& path) {
             try { left_stick_deadzone = std::stoi(val); } catch (...) {}
         } else if (key == "right_stick_deadzone") {
             try { right_stick_deadzone = std::stoi(val); } catch (...) {}
+        } else if (key == "stream_volume") {
+            try { stream_volume = std::stoi(val); } catch (...) {}
+        } else if (key == "game_shortcut") {
+            GameShortcut entry;
+            std::istringstream values(val);
+            auto& game = entry.game;
+            if (values >> entry.program_id >> game.host_client_id >> game.game_id >> entry.icon_size &&
+                GameShortcut::valid_id(entry.program_id) && game.host_client_id && game.game_id &&
+                entry.icon_size >= 0 && entry.icon_size <= 512 &&
+                !shortcut_by_id(entry.program_id) && !shortcut_for(game.host_client_id, game.game_id)) {
+                std::getline(values >> std::ws, game.title);
+                game.title = decode_game_title(game.title);
+                if (!game.title.empty()) game_shortcuts.push_back(entry);
+            }
+        } else if (key == "game_shortcut_bg" || key == "game_shortcut_color" ||
+                   key == "game_shortcut_file" || key == "game_shortcut_badge") {
+            uint64_t id;
+            std::istringstream values(val);
+            if (!(values >> id)) continue;
+            for (auto& item : game_shortcuts) {
+                if (item.program_id != id) continue;
+                if (key == "game_shortcut_badge") {
+                    int enabled;
+                    if (values >> enabled && (enabled == 0 || enabled == 1)) item.show_badge = enabled != 0;
+                } else if (key == "game_shortcut_file") {
+                    std::string path;
+                    std::getline(values >> std::ws, path);
+                    if (shortcut::image_path(path)) item.icon_file = std::move(path);
+                } else {
+                    int color;
+                    if (!(values >> color) || color < 0) break;
+                    if (key == "game_shortcut_bg") {
+                        constexpr IconBackground old[] = {IconBackground::White, IconBackground::Original, IconBackground::Black};
+                        if (color <= 2) item.background = old[color];
+                    } else if (color <= int(IconBackground::Accent)) item.background = IconBackground(color);
+                }
+                break;
+            }
         } else if (key == "game_profile") {
             GameProfile profile;
             std::istringstream entry(val);
@@ -694,7 +795,7 @@ bool AppConfig::load(const std::string& path) {
                 const auto bar2 = rest.find('|');
                 if (bar2 != std::string::npos) {
                     try { rg.host_client_id = std::stoull(trim(rest.substr(0, bar2))); } catch (...) {}
-                    rg.title = trim(rest.substr(bar2 + 1));
+                    rg.title = decode_game_title(rest.substr(bar2 + 1));
                 } else {
                     rg.title = trim(rest);
                 }

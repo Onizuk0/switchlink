@@ -237,6 +237,12 @@ SteamClient::SteamClient(AppConfig& config, Logger& logger, TelemetryStore& tele
 SteamClient::~SteamClient() {
     stop();
     IHS_Quit();
+    volatile uint8_t* sec = secret_key_;
+    volatile uint8_t* leg = legacy_key_;
+    for (size_t i = 0; i < sizeof(secret_key_); ++i) {
+        sec[i] = 0;
+        leg[i] = 0;
+    }
     if (g_ihs_logger == &logger_) {
         g_ihs_logger = nullptr;
     }
@@ -284,8 +290,11 @@ bool SteamClient::save_identity(IHS_Client* client) {
 
 std::string SteamClient::generate_pin() const {
     uint32_t val = 0;
-    fill_random_bytes(&val, sizeof(val));
-    const int pin = 1000 + static_cast<int>(val % 9000);
+    constexpr uint32_t kLimit = (UINT32_MAX / 9000u) * 9000u;
+    do {
+        fill_random_bytes(&val, sizeof(val));
+    } while (val >= kLimit);
+    const int pin = 1000 + static_cast<int>(val % 9000u);
     return std::to_string(pin);
 }
 
@@ -511,6 +520,7 @@ bool SteamClient::init_ihs_client(uint64_t game_id) {
     show_forgotten_hosts_ = false;
     requested_fec_ = config_.fec_enabled;
     requested_low_latency_video_ = config_.low_latency_video;
+    stream_volume_ = config_.stream_volume;
     low_latency_audio_.store(config_.low_latency_audio);
 
     client_cfg_.deviceId = device_id_;
@@ -532,9 +542,10 @@ bool SteamClient::init_ihs_client(uint64_t game_id) {
         &SteamClient::on_discovered
     };
     static const IHS_ClientAuthorizationCallbacks auth_cb = {
-        &SteamClient::on_auth_progress,
+        nullptr, // InProgress heartbeats must not replace the retry prompt.
         &SteamClient::on_auth_success,
-        &SteamClient::on_auth_failed
+        &SteamClient::on_auth_failed,
+        &SteamClient::on_auth_retry
     };
     static const IHS_ClientStreamingCallbacks stream_cb = {
         &SteamClient::on_stream_progress,
@@ -646,7 +657,6 @@ bool SteamClient::start_network_test() {
         stream_pin_.clear();
         stream_pin_rejected_ = false;
         stream_pin_needed_.store(false);
-        current_pin_ = generate_pin();
     }
 
     if (!IHS_ClientStartDiscovery(client_, 2000)) {
@@ -686,7 +696,6 @@ bool SteamClient::start_connect_attempt(uint64_t game_id) {
         has_pending_session_ = false;
         has_pin_target_host_ = false;
         stream_pin_needed_.store(false);
-        current_pin_ = generate_pin();
     }
 
     telemetry_.modify([this](StreamStats& st) {
@@ -766,8 +775,7 @@ void SteamClient::stop() {
     stop_transport();
 }
 
-void SteamClient::stop_transport() {
-    stop_switch_sixaxis();
+void SteamClient::destroy_session() {
     if (session_) {
         logger_.info("Disconnecting active Steam session...");
         IHS_SessionDisconnect(session_);
@@ -776,7 +784,20 @@ void SteamClient::stop_transport() {
         // decoder shutdown. Joining the decoder here races that callback.
         IHS_SessionDestroy(session_);
         session_ = nullptr;
+        // The session thread is joined. Delay decoding and SD writes until playback is over.
+        for (const auto& icon : stream_icons_) {
+            if (game_icon::store_stream(icon)) {
+                logger_.info("Saved Steam game icon: gameId=" + std::to_string(icon.game) +
+                             " size=" + std::to_string(icon.side));
+            }
+        }
+        stream_icons_.clear();
     }
+}
+
+void SteamClient::stop_transport() {
+    stop_switch_sixaxis();
+    destroy_session();
 
     if (hid_provider_) {
         IHS_HIDProviderSDLDestroy(hid_provider_);
@@ -803,6 +824,9 @@ void SteamClient::stop_transport() {
     }
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
+        volatile uint8_t* psk = pending_session_info_.sessionKey;
+        for (size_t i = 0; i < sizeof(pending_session_info_.sessionKey); ++i) psk[i] = 0;
+        pending_session_info_ = {};
         has_pending_session_ = false;
         connect_on_discover_ = false;
         has_pin_target_host_ = false;
@@ -929,6 +953,9 @@ void SteamClient::tick() {
         std::lock_guard<std::mutex> lock(state_mutex_);
         if (has_pending_session_) {
             info = pending_session_info_;
+            volatile uint8_t* psk = pending_session_info_.sessionKey;
+            for (size_t i = 0; i < sizeof(pending_session_info_.sessionKey); ++i) psk[i] = 0;
+            pending_session_info_ = {};
             has_pending_session_ = false;
             should_start = true;
         }
@@ -992,14 +1019,7 @@ void SteamClient::tick() {
         client_ = nullptr;
     }
 
-    if (session_) {
-        IHS_SessionDisconnect(session_);
-        IHS_SessionThreadedJoin(session_);
-        // SessionDestroy joins the video channel, whose stop callback owns
-        // decoder shutdown. Joining the decoder here races that callback.
-        IHS_SessionDestroy(session_);
-        session_ = nullptr;
-    }
+    destroy_session();
     if (hid_provider_) {
         IHS_HIDProviderSDLDestroy(hid_provider_);
         hid_provider_ = nullptr;
@@ -1008,6 +1028,10 @@ void SteamClient::tick() {
     video_started_ = false;
     session_connected_at_ = {};
     session_ = IHS_SessionCreate(&client_cfg_, &info);
+    {
+        volatile uint8_t* isk = info.sessionKey;
+        for (size_t i = 0; i < sizeof(info.sessionKey); ++i) isk[i] = 0;
+    }
     if (session_ && net_test_mode_.load()) {
         net_test_host_target_kbps_.store(0);
         IHS_SessionEnableNetworkTest(session_, 15000, &SteamClient::on_net_test_packet, this);
@@ -1029,7 +1053,8 @@ void SteamClient::tick() {
         &SteamClient::on_session_connected,
         &SteamClient::on_session_disconnected,
         nullptr,
-        &SteamClient::on_activity_changed
+        &SteamClient::on_activity_changed,
+        &SteamClient::on_game_icon
     };
     static const IHS_StreamVideoCallbacks video_cb = {
         &SteamClient::on_video_start,
@@ -1391,8 +1416,9 @@ void SteamClient::request_streaming(const IHS_HostInfo& host) {
     req.networkTest = net_test_mode_.load();
 
     logger_.info(std::string("Sending streaming request to ") + host.hostname +
-                 " (" + std::to_string(prof.width()) + "x" + std::to_string(prof.height()) +
-                 "@" + std::to_string(prof.fps) + ", " +
+                 " (gameId=" + std::to_string(req.gameId) + ", " +
+                 std::to_string(req.maxResolution.x) + "x" + std::to_string(req.maxResolution.y) +
+                 "@" + std::to_string(req.maxFps) + ", " +
                  std::to_string(prof.bitrate_kbps) + " kbps, mode=" +
                  AppConfig::launch_mode_to_string(requested_launch_mode_) + ")");
     IHS_ClientStreamingRequest(client_, &host, &req);
@@ -1400,15 +1426,14 @@ void SteamClient::request_streaming(const IHS_HostInfo& host) {
 
 void SteamClient::request_pairing(IHS_Client* client, const IHS_HostInfo& host) {
     const std::string pin = generate_pin();
-    {
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        current_pin_ = pin;
+    if (!IHS_ClientAuthorizationRequest(client, &host, pin.c_str())) {
+        on_auth_failed(client, &host, IHS_AuthorizationFailed, this);
+        return;
     }
     logger_.info("Requesting PIN pairing");
     telemetry_.modify([&](StreamStats& st) {
         st.status_text = std::string(host.hostname) + " — " + i18n_.tr("status_pin_prompt") + pin;
     });
-    IHS_ClientAuthorizationRequest(client, &host, pin.c_str());
 }
 
 void SteamClient::on_discovered(IHS_Client* client, const IHS_HostInfo* host, void* context) {
@@ -1491,16 +1516,11 @@ void SteamClient::on_discovered(IHS_Client* client, const IHS_HostInfo* host, vo
     else self->request_streaming(*host);
 }
 
-void SteamClient::on_auth_progress(IHS_Client* /*client*/, const IHS_HostInfo* host, void* context) {
+void SteamClient::on_auth_retry(IHS_Client*, const IHS_HostInfo* host, const char* pin, void* context) {
     auto* self = static_cast<SteamClient*>(context);
-    std::string pin;
-    {
-        std::lock_guard<std::mutex> lock(self->state_mutex_);
-        pin = self->current_pin_;
-    }
     self->telemetry_.modify([self, host, pin](StreamStats& st) {
         st.status_text = std::string(host ? host->hostname : "Steam") + " — " +
-                         self->i18n_.tr("status_pin_prompt") + pin;
+                         self->i18n_.tr("status_pin_retry") + pin;
     });
 }
 
@@ -1542,6 +1562,13 @@ void SteamClient::on_auth_failed(IHS_Client* /*client*/, const IHS_HostInfo* /*h
     self->telemetry_.modify([self](StreamStats& st) {
         st.status_text = self->i18n_.tr("status_auth_fail");
     });
+    if (self->net_test_mode_.load()) {
+        self->telemetry_.modify_net_test([self](NetTestStats& nt) {
+            nt.active = false;
+            nt.failed = true;
+            nt.status_text = self->i18n_.tr("status_auth_fail");
+        });
+    }
 }
 
 void SteamClient::on_stream_progress(IHS_Client* /*client*/, const IHS_HostInfo* /*host*/, void* context) {
@@ -1555,6 +1582,13 @@ void SteamClient::on_stream_success(IHS_Client* client, const IHS_HostInfo* host
                                     const IHS_SocketAddress* address,
                                     const uint8_t* session_key, size_t session_key_len, void* context) {
     auto* self = static_cast<SteamClient*>(context);
+    if (!address || address->port == 0 || !session_key ||
+        (session_key_len != 16 && session_key_len != 32)) {
+        self->logger_.error("Rejected streaming grant with invalid session key or port (keyLen=" +
+                            std::to_string(session_key_len) + ")");
+        on_stream_failed(client, host, IHS_StreamingFailed, context);
+        return;
+    }
     self->logger_.info("Streaming request granted by host! Preparing session...");
     const bool key_saved = self->save_identity(client);
 
@@ -1579,17 +1613,10 @@ void SteamClient::on_stream_success(IHS_Client* client, const IHS_HostInfo* host
     {
         std::lock_guard<std::mutex> lock(self->state_mutex_);
         std::memset(&self->pending_session_info_, 0, sizeof(self->pending_session_info_));
-        if (address) {
-            self->pending_session_info_.address = *address;
-            self->session_stream_port_ = address->port;
-        } else {
-            self->session_stream_port_ = 0;
-        }
-        const size_t copy_len = std::min(session_key_len, sizeof(self->pending_session_info_.sessionKey));
-        if (session_key && copy_len > 0) {
-            std::memcpy(self->pending_session_info_.sessionKey, session_key, copy_len);
-            self->pending_session_info_.sessionKeyLen = copy_len;
-        }
+        self->pending_session_info_.address = *address;
+        self->session_stream_port_ = address->port;
+        std::memcpy(self->pending_session_info_.sessionKey, session_key, session_key_len);
+        self->pending_session_info_.sessionKeyLen = session_key_len;
         self->has_pin_target_host_ = false;
         self->stream_pin_rejected_ = false;
         self->has_pending_session_ = true;
@@ -1985,6 +2012,44 @@ int SteamClient::on_video_start(IHS_Session* /*session*/, const IHS_StreamVideoC
     {
         std::lock_guard<std::mutex> lock(self->state_mutex_);
         self->video_started_ = true;
+        if (!self->net_test_mode_.load()) {
+            const auto now_tp = std::chrono::steady_clock::now();
+            const uint64_t now_ms = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(now_tp.time_since_epoch()).count());
+            const bool docked = AppConfig::is_docked_now();
+            uint32_t auto_cap_kbps = docked ? 35000u : 28000u;
+            if (self->tested_bitrate_limit_kbps_ > 0 &&
+                self->session_host_ip_ == self->tested_host_ip_ &&
+                docked == self->network_test_docked_) {
+                auto_cap_kbps = self->tested_bitrate_limit_kbps_;
+            }
+            bool dyn_enabled = self->requested_profile_.dynamic_resolution;
+            if (const auto* gp = self->config_.find_game_profile(self->active_game_id_)) {
+                dyn_enabled = docked ? gp->docked.dynamic_resolution : gp->handheld.dynamic_resolution;
+            }
+            self->governor_.reset(static_cast<uint32_t>(self->requested_profile_.width()),
+                                  static_cast<uint32_t>(self->requested_profile_.height()),
+                                  self->requested_profile_.bitrate_kbps,
+                                  auto_cap_kbps,
+                                  static_cast<int32_t>(self->requested_profile_.host_quality),
+                                  dyn_enabled,
+                                  now_ms);
+            if (self->session_) {
+                IHS_SessionGetNetworkHealth(self->session_, &self->prev_net_health_);
+                self->prev_log_health_ = self->prev_net_health_;
+            } else {
+                self->prev_net_health_ = {};
+                self->prev_log_health_ = {};
+            }
+            self->prev_gov_drops_ = 0;
+            self->prev_gov_aud_underruns_ = self->audio_underruns_.load(std::memory_order_relaxed);
+            self->prev_log_aud_plc_ = self->audio_plc_frames_.load(std::memory_order_relaxed);
+            self->prev_log_aud_underruns_ = self->prev_gov_aud_underruns_;
+            self->quiet_health_intervals_ = 0;
+            self->last_governor_tick_ = now_tp;
+            self->next_governor_tick_ = now_tp + std::chrono::milliseconds(500);
+            self->next_health_log_ = now_tp + std::chrono::seconds(5);
+        }
     }
     self->rate_window_start_ = std::chrono::steady_clock::now();
     self->window_bytes_ = 0;
@@ -2167,12 +2232,25 @@ int SteamClient::on_audio_submit(IHS_Session* session, IHS_Buffer* data, void* c
         const uint32_t cap_ms = low_lat ? 65u : 125u;
         const size_t frame_bytes = static_cast<size_t>(self->audio_channels_) * sizeof(int16_t);
 
+        const uint64_t now_ms = static_cast<uint64_t>(std::max<uint64_t>(
+            1ULL,
+            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count())));
+
         auto feed_pcm = [&](const int16_t* pcm, size_t frames) {
             const Uint32 queued_before = SDL_GetQueuedAudioSize(self->audio_dev_);
-            const AudioPacerResult pr = self->audio_pacer_.process_frame(pcm, frames, queued_before, cap_ms);
+            const AudioPacerResult pr = self->audio_pacer_.process_frame(pcm, frames, queued_before, cap_ms, now_ms);
             if (pr.pcm_data && pr.pcm_frames > 0) {
-                SDL_QueueAudio(self->audio_dev_, pr.pcm_data,
-                               static_cast<Uint32>(pr.pcm_frames * frame_bytes));
+                const auto bytes = static_cast<Uint32>(pr.pcm_frames * frame_bytes);
+                const int16_t* samples = pr.pcm_data;
+                if (self->stream_volume_ < 100) {
+                    auto& buf = self->scaled_audio_;
+                    buf.resize(bytes / sizeof(int16_t));
+                    for (size_t i = 0; i < buf.size(); ++i)
+                        buf[i] = static_cast<int16_t>(samples[i] * self->stream_volume_ / 100);
+                    samples = buf.data();
+                }
+                SDL_QueueAudio(self->audio_dev_, samples, bytes);
             }
             if (pr.unpause_device) {
                 SDL_PauseAudioDevice(self->audio_dev_, 0);
@@ -2235,6 +2313,18 @@ int SteamClient::on_audio_submit(IHS_Session* session, IHS_Buffer* data, void* c
 void SteamClient::on_audio_stop(IHS_Session* /*session*/, void* context) {
     auto* self = static_cast<SteamClient*>(context);
     self->close_audio();
+}
+
+void SteamClient::on_game_icon(IHS_Session*, uint64_t game_id, uint32_t side,
+                               const uint8_t* data, size_t size, void* context) {
+    auto* self = static_cast<SteamClient*>(context);
+    if (!game_id || !data || self->net_test_mode_.load()) return;
+    auto& icons = self->stream_icons_;
+    for (const auto& icon : icons)
+        if (icon.game == game_id && icon.side >= side) return;
+    std::erase_if(icons, [game_id](const auto& icon) { return icon.game == game_id; });
+    if (icons.size() >= 12) icons.pop_front();
+    icons.push_back({self->current_host_.clientId, game_id, side, {data, data + size}});
 }
 
 void SteamClient::on_activity_changed(IHS_Session* /*session*/, uint64_t game_id, const char* game_name, void* context) {

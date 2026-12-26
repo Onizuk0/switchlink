@@ -42,13 +42,15 @@ struct StreamGovernorDecision {
 };
 
 // Real-time "connect and play" stream stability controller:
-// 1. Protects audio continuity and locked 60+ FPS delivery above raw video bitrate.
-// 2. Cuts video bitrate cap FIRST on transient packet loss / window discards / audio distress.
-// 3. When dynamic_resolution is enabled and congestion persists (or bitrate drops below
-//    the clean-encoding floor of the current resolution), steps down ONE notch at a time
-//    along a 7-level 16:9 ladder (1440p -> 1080p -> 900p -> 792p -> 720p -> 648p -> 540p).
-// 4. Smoothly recovers bitrate and then resolution (one notch at a time with hysteresis)
-//    once the wireless link stays loss-free.
+// 1. Drives Steam's encoder in explicit capped-VBR mode at full ceiling (28-35 Mbps on Auto)
+//    so low-motion VBR scenes (visual novels, menus, 2D games) always keep instant burst headroom
+//    instead of suffering Steam's legacy 3 Mbps Autodetect ramp-up grain/blur.
+// 2. Reacts ONLY to genuine wire packet loss (video missing packets / wire audio discards),
+//    never cutting bitrate on 0% loss VBR dips or local SDL chunk drains.
+// 3. When dynamic_resolution is disabled, enforces a resolution-appropriate clean bitrate floor
+//    and preserves encoder quality preset so 1080p never collapses into macroblock blur.
+// 4. When dynamic_resolution is enabled and congestion persists, steps down ONE notch at a time
+//    along a 7-level 16:9 ladder and smoothly recovers bitrate and resolution once loss clears.
 class StreamGovernor {
 public:
     static constexpr uint32_t kMinBitrateKbps = 3500u;
@@ -87,6 +89,7 @@ public:
         start_ms_ = start_ms;
         last_bitrate_change_ms_ = start_ms;
         last_res_change_ms_ = start_ms;
+        last_config_send_ms_ = start_ms;
         clean_duration_ms_ = 0;
         congested_streak_ = 0;
         clean_streak_ = 0;
@@ -99,13 +102,28 @@ public:
             return dec;
         }
         dynamic_resolution_enabled_ = enabled;
-        if (!enabled && current_rung_ != top_rung_) {
-            current_rung_ = top_rung_;
-            last_res_change_ms_ = now_ms;
+        bool changed = false;
+        if (!enabled) {
+            if (current_rung_ != top_rung_) {
+                current_rung_ = top_rung_;
+                last_res_change_ms_ = now_ms;
+                changed = true;
+            }
+            const uint32_t fixed_floor =
+                std::min(ceiling_kbps_, std::max(kMinBitrateKbps, (kLadder[top_rung_].min_clean_kbps * 70u) / 100u));
+            if (current_cap_kbps_ < fixed_floor) {
+                current_cap_kbps_ = fixed_floor;
+                last_bitrate_change_ms_ = now_ms;
+                changed = true;
+            }
+        }
+        if (changed) {
             dec = current_decision(0.0f);
             dec.resolution_changed = true;
+            dec.cap_changed = true;
             dec.config_changed = true;
             last_sent_cap_kbps_ = current_cap_kbps_;
+            last_config_send_ms_ = now_ms;
         }
         return dec;
     }
@@ -139,25 +157,30 @@ public:
             start_ms_ = s.now_ms;
             last_bitrate_change_ms_ = s.now_ms;
             last_res_change_ms_ = s.now_ms;
+            last_config_send_ms_ = s.now_ms;
         }
-        // Ignore the first 1.5s startup handshake / initial IDR burst unless audio is already dropping.
-        const bool audio_distress = (s.audio_discarded_slots > 0 || s.audio_underruns_delta > 0 ||
-                                     s.audio_missing_packets >= 2);
-        if (!audio_distress && s.now_ms >= start_ms_ && (s.now_ms - start_ms_) < 1500u) {
+
+        // Only count audio distress when actual wire audio packets/slots were lost (never on 0-loss SDL pulls).
+        const bool audio_distress =
+            (s.audio_discarded_slots > 0 && (s.audio_missing_packets > 0 || s.audio_underruns_delta > 0)) ||
+            (s.audio_missing_packets >= 3u);
+
+        // Ignore the first 2.0s after video start (initial IDR burst) unless wire audio is already dropping.
+        if (!audio_distress && s.now_ms >= start_ms_ && (s.now_ms - start_ms_) < 2000u) {
             return dec;
         }
 
         const bool severe = audio_distress ||
                             loss_pct >= 3.5f ||
-                            s.keyframe_requests_delta >= 2u ||
+                            (s.keyframe_requests_delta >= 2u && s.video_missing_packets > 0) ||
                             (s.video_discarded_slots > 0 && loss_pct >= 1.5f);
         const bool moderate = !severe &&
-                              (loss_pct >= 1.0f ||
-                               s.video_discarded_slots > 0 ||
-                               s.keyframe_requests_delta >= 1u ||
-                               s.ping_ms >= 50.0f);
+                              (loss_pct >= 1.2f ||
+                               (s.video_discarded_slots > 0 && s.video_missing_packets > 0) ||
+                               (s.keyframe_requests_delta >= 1u && s.video_missing_packets > 0) ||
+                               (s.ping_ms >= 65.0f && loss_pct >= 0.5f));
         const bool clean = !severe && !moderate &&
-                           loss_pct < 0.25f &&
+                           loss_pct < 0.30f &&
                            s.audio_missing_packets == 0 &&
                            s.decode_drops_delta == 0;
 
@@ -169,15 +192,26 @@ public:
             clean_streak_ = 0;
             ++congested_streak_;
 
-            const uint64_t br_cooldown = severe ? 450u : 750u;
+            const uint64_t br_cooldown = severe ? 650u : 1000u;
             if (s.now_ms >= last_bitrate_change_ms_ && (s.now_ms - last_bitrate_change_ms_) >= br_cooldown) {
                 uint32_t anchor = current_cap_kbps_;
-                if (s.rx_bitrate_kbps >= kMinBitrateKbps && s.rx_bitrate_kbps + 1500u < current_cap_kbps_) {
-                    // Anchor near actual congested throughput so the cut takes effect immediately.
-                    anchor = std::max(s.rx_bitrate_kbps + 1200u, (current_cap_kbps_ * 68u) / 100u);
+                // Never anchor to VBR rx_bitrate_kbps on static/low-motion scenes; only anchor when
+                // high packet loss (>=10%) occurs under active multi-Mbps load.
+                if (loss_pct >= 10.0f && s.rx_bitrate_kbps >= 6000u && s.rx_bitrate_kbps + 2000u < current_cap_kbps_) {
+                    anchor = std::max(s.rx_bitrate_kbps + 1500u, (current_cap_kbps_ * 72u) / 100u);
                 }
-                const uint32_t factor_pct = severe ? (audio_distress ? 70u : 74u) : 84u;
-                const uint32_t next_cap = std::max(kMinBitrateKbps, (anchor * factor_pct) / 100u);
+                const uint32_t factor_pct = severe ? (audio_distress ? 74u : 78u) : 88u;
+
+                uint32_t min_floor = kMinBitrateKbps;
+                if (!dynamic_resolution_enabled_) {
+                    const uint32_t clean_70 = (kLadder[top_rung_].min_clean_kbps * 70u) / 100u;
+                    const uint32_t emergency_floor = (kLadder[top_rung_].min_clean_kbps * 48u) / 100u;
+                    const bool extreme_loss = (loss_pct >= 8.0f || (audio_distress && congested_streak_ >= 5u));
+                    min_floor = std::min(ceiling_kbps_,
+                                         std::max(kMinBitrateKbps, extreme_loss ? emergency_floor : clean_70));
+                }
+
+                const uint32_t next_cap = std::max(min_floor, (anchor * factor_pct) / 100u);
                 if (next_cap < current_cap_kbps_) {
                     current_cap_kbps_ = next_cap;
                     last_bitrate_change_ms_ = s.now_ms;
@@ -205,12 +239,12 @@ public:
             }
             clean_duration_ms_ += std::max<uint64_t>(100u, s.dt_ms);
 
-            // Step bitrate back up first after 4s of clean streaming.
+            // Step bitrate back up first after 3.5s of clean streaming.
             if (current_cap_kbps_ < ceiling_kbps_ &&
-                clean_duration_ms_ >= 4000u &&
+                clean_duration_ms_ >= 3500u &&
                 s.now_ms >= last_bitrate_change_ms_ &&
-                (s.now_ms - last_bitrate_change_ms_) >= 1500u) {
-                const uint32_t step = std::max<uint32_t>(1500u, (current_cap_kbps_ * 12u) / 100u);
+                (s.now_ms - last_bitrate_change_ms_) >= 1400u) {
+                const uint32_t step = std::max<uint32_t>(1800u, (current_cap_kbps_ * 14u) / 100u);
                 current_cap_kbps_ = std::min(ceiling_kbps_, current_cap_kbps_ + step);
                 last_bitrate_change_ms_ = s.now_ms;
             }
@@ -231,7 +265,7 @@ public:
                 }
             }
         } else {
-            // Mild jitter (<1% loss, 0 discards): hold steady without resetting clean progress completely.
+            // Mild jitter (<1.2% loss, 0 discards): hold steady without resetting clean progress completely.
             clean_streak_ = 0;
             if (clean_duration_ms_ > s.dt_ms) {
                 clean_duration_ms_ -= s.dt_ms;
@@ -248,9 +282,11 @@ public:
                                        ? (current_cap_kbps_ - last_sent_cap_kbps_)
                                        : (last_sent_cap_kbps_ - current_cap_kbps_);
         const bool returned_to_ceiling = (current_cap_kbps_ == ceiling_kbps_ && last_sent_cap_kbps_ != ceiling_kbps_);
-        if (dec.resolution_changed || returned_to_ceiling || cap_delta >= 1200u) {
+        const bool config_cooldown_ok = (s.now_ms >= last_config_send_ms_ && (s.now_ms - last_config_send_ms_) >= 2500u);
+        if (dec.resolution_changed || returned_to_ceiling || (cap_delta >= 2200u && config_cooldown_ok)) {
             dec.config_changed = true;
             last_sent_cap_kbps_ = current_cap_kbps_;
+            last_config_send_ms_ = s.now_ms;
         }
         return dec;
     }
@@ -271,11 +307,12 @@ private:
     StreamGovernorDecision current_decision(float loss_pct) const {
         StreamGovernorDecision dec{};
         dec.effective_cap_kbps = current_cap_kbps_;
-        if (current_cap_kbps_ < ceiling_kbps_) {
-            dec.desired_bitrate_kbps = static_cast<int32_t>(current_cap_kbps_);
-            dec.desired_quality = (current_cap_kbps_ <= 7500u) ? 1 : std::min<int32_t>(configured_quality_, 2);
+        dec.desired_bitrate_kbps = static_cast<int32_t>(current_cap_kbps_);
+        if (current_cap_kbps_ <= 5000u && congested_streak_ >= 3u) {
+            dec.desired_quality = 1;
+        } else if (current_cap_kbps_ < (ceiling_kbps_ * 55u) / 100u) {
+            dec.desired_quality = std::max<int32_t>(2, configured_quality_ - 1);
         } else {
-            dec.desired_bitrate_kbps = configured_bitrate_kbps_;
             dec.desired_quality = configured_quality_;
         }
         dec.width = current_width();
@@ -301,6 +338,7 @@ private:
     uint64_t start_ms_ = 0;
     uint64_t last_bitrate_change_ms_ = 0;
     uint64_t last_res_change_ms_ = 0;
+    uint64_t last_config_send_ms_ = 0;
     uint64_t clean_duration_ms_ = 0;
     uint32_t congested_streak_ = 0;
     uint32_t clean_streak_ = 0;

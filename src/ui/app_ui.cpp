@@ -1,4 +1,6 @@
 #include "ui/app_ui.hpp"
+#include "ui/theme.hpp"
+#include "core/shortcut_options.hpp"
 #include "ui/settings_layout.hpp"
 #include "core/cover_loader.hpp"
 #include "core/platform.hpp"
@@ -19,6 +21,7 @@
 #include <vector>
 
 namespace switchlink {
+using namespace theme;
 
 namespace {
 constexpr int kLogicalW = 1280;
@@ -36,19 +39,6 @@ constexpr const char* kSwitchFaceLabelMapping =
     "rightshoulder:b7,rightstick:b5,righttrigger:b9,rightx:a2,righty:a3,"
     "start:b10,x:b2,y:b3,";
 
-const SDL_Color kBgColor       = {10, 16, 28, 255};
-const SDL_Color kPanelColor    = {20, 30, 48, 220};
-const SDL_Color kCardColor     = {26, 38, 62, 230};
-const SDL_Color kCardFocus     = {38, 64, 108, 245};
-const SDL_Color kHintBgColor   = {14, 22, 36, 235};
-const SDL_Color kAccentColor   = {46, 124, 246, 255};
-const SDL_Color kAccentHover   = {76, 155, 255, 255};
-const SDL_Color kBorderNormal  = {62, 84, 122, 200};
-const SDL_Color kBorderFocus   = {120, 198, 255, 255};
-const SDL_Color kTextPrimary   = {242, 246, 255, 255};
-const SDL_Color kTextMuted     = {156, 174, 202, 255};
-const SDL_Color kGoodGreen     = {86, 228, 138, 255};
-const SDL_Color kWarnYellow    = {252, 202, 82, 255};
 constexpr SDL_Rect kForgetCancel{270, 439, 350, 64};
 constexpr SDL_Rect kForgetConfirm{660, 439, 350, 64};
 
@@ -175,7 +165,6 @@ AppUI::AppUI(AppConfig& config, Logger& logger, TelemetryStore& telemetry, I18n&
     : config_(config), logger_(logger), telemetry_(telemetry), i18n_(i18n) {
     screen_ = config_.first_run ? UiScreen::FirstRunLanguage : UiScreen::MainMenu;
     was_docked_ = AppConfig::is_docked_now();
-    settings_tab_ = was_docked_ ? SettingsTab::Docked : SettingsTab::Handheld;
 }
 
 AppUI::~AppUI() {
@@ -224,7 +213,28 @@ bool AppUI::init() {
     return true;
 }
 
+bool AppUI::launch_home_game() {
+    const auto id = ShortcutInstaller::running_id();
+    if (!GameShortcut::valid_id(id)) return false;
+    const auto* entry = config_.shortcut_by_id(id);
+    if (!entry || !config_.select_shortcut_host(*entry)) {
+        logger_.warn("HOME launch: missing shortcut or paired PC");
+        show_toast("shortcut_no_host", 3200, true);
+        return false;
+    }
+    // Bypass the PC picker, tutorial and fades. Discovery is pinned to the saved client ID.
+    pending_stream_game_id_ = entry->game.game_id;
+    logger_.info("HOME launch: gameId=" + std::to_string(pending_stream_game_id_) +
+                 " iconSource=" + (entry->icon_size ? std::to_string(entry->icon_size) : "SwitchLink"));
+    sounds_.suspend();
+    screen_ = UiScreen::Streaming;
+    if (on_connect_) on_connect_(pending_stream_game_id_);
+    if (entry->can_upgrade()) shortcuts_.tick(config_, logger_, true);
+    return true;
+}
+
 void AppUI::load_romfs_assets() {
+    shortcuts_.init(config_, ShortcutInstaller::running_id());
     bg_tex_ = load_jpeg_file_to_tex(deko_, "romfs:/bg.jpg");
     const char* cats[3] = {"buttons", "flags", "icons"};
     for (const char* cat : cats) {
@@ -297,17 +307,10 @@ void AppUI::start_fade_out_then(std::function<void()> action) {
 void AppUI::trigger_home_shortcut_install() {
     std::string detail;
     const ShortcutResult res = ShortcutInstaller::install(detail);
-    if (res == ShortcutResult::Added) {
-        sounds_.play(UiSfx::Notify);
-        toast_text_ = i18n_.tr("shortcut_added");
-    } else if (res == ShortcutResult::AlreadyExists) {
-        sounds_.play(UiSfx::Notify);
-        toast_text_ = i18n_.tr("shortcut_exists");
-    } else {
-        sounds_.play(UiSfx::Error);
-        toast_text_ = i18n_.tr("shortcut_failed");
-    }
-    toast_until_ms_ = SDL_GetTicks64() + 3800;
+    const bool added = res == ShortcutResult::Added;
+    const bool exists = res == ShortcutResult::AlreadyExists;
+    sounds_.play(added || exists ? UiSfx::Notify : UiSfx::Error);
+    show_toast(added ? "shortcut_added" : exists ? "shortcut_exists" : "shortcut_failed", 3800, true);
 }
 
 SDL_JoystickID AppUI::controller_instance_id() const {
@@ -347,6 +350,8 @@ void AppUI::clear_cover_cache() {
 }
 
 void AppUI::shutdown() {
+    editor_.shutdown();
+    shortcuts_.stop(config_, logger_);
     updater_.stop();
     cover_cancelled_.store(true);
     if (cover_thread_joinable_) {
@@ -546,21 +551,75 @@ void AppUI::begin_connect_to_host(const std::string& ip, uint64_t game_id, bool 
     launch_stream_with_tutorial_check(game_id);
 }
 
+void AppUI::show_toast(const char* key, uint64_t duration, bool bottom) {
+    toast_bottom_ = bottom;
+    toast_text_ = i18n_.tr(key);
+    toast_until_ms_ = SDL_GetTicks64() + duration;
+}
+
+void AppUI::open_settings(SettingsTab tab, int focus) {
+    if (tab == SettingsTab::Language) language_before_picker_ = config_.language_index;
+    settings_tab_ = tab;
+    settings_focus_ = focus;
+    settings_entrance_ = 0;
+    settings_lift_.fill(0.f);
+    screen_ = UiScreen::Settings;
+    log_clear_status_ = i18n_.tr("val_press_a");
+}
+
+const GameShortcut* AppUI::settings_shortcut() const {
+    auto host = settings_game_.host_client_id;
+    if (!host && config_.selected_host()) host = config_.selected_host()->client_id;
+    return config_.shortcut_for(host, settings_game_.game_id);
+}
+
+void AppUI::select_settings_tile() {
+    const auto tiles = settings::tiles(settings_tab_);
+    if (static_cast<size_t>(settings_focus_) >= tiles.size()) return;
+    const auto action = tiles[settings_focus_].action;
+    switch (action) {
+        case SettingsTab::Handheld:
+            open_settings(AppConfig::is_docked_now() ? SettingsTab::Docked : SettingsTab::Handheld);
+            break;
+        case SettingsTab::AddApplication: trigger_home_shortcut_install(); break;
+        case SettingsTab::AddGame: {
+            auto game = settings_game_;
+            game.title = shortcut::default_title(game);
+            GameShortcuts::Request request{std::move(game)};
+            if (const auto* saved = settings_shortcut()) request.show_badge = saved->show_badge;
+            show_toast(shortcuts_.request(config_, std::move(request)), 3200, true);
+            break;
+        }
+        case SettingsTab::RemoveRecent:
+            config_.remove_recent(settings_game_);
+            tile_focus_ = std::min(tile_focus_, main_tile_count() - 1);
+            center_main_tile();
+            handle_action_back();
+            show_toast("recent_removed");
+            break;
+        default: open_settings(action); break;
+    }
+}
+
 int AppUI::current_tab_row_count() const {
     switch (settings_tab_) {
-        case SettingsTab::Handheld: return 7;
-        case SettingsTab::Docked:   return 7;
-        case SettingsTab::Network:  return 6;
-        case SettingsTab::App:      return 11;
+        case SettingsTab::Handheld:
+        case SettingsTab::Docked:
+        case SettingsTab::Controls: return 7;
+        case SettingsTab::Network: return 6;
+        case SettingsTab::Volume: return 2;
+        default: return 1;
     }
-    return 7;
 }
 
 void AppUI::switch_settings_tab(int delta) {
-    const int cur = static_cast<int>(settings_tab_);
-    const int count = game_profile_draft_.game_id ? 2 : 4;
-    settings_tab_ = static_cast<SettingsTab>((cur + delta + count) % count);
-    settings_focus_ = 0;
+    if (settings_tab_ == SettingsTab::Volume) {
+        adjust_setting(settings_focus_, delta * 5);
+        return;
+    }
+    if (!settings::quality(settings_tab_)) return;
+    settings_tab_ = settings_tab_ == SettingsTab::Docked ? SettingsTab::Handheld : SettingsTab::Docked;
+    settings_entrance_ = 0;
     sounds_.play(UiSfx::Notify);
 }
 
@@ -619,6 +678,17 @@ bool AppUI::poll_and_render() {
     const float dt = std::clamp(static_cast<float>(now_ms - last_frame_ms_) / 1000.0f, 0.001f, 0.1f);
     last_frame_ms_ = now_ms;
 
+    const float move = 1.0f - std::exp(-16.f * dt);
+    main_tab_pos_ += (main_tab_ - main_tab_pos_) * move;
+    if (screen_ == UiScreen::Settings) {
+        settings_entrance_ += (1.f - settings_entrance_) * move;
+        for (int i = 0; i < 6; ++i)
+            settings_lift_[i] += ((settings_focus_ == i ? 1.f : 0.f) - settings_lift_[i]) * move;
+    }
+    editor_.tick();
+    if (const char* notice = shortcuts_.tick(config_, logger_, screen_ == UiScreen::MainMenu && !fade_dir_))
+        show_toast(notice, 3200, true);
+
     // Dock / Handheld transition sound (paid)
     const bool docked_now = AppConfig::is_docked_now();
     if (docked_now != was_docked_) {
@@ -639,6 +709,7 @@ bool AppUI::poll_and_render() {
             prev_stream_touch_ = HidTouchScreenState{};
             clear_video_frame();
             if (on_disconnect_) on_disconnect_();
+            shortcuts_.after_stream(config_);
             sounds_.resume();
             if (on_check_desktop_fail_ && on_check_desktop_fail_()) {
                 show_desktop_fail_popup_ = true;
@@ -679,7 +750,7 @@ bool AppUI::poll_and_render() {
     }
 
     // Smooth tile carousel scroll
-    tile_scroll_ += (tile_scroll_target_ - tile_scroll_) * std::min(1.0f, dt * 14.0f);
+    tile_scroll_ += (tile_scroll_target_ - tile_scroll_) * move;
 
     const bool in_focus = (appletGetFocusState() == AppletFocusState_InFocus);
     if (was_in_focus_ && !in_focus) {
@@ -764,8 +835,8 @@ bool AppUI::poll_and_render() {
     }
 
     // Keep focus on the preview while the user moves the left stick.
-    const bool preview_left = screen_ == UiScreen::Settings && settings_tab_ == SettingsTab::App &&
-                              settings_focus_ == 8;
+    const bool preview_left = screen_ == UiScreen::Settings && settings_tab_ == SettingsTab::Controls &&
+                              settings_focus_ == 5;
     if (in_focus && !preview_left && controller_ && !show_desktop_fail_popup_ && !show_applet_popup_ && !show_hotkeys_popup_ && (screen_ != UiScreen::Streaming || side_menu_open_)) {
         const int ax = SDL_GameControllerGetAxis(controller_, SDL_CONTROLLER_AXIS_LEFTX);
         const int ay = SDL_GameControllerGetAxis(controller_, SDL_CONTROLLER_AXIS_LEFTY);
@@ -785,6 +856,8 @@ bool AppUI::poll_and_render() {
                 else if (ny > 0) handle_side_menu_action(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
                 else if (nx < 0) handle_side_menu_action(SDL_CONTROLLER_BUTTON_DPAD_LEFT);
                 else if (nx > 0) handle_side_menu_action(SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
+            } else if (editor_.active()) {
+                editor_.move(nx, ny);
             } else {
                 if (ny < 0) handle_action_up();
                 else if (ny > 0) handle_action_down();
@@ -883,14 +956,15 @@ bool AppUI::poll_and_render() {
         }
 
         if (ev.type == SDL_CONTROLLERBUTTONDOWN) {
+            if (editor_.active()) {
+                editor_.button(ev.cbutton.button);
+                continue;
+            }
             switch (ev.cbutton.button) {
                 case SDL_CONTROLLER_BUTTON_START:
                     if (screen_ == UiScreen::MainMenu) {
                         sounds_.play(UiSfx::Confirm);
-                        settings_tab_ = AppConfig::is_docked_now() ? SettingsTab::Docked : SettingsTab::Handheld;
-                        settings_focus_ = 0;
-                        log_clear_status_ = i18n_.tr("val_press_a");
-                        screen_ = UiScreen::Settings;
+                        open_settings(SettingsTab::Root);
                     } else if (screen_ == UiScreen::HostPicker) {
                         prompt_forget_host();
                     }
@@ -901,7 +975,10 @@ bool AppUI::poll_and_render() {
                     }
                     break;
                 case SDL_CONTROLLER_BUTTON_X:
-                    if (screen_ == UiScreen::MainMenu) {
+                    if (screen_ == UiScreen::Settings && settings_tab_ == SettingsTab::Game) {
+                        settings_focus_ = 1;
+                        editor_.open();
+                    } else if (screen_ == UiScreen::MainMenu) {
                         handle_main_secondary();
                     } else if (screen_ == UiScreen::HostPicker) {
                         sounds_.play(UiSfx::Confirm);
@@ -911,9 +988,10 @@ bool AppUI::poll_and_render() {
                     }
                     break;
                 case SDL_CONTROLLER_BUTTON_Y:
-                    if (screen_ == UiScreen::Settings && game_profile_draft_.game_id) {
+                    if (screen_ == UiScreen::Settings && settings::quality(settings_tab_) && game_profile_draft_.game_id) {
                         config_.remove_game_profile(game_profile_draft_.game_id);
-                        game_profile_draft_ = {};
+                        game_profile_draft_ = {settings_game_.game_id, config_.handheld, config_.docked};
+                        game_profile_dirty_ = false;
                         handle_action_back();
                     } else if ((screen_ == UiScreen::MainMenu || screen_ == UiScreen::HostPicker) && on_scan_hosts_) {
                         sounds_.play(UiSfx::Notify);
@@ -986,9 +1064,14 @@ bool AppUI::poll_and_render() {
         if (!host_to_forget_.ip.empty()) render_forget_host_popup();
         if (toast_until_ms_ > now_ms && !toast_text_.empty()) {
             const auto& fg = active_fonts();
-            SDL_Rect tr{240, 24, 800, 48};
+            int tw = 0;
+            TTF_SizeUTF8(fg.body, toast_text_.c_str(), &tw, nullptr);
+            auto* font = tw > 1110 ? fg.small : fg.body;
+            if (font != fg.body) TTF_SizeUTF8(font, toast_text_.c_str(), &tw, nullptr);
+            const int w = std::clamp(tw + 60, 400, 1180);
+            SDL_Rect tr{(kLogicalW - w) / 2, toast_bottom_ ? 596 : 24, w, 48};
             draw_rounded_card(tr, SDL_Color{22, 58, 44, 245}, kGoodGreen, 10, 2);
-            draw_text(fg.body, toast_text_, kLogicalW / 2, 48, kTextPrimary, true, true);
+            draw_text(font, toast_text_, kLogicalW / 2, tr.y + tr.h / 2, kTextPrimary, true, true);
         }
         if (fade_alpha_ > 0.005f) {
             deko_.draw_rect(0.0f, 0.0f, 1280.0f, 720.0f, 0, 0, 0,
@@ -1154,15 +1237,14 @@ void AppUI::prompt_host_stream_pin(bool rejected, const std::string& host_name) 
             if (on_submit_stream_pin_) on_submit_stream_pin_(pin);
             return;
         }
-        toast_text_ = i18n_.tr("host_pin_invalid");
-        toast_until_ms_ = SDL_GetTicks64() + 3800;
+        show_toast("host_pin_invalid", 3800);
     }
     handle_action_back();
 }
 
 std::string AppUI::main_secondary_label() const {
     if (main_tab_ == 0) {
-        return (tile_focus_ < main_host_tile_count()) ? "IP" : i18n_.tr("act_game_profile");
+        return (tile_focus_ < main_host_tile_count()) ? "IP" : i18n_.tr("game_options");
     }
     if (tile_focus_ == 0) return "IP";
     return i18n_.tr("act_wake_pc");
@@ -1182,11 +1264,9 @@ void AppUI::handle_main_secondary() {
         const auto& game = recent[index];
         const auto* profile = config_.find_game_profile(game.game_id);
         game_profile_draft_ = profile ? *profile : GameProfile{game.game_id, config_.handheld, config_.docked};
-        game_profile_title_ = game.title;
+        settings_game_ = game;
         game_profile_dirty_ = false;
-        settings_tab_ = AppConfig::is_docked_now() ? SettingsTab::Docked : SettingsTab::Handheld;
-        settings_focus_ = 0;
-        screen_ = UiScreen::Settings;
+        open_settings(SettingsTab::Game);
         sounds_.play(UiSfx::Confirm);
         return;
     }
@@ -1213,8 +1293,7 @@ bool AppUI::edit_wake_mac(SavedHost& host) {
     if (R_FAILED(entered)) return false;
     std::array<uint8_t, 6> parsed;
     if (!parse_mac_address(input, parsed)) {
-        toast_text_ = i18n_.tr("wake_invalid_mac");
-        toast_until_ms_ = SDL_GetTicks64() + 3800;
+        show_toast("wake_invalid_mac", 3800);
         return false;
     }
     host.wake_mac = input;
@@ -1225,8 +1304,7 @@ bool AppUI::edit_wake_mac(SavedHost& host) {
 void AppUI::wake_selected_host(SavedHost& host) {
     if (host.wake_mac.empty() && !edit_wake_mac(host)) return;
     const bool sent = on_wake_ && on_wake_(host);
-    toast_text_ = i18n_.tr(sent ? "wake_sent" : "wake_failed");
-    toast_until_ms_ = SDL_GetTicks64() + 3800;
+    show_toast(sent ? "wake_sent" : "wake_failed", 3800);
     sounds_.play(sent ? UiSfx::Confirm : UiSfx::Error);
 }
 
@@ -1244,8 +1322,7 @@ void AppUI::confirm_forget_host() {
         tile_focus_ = 0;
         tile_scroll_ = tile_scroll_target_ = 0.0f;
     }
-    toast_text_ = i18n_.tr(forgotten ? "host_forgotten" : "forget_host_failed");
-    toast_until_ms_ = SDL_GetTicks64() + 3800;
+    show_toast(forgotten ? "host_forgotten" : "forget_host_failed", 3800);
     sounds_.play(forgotten ? UiSfx::Confirm : UiSfx::Error);
 }
 
@@ -1264,7 +1341,7 @@ StreamProfile& AppUI::stream_profile() {
 }
 
 void AppUI::adjust_setting(int row, int dir) {
-    sounds_.play(UiSfx::Move);
+    if (settings_tab_ != SettingsTab::Volume) sounds_.play(UiSfx::Move);
     if (settings_tab_ == SettingsTab::Handheld || settings_tab_ == SettingsTab::Docked) {
         const bool is_dock = (settings_tab_ == SettingsTab::Docked);
         StreamProfile& prof = settings_profile(is_dock);
@@ -1323,25 +1400,20 @@ void AppUI::adjust_setting(int row, int dir) {
             case 4: config_.auto_reconnect = !config_.auto_reconnect; break;
             default: break;
         }
-    } else if (settings_tab_ == SettingsTab::App) {
+    } else if (settings_tab_ == SettingsTab::Volume) {
+        auto& value = row == 0 ? config_.ui_sound_volume : config_.stream_volume;
+        value = std::clamp(value + dir, 0, 100);
+        sounds_.set_volume(config_.ui_sound_volume);
+        sounds_.play(UiSfx::Move);
+    } else if (settings_tab_ == SettingsTab::Controls) {
         switch (row) {
-            case 0:
-                config_.language_index = (config_.language_index + dir + I18n::kLangCount) % I18n::kLangCount;
-                i18n_.set_language(config_.language_index);
-                log_clear_status_ = i18n_.tr("val_press_a");
-                break;
-            case 1:
-                config_.ui_sound_volume = (config_.ui_sound_volume + dir * 10 + 110) % 110;
-                sounds_.set_volume(config_.ui_sound_volume);
-                sounds_.play(UiSfx::Move);
-                break;
-            case 2: config_.overlay_enabled = !config_.overlay_enabled; break;
-            case 3: config_.low_latency_video = !config_.low_latency_video; break;
-            case 4: config_.low_latency_audio = !config_.low_latency_audio; break;
-            case 5: config_.fast_vsync_input = !config_.fast_vsync_input; break;
-            case 6: config_.touch_input_enabled = !config_.touch_input_enabled; break;
-            case 8: config_.left_stick_deadzone = std::clamp(config_.left_stick_deadzone + dir * 2, 0, 30); break;
-            case 9: config_.right_stick_deadzone = std::clamp(config_.right_stick_deadzone + dir * 2, 0, 30); break;
+            case 0: config_.overlay_enabled = !config_.overlay_enabled; break;
+            case 1: config_.low_latency_video = !config_.low_latency_video; break;
+            case 2: config_.low_latency_audio = !config_.low_latency_audio; break;
+            case 3: config_.fast_vsync_input = !config_.fast_vsync_input; break;
+            case 4: config_.touch_input_enabled = !config_.touch_input_enabled; break;
+            case 5: config_.left_stick_deadzone = std::clamp(config_.left_stick_deadzone + dir * 2, 0, 30); break;
+            case 6: config_.right_stick_deadzone = std::clamp(config_.right_stick_deadzone + dir * 2, 0, 30); break;
             default: break;
         }
     }
@@ -1349,6 +1421,12 @@ void AppUI::adjust_setting(int row, int dir) {
 }
 
 void AppUI::handle_action_up() {
+    if (language_picker_open()) return;
+    if (screen_ == UiScreen::Settings && !settings::tiles(settings_tab_).empty()) {
+        settings_focus_ = settings::move_tile(settings_tab_, settings_focus_, 0, -1);
+        sounds_.play(UiSfx::Move);
+        return;
+    }
     if (screen_ == UiScreen::HostPicker) {
         const int n = static_cast<int>(config_.saved_hosts.size());
         if (n > 0) { picker_focus_ = (picker_focus_ + n - 1) % n; sounds_.play(UiSfx::Move); }
@@ -1360,6 +1438,12 @@ void AppUI::handle_action_up() {
 }
 
 void AppUI::handle_action_down() {
+    if (language_picker_open()) return;
+    if (screen_ == UiScreen::Settings && !settings::tiles(settings_tab_).empty()) {
+        settings_focus_ = settings::move_tile(settings_tab_, settings_focus_, 0, 1);
+        sounds_.play(UiSfx::Move);
+        return;
+    }
     if (screen_ == UiScreen::HostPicker) {
         const int n = static_cast<int>(config_.saved_hosts.size());
         if (n > 0) { picker_focus_ = (picker_focus_ + 1) % n; sounds_.play(UiSfx::Move); }
@@ -1371,7 +1455,12 @@ void AppUI::handle_action_down() {
 }
 
 void AppUI::handle_action_left() {
-    if (screen_ == UiScreen::FirstRunLanguage) {
+    if (screen_ == UiScreen::Settings && !settings::tiles(settings_tab_).empty()) {
+        settings_focus_ = settings::move_tile(settings_tab_, settings_focus_, -1, 0);
+        sounds_.play(UiSfx::Move);
+        return;
+    }
+    if (language_picker_open()) {
         config_.language_index = (config_.language_index + I18n::kLangCount - 1) % I18n::kLangCount;
         i18n_.set_language(config_.language_index);
         sounds_.play(UiSfx::Move);
@@ -1394,7 +1483,12 @@ void AppUI::handle_action_left() {
 }
 
 void AppUI::handle_action_right() {
-    if (screen_ == UiScreen::FirstRunLanguage) {
+    if (screen_ == UiScreen::Settings && !settings::tiles(settings_tab_).empty()) {
+        settings_focus_ = settings::move_tile(settings_tab_, settings_focus_, 1, 0);
+        sounds_.play(UiSfx::Move);
+        return;
+    }
+    if (language_picker_open()) {
         config_.language_index = (config_.language_index + 1) % I18n::kLangCount;
         i18n_.set_language(config_.language_index);
         sounds_.play(UiSfx::Move);
@@ -1417,12 +1511,8 @@ void AppUI::handle_action_right() {
 }
 
 void AppUI::handle_action_confirm() {
-    if (screen_ == UiScreen::FirstRunLanguage) {
-        sounds_.play(UiSfx::Confirm);
-        config_.first_run = false;
-        config_.save(Platform::config_path());
-        if (on_scan_hosts_) on_scan_hosts_();
-        screen_ = UiScreen::MainMenu;
+    if (language_picker_open()) {
+        confirm_language();
         return;
     }
     if (screen_ == UiScreen::HostPicker) {
@@ -1501,7 +1591,9 @@ void AppUI::handle_action_confirm() {
     }
     if (screen_ == UiScreen::Settings) {
         sounds_.play(UiSfx::Confirm);
-        if (settings_tab_ == SettingsTab::Network && settings_focus_ == 3) {
+        if (!settings::tiles(settings_tab_).empty()) {
+            select_settings_tile();
+        } else if (settings_tab_ == SettingsTab::Network && settings_focus_ == 3) {
             net_rec_applied_ = false;
             net_result_focus_ = 0;
             net_test_return_screen_ = UiScreen::Settings;
@@ -1514,9 +1606,9 @@ void AppUI::handle_action_confirm() {
                     break;
                 }
             }
-        } else if (settings_tab_ == SettingsTab::App && settings_focus_ == 7) {
+        } else if (settings_tab_ == SettingsTab::Logs) {
             if (logger_.clear()) log_clear_status_ = i18n_.tr("val_cleared");
-        } else if (settings_tab_ == SettingsTab::App && settings_focus_ == 10) {
+        } else if (settings_tab_ == SettingsTab::Update) {
             updater_.start(logger_);
         } else {
             adjust_setting(settings_focus_, 1);
@@ -1533,17 +1625,28 @@ void AppUI::handle_action_back() {
         screen_ = net_test_return_screen_;
         if (on_resume_discovery_) on_resume_discovery_();
     } else if (screen_ == UiScreen::Settings) {
+        if (settings_tab_ == SettingsTab::Language) {
+            config_.language_index = language_before_picker_;
+            i18n_.set_language(config_.language_index);
+        }
         if (game_profile_draft_.game_id && game_profile_dirty_) config_.save_game_profile(game_profile_draft_);
-        game_profile_draft_ = {};
         game_profile_dirty_ = false;
         config_.sync_legacy_from_active();
         config_.save(Platform::config_path());
-        screen_ = UiScreen::MainMenu;
+        if (settings_tab_ == SettingsTab::Root || settings_tab_ == SettingsTab::Game) {
+            game_profile_draft_ = {};
+            settings_game_ = {};
+            screen_ = UiScreen::MainMenu;
+        } else {
+            const auto parent = settings::parent(settings_tab_, settings_game_.game_id != 0);
+            open_settings(parent.page, parent.focus);
+        }
     } else if (screen_ == UiScreen::Streaming) {
         side_menu_open_ = false;
         prev_stream_touch_ = HidTouchScreenState{};
         clear_video_frame();
         if (on_disconnect_) on_disconnect_();
+        shortcuts_.after_stream(config_);
         sounds_.resume();
         sounds_.play(UiSfx::Back);
         screen_ = UiScreen::MainMenu;
@@ -1554,6 +1657,7 @@ void AppUI::handle_action_back() {
 }
 
 void AppUI::handle_click_at(int x, int y) {
+    if (editor_.active()) { editor_.touch(x, y); return; }
     if (!host_to_forget_.ip.empty()) {
         if (point_in_rect(x, y, kForgetConfirm)) confirm_forget_host();
         if (point_in_rect(x, y, kForgetCancel)) {
@@ -1562,7 +1666,11 @@ void AppUI::handle_click_at(int x, int y) {
         }
         return;
     }
-    if (screen_ == UiScreen::FirstRunLanguage) {
+    if (language_picker_open()) {
+        if (screen_ == UiScreen::Settings && point_in_rect(x, y, btn_settings_back_)) {
+            handle_action_back();
+            return;
+        }
         if (point_in_rect(x, y, SDL_Rect{150, 200, 240, 240})) { handle_action_left(); return; }
         if (point_in_rect(x, y, SDL_Rect{890, 200, 240, 240})) { handle_action_right(); return; }
         if (point_in_rect(x, y, SDL_Rect{490, 170, 300, 300}) || point_in_rect(x, y, btn_first_run_ok_)) {
@@ -1572,16 +1680,20 @@ void AppUI::handle_click_at(int x, int y) {
         if (point_in_rect(x, y, btn_offer_run_)) { net_offer_focus_ = 0; handle_action_confirm(); }
         else if (point_in_rect(x, y, btn_offer_skip_)) { net_offer_focus_ = 1; handle_action_confirm(); }
     } else if (screen_ == UiScreen::MainMenu) {
-        if (point_in_rect(x, y, SDL_Rect{430, 8, 200, 64})) { main_tab_ = 0; tile_focus_ = 0; tile_scroll_target_ = 0.0f; sounds_.play(UiSfx::Notify); return; }
-        if (point_in_rect(x, y, SDL_Rect{640, 8, 240, 64})) { main_tab_ = 1; tile_focus_ = 0; tile_scroll_target_ = 0.0f; sounds_.play(UiSfx::Notify); return; }
-        if (point_in_rect(x, y, SDL_Rect{175, 650, 155, 66})) { handle_main_secondary(); return; }
-        if (point_in_rect(x, y, SDL_Rect{760, 650, 175, 66}) && on_scan_hosts_) { sounds_.play(UiSfx::Notify); scan_hosts(); return; }
-        if (point_in_rect(x, y, SDL_Rect{936, 650, 124, 66})) { trigger_home_shortcut_install(); return; }
-        if (point_in_rect(x, y, SDL_Rect{1060, 650, 210, 66})) {
+        const auto tabs = main_tabs();
+        for (int i = 0; i < 2; ++i) if (point_in_rect(x, y, tabs[i])) {
+            main_tab_ = i;
+            tile_focus_ = 0;
+            tile_scroll_target_ = 0.f;
+            sounds_.play(UiSfx::Notify);
+            return;
+        }
+        if (point_in_rect(x, y, btn_main_secondary_)) { handle_main_secondary(); return; }
+        if (point_in_rect(x, y, btn_main_scan_) && on_scan_hosts_) { sounds_.play(UiSfx::Notify); scan_hosts(); return; }
+        if (point_in_rect(x, y, btn_main_home_)) { trigger_home_shortcut_install(); return; }
+        if (point_in_rect(x, y, btn_main_settings_)) {
             sounds_.play(UiSfx::Confirm);
-            settings_tab_ = AppConfig::is_docked_now() ? SettingsTab::Docked : SettingsTab::Handheld;
-            settings_focus_ = 0;
-            screen_ = UiScreen::Settings;
+            open_settings(SettingsTab::Root);
             return;
         }
         const int n = main_tile_count();
@@ -1609,24 +1721,38 @@ void AppUI::handle_click_at(int x, int y) {
         if (point_in_rect(x, y, SDL_Rect{240, 582, 360, 52}) && on_scan_hosts_) { sounds_.play(UiSfx::Notify); on_scan_hosts_(); }
         else if (point_in_rect(x, y, SDL_Rect{680, 582, 360, 52})) open_manual_ip_keyboard();
     } else if (screen_ == UiScreen::Settings) {
-        for (int t = 0; t < (game_profile_draft_.game_id ? 2 : 4); ++t) {
-            SDL_Rect tab_r{156 + t * 244, 14, 228, 56};
-            if (point_in_rect(x, y, tab_r)) {
-                settings_tab_ = static_cast<SettingsTab>(t);
-                settings_focus_ = 0;
-                sounds_.play(UiSfx::Notify);
-                return;
-            }
+        if (point_in_rect(x, y, btn_settings_back_)) { handle_action_back(); return; }
+        if (settings_tab_ == SettingsTab::Game && btn_customize_.w && point_in_rect(x, y, btn_customize_)) {
+            settings_focus_ = 1;
+            editor_.open();
+            return;
         }
-        const int n = current_tab_row_count();
-        for (int i = 0; i < n; ++i) {
-            SDL_Rect row{56, 102 + i * 64, 720, 54};
-            if (n > 9) row = SDL_Rect{56, 100 + i * 48, 720, 42};
-            else if (n > 6) row = SDL_Rect{56, 100 + i * 56, 720, 48};
-            if (point_in_rect(x, y, row)) {
+        const auto tiles = settings::tiles(settings_tab_);
+        if (!tiles.empty()) {
+            for (size_t i = 0; i < tiles.size(); ++i) {
+                if (!point_in_rect(x, y, settings_tile_rect(i))) continue;
                 settings_focus_ = i;
                 handle_action_confirm();
                 break;
+            }
+            return;
+        }
+        if (settings::quality(settings_tab_) && y >= 54 && y < 115 && x >= 300 && x < 980) {
+            settings_tab_ = x < 640 ? SettingsTab::Handheld : SettingsTab::Docked;
+            sounds_.play(UiSfx::Notify);
+            return;
+        }
+        for (int i = 0; i < current_tab_row_count(); ++i) {
+            auto row = settings_row_rect(i);
+            if (point_in_rect(x, y, row)) {
+                settings_focus_ = i;
+                if (settings_tab_ == SettingsTab::Volume) {
+                    const int value = std::clamp((x - row.x - 20) * 100 / (row.w - 40), 0, 100);
+                    adjust_setting(i, value - (i == 0 ? config_.ui_sound_volume : config_.stream_volume));
+                } else {
+                    handle_action_confirm();
+                }
+                return;
             }
         }
     } else if (screen_ == UiScreen::NetworkTest) {
@@ -1639,8 +1765,32 @@ void AppUI::handle_click_at(int x, int y) {
 }
 
 void AppUI::render_first_run() {
+    render_language_picker(true);
+}
+
+bool AppUI::language_picker_open() const {
+    return screen_ == UiScreen::FirstRunLanguage ||
+           (screen_ == UiScreen::Settings && settings_tab_ == SettingsTab::Language);
+}
+
+void AppUI::confirm_language() {
+    sounds_.play(UiSfx::Confirm);
+    if (screen_ == UiScreen::FirstRunLanguage) {
+        config_.first_run = false;
+        config_.save(Platform::config_path());
+        if (on_scan_hosts_) on_scan_hosts_();
+        screen_ = UiScreen::MainMenu;
+    } else {
+        config_.save(Platform::config_path());
+        const auto parent = settings::parent(SettingsTab::Language, false);
+        open_settings(parent.page, parent.focus);
+    }
+}
+
+void AppUI::render_language_picker(bool first_run) {
     const auto& fg = active_fonts();
-    draw_text(fg.title, i18n_.tr("welcome_title"), kLogicalW / 2, 76, kTextPrimary, true, true);
+    if (first_run)
+        draw_text(fg.title, i18n_.tr("welcome_title"), kLogicalW / 2, 76, kTextPrimary, true, true);
     draw_text(fg.body, i18n_.tr("welcome_sub"), kLogicalW / 2, 124, kTextMuted, true, true);
 
     const int cur = config_.language_index;
@@ -1685,7 +1835,9 @@ void AppUI::render_first_run() {
               btn_first_run_ok_.y + btn_first_run_ok_.h / 2,
               kTextPrimary, true, true);
 
-    draw_footer({{"a", i18n_.tr("act_select")}, {"dpad_left", ""}, {"dpad_right", i18n_.tr("act_change")}}, {});
+    draw_footer({{"a", i18n_.tr("act_select")}, {"dpad_left", ""}, {"dpad_right", i18n_.tr("act_change")}},
+                first_run ? std::vector<std::pair<std::string, std::string>>{} :
+                std::vector<std::pair<std::string, std::string>>{{"b", i18n_.tr("act_back")}});
 }
 
 void AppUI::render_first_run_net_offer() {
@@ -1792,39 +1944,31 @@ void AppUI::render_applet_warning_popup() {
     draw_text(fg.body, i18n_.tr("tut_ok"), bok.x + bok.w / 2 + 14, bok.y + bok.h / 2, kTextPrimary, true, true);
 }
 
+std::array<SDL_Rect, 2> AppUI::main_tabs() const {
+    // Measure both labels at their largest size. Neither slot depends on focus.
+    int a = 0, b = 0;
+    TTF_SizeUTF8(active_fonts().title, i18n_.tr("tab_main_games").c_str(), &a, nullptr);
+    TTF_SizeUTF8(active_fonts().title, i18n_.tr("tab_main_users").c_str(), &b, nullptr);
+    constexpr int gap = 96;
+    int left = (kLogicalW - a - b - gap) / 2;
+    return {{{left, 6, a, 64}, {left + a + gap, 6, b, 64}}};
+}
+
 void AppUI::render_main_menu() {
     const auto& fg = active_fonts();
     const StreamProfile& prof = config_.active_profile();
 
-    // 1. Top 10% Header: smooth black vertical gradient, wide spacing, underline only, dynamic [L]/[R] placement
     draw_vgradient(0.0f, 0.0f, 1280.0f, 96.0f, 0, 0, 0, 215, 0, 18);
-    const bool t0 = (main_tab_ == 0);
-    const bool t1 = (main_tab_ == 1);
-    const std::string lbl0 = i18n_.tr("tab_main_games");
-    const std::string lbl1 = i18n_.tr("tab_main_users");
-    TTF_Font* f0 = t0 ? fg.title : fg.body;
-    TTF_Font* f1 = t1 ? fg.title : fg.body;
-    int w0 = 100, h0 = 30, w1 = 140, h1 = 30;
-    if (f0) TTF_SizeUTF8(f0, lbl0.c_str(), &w0, &h0);
-    if (f1) TTF_SizeUTF8(f1, lbl1.c_str(), &w1, &h1);
-
-    constexpr int kTabGap = 96;
-    const int total_tabs_w = w0 + kTabGap + w1;
-    const int start_x = (kLogicalW - total_tabs_w) / 2;
-    const int cx0 = start_x + w0 / 2;
-    const int cx1 = start_x + w0 + kTabGap + w1 / 2;
-
-    draw_icon("buttons", "l", static_cast<float>(start_x - 56), 22.0f, 32.0f, 32.0f, 220);
-    draw_text(f0, lbl0, cx0, 38, t0 ? kTextPrimary : SDL_Color{164, 180, 206, 175}, true, true);
-    draw_text(f1, lbl1, cx1, 38, t1 ? kTextPrimary : SDL_Color{164, 180, 206, 175}, true, true);
-    if (t0) {
-        deko_.draw_rect(static_cast<float>(cx0 - w0 / 2), 62.0f, static_cast<float>(w0), 3.0f, 120, 202, 255, 245);
-    } else {
-        deko_.draw_rect(static_cast<float>(cx1 - w1 / 2), 62.0f, static_cast<float>(w1), 3.0f, 120, 202, 255, 245);
+    const auto tabs = main_tabs();
+    draw_icon("buttons", "l", tabs[0].x - 56, 22, 32, 32, 220);
+    draw_icon("buttons", "r", tabs[1].x + tabs[1].w + 24, 22, 32, 32, 220);
+    for (int i = 0; i < 2; ++i) {
+        const bool selected = i == main_tab_;
+        draw_text(selected ? fg.title : fg.body, i18n_.tr(i ? "tab_main_users" : "tab_main_games"),
+                  tabs[i].x + tabs[i].w / 2, 38, selected ? kTextPrimary : kTextMuted, true, true);
     }
-    draw_icon("buttons", "r", static_cast<float>(start_x + total_tabs_w + 24), 22.0f, 32.0f, 32.0f, 220);
-
-
+    deko_.draw_rect(std::lerp(float(tabs[0].x), float(tabs[1].x), main_tab_pos_), 62,
+                    std::lerp(float(tabs[0].w), float(tabs[1].w), main_tab_pos_), 3, 120, 202, 255, 245);
 
     // 2. Middle 80% Area: square PC tiles and landscape game covers
     const int n_tiles = main_tile_count();
@@ -1914,19 +2058,37 @@ void AppUI::render_main_menu() {
                               : i18n_.tr("act_select");
     int lx = 28;
     lx += draw_button_hint("a", act_a, lx, 686, false);
-    draw_button_hint("x", main_secondary_label(), lx, 686, false);
+    const int secondary_w = draw_button_hint("x", main_secondary_label(), lx, 686, false);
+    btn_main_secondary_ = {lx - 11, 652, secondary_w, 68};
+    lx += secondary_w;
+
+    int rx = 1252;
+    auto right_hint = [&](const char* button, const std::string& label) {
+        const int width = draw_button_hint(button, label, rx, 686, true);
+        rx -= width;
+        return SDL_Rect{rx + 11, 652, width, 68};
+    };
+    btn_main_settings_ = right_hint("plus", i18n_.tr("btn_settings"));
+    btn_main_home_ = right_hint("minus", "HOME");
+    btn_main_scan_ = right_hint("y", i18n_.tr("act_rescan"));
 
     const std::string preset_summary =
         preset_display_name(prof.preset) + ", " +
         AppConfig::resolution_to_string(prof.resolution) + ", " +
         bitrate_display_name(prof.bitrate_kbps) + ", " +
         AppConfig::codec_to_string(config_.codec);
-    draw_text(fg.small, preset_summary, 610, 686, SDL_Color{188, 208, 236, 235}, true, true);
-
-    int rx = 1252;
-    rx -= draw_button_hint("plus", i18n_.tr("btn_settings"), rx, 686, true);
-    rx -= draw_button_hint("minus", "HOME", rx, 686, true);
-    draw_button_hint("y", i18n_.tr("act_rescan"), rx, 686, true);
+    int summary_w = 0;
+    TTF_SizeUTF8(fg.small, preset_summary.c_str(), &summary_w, nullptr);
+    if (summary_w <= rx - lx) {
+        const int left = std::clamp(610 - summary_w / 2, lx, rx - summary_w);
+        draw_text(fg.small, preset_summary, left, 686, SDL_Color{188, 208, 236, 235}, false, true);
+    } else {
+        const SDL_Color color{188, 208, 236, 235};
+        draw_text(fg.small, preset_display_name(prof.preset) + " · " + AppConfig::resolution_to_string(prof.resolution),
+                  (lx + rx) / 2, 674, color, true, true);
+        draw_text(fg.small, bitrate_display_name(prof.bitrate_kbps) + " · " + AppConfig::codec_to_string(config_.codec),
+                  (lx + rx) / 2, 698, color, true, true);
+    }
 }
 
 void AppUI::scan_hosts() {
@@ -1984,33 +2146,126 @@ void AppUI::render_host_picker() {
     }
 }
 
-void AppUI::render_settings() {
-    const auto& fg = active_fonts();
+SDL_Rect AppUI::settings_tile_rect(int index) const {
+    const bool grid = settings_tab_ == SettingsTab::App;
+    const int w = grid ? 306 : 330, h = grid ? 218 : 314;
+    constexpr int gap = 28;
+    const int x = (kLogicalW - 3 * w - 2 * gap) / 2 + (w + gap) * (index % 3);
+    const int y = 360 - (grid ? h + gap / 2 : h / 2) + (h + gap) * (index / 3);
+    const int lift = std::lround(settings_lift_[index] * 7);
+    const int enter = std::lround((1.f - settings_entrance_) * (16 + 4 * index));
+    return {x - lift, y + enter - 2 * lift, w + lift * 2, h + lift * 2};
+}
 
-    draw_vgradient(0.0f, 0.0f, 1280.0f, 92.0f, 0, 0, 0, 220, 0, 18);
-    draw_icon("buttons", "l", 98.0f, 24.0f, 32.0f, 32.0f, 220);
+SDL_Rect AppUI::settings_row_rect(int index) const {
+    const int count = current_tab_row_count();
+    const int step = count == 2 ? 116 : (count == 1 ? 80 : 72);
+    const int start = count <= 2 ? 360 - count * step / 2 : 124;
+    const int slide = std::lround((1.f - settings_entrance_) * (14 + 2 * index));
+    return {56 - slide, start + index * step, 720, step - 12};
+}
 
-    const std::string tab_names[4] = {
-        i18n_.tr("tab_handheld"),
-        i18n_.tr("tab_docked"),
-        i18n_.tr("tab_network"),
-        i18n_.tr("tab_app")
-    };
-    for (int t = 0; t < (game_profile_draft_.game_id ? 2 : 4); ++t) {
-        const bool active = (static_cast<int>(settings_tab_) == t);
-        const int cx = 270 + t * 246;
-        draw_text(fg.body, tab_names[t], cx, 40,
-                  active ? kTextPrimary : SDL_Color{160, 178, 206, 175}, true, true);
-        if (active) {
-            int tw = 120, th = 24;
-            if (fg.body) TTF_SizeUTF8(fg.body, tab_names[t].c_str(), &tw, &th);
-            deko_.draw_rect(static_cast<float>(cx - tw / 2 - 8), 64.0f, static_cast<float>(tw + 16), 3.0f, 120, 202, 255, 245);
+std::string AppUI::settings_heading() const {
+    std::string title = i18n_.tr("settings_title");
+    if (settings_tab_ == SettingsTab::Root) return title;
+    const auto path = [&](const std::string& part) { title += " / " + part; };
+    if (settings_game_.game_id) path(settings_game_.title);
+    if (settings::quality(settings_tab_)) path(i18n_.tr("stream_quality"));
+    else if (settings_tab_ == SettingsTab::Network) path(i18n_.tr("tab_network"));
+    else if (settings_tab_ != SettingsTab::Game) {
+        path(i18n_.tr("tab_app"));
+        for (auto tile : settings::tiles(SettingsTab::App)) {
+            if (tile.action == settings_tab_) path(i18n_.tr(tile.label));
         }
     }
-    if (game_profile_draft_.game_id) {
-        draw_text_wrapped(fg.small, game_profile_title_, 650, 22, 450, 22, kTextPrimary, true);
+    return title;
+}
+
+void AppUI::render_settings_tiles() {
+    const auto& fg = active_fonts();
+    const auto items = settings::tiles(settings_tab_);
+    const bool compact = items.size() == 6;
+    for (int i = 0; i < static_cast<int>(items.size()); ++i) {
+        const auto& tile = items[i];
+        const auto r = settings_tile_rect(i);
+        const bool focused = i == settings_focus_;
+        const float lift = settings_lift_[i];
+        const int cx = r.x + r.w / 2;
+        draw_rounded_card(r, focused ? kCardFocus : kPanelColor, focused ? kBorderFocus : kBorderNormal,
+                          12, focused ? 3 : 1);
+        draw_vgradient(r.x + 3, r.y + 3, r.w - 6, r.h * .56f, 142, 200, 255,
+                       static_cast<uint8_t>(15 + 28 * lift), 0);
+        const float side = (compact ? 96.f : 132.f) + lift * 8.f;
+        const float top = r.y + r.h * .39f - side / 2;
+        draw_icon("icons", tile.icon, cx - side / 2, top, side, side, focused ? 255 : 214);
+        const auto lines = settings::wrap(i18n_.tr(tile.label), r.w - 32, [&](const std::string& line) {
+            int width = 0;
+            TTF_SizeUTF8(fg.body, line.c_str(), &width, nullptr);
+            return width;
+        });
+        int y = r.y + r.h * 4 / 5 - (int(lines.size()) - 1) * 13;
+        for (const auto& line : lines) {
+            draw_text(fg.body, line, cx, y, kTextPrimary, true, true);
+            y += 26;
+        }
+        if (focused) deko_.draw_rect(cx - 26, r.y + r.h - 12, 52, 3, 139, 214, 255, 255);
     }
-    draw_icon("buttons", "r", 1150.0f, 24.0f, 32.0f, 32.0f, 220);
+    if (settings_tab_ == SettingsTab::Game) {
+        const auto* host = settings_game_.host_client_id ?
+            config_.find_saved_host({}, settings_game_.host_client_id) : config_.selected_host();
+        if (host) {
+            const auto& name = host->hostname.empty() ? host->ip : host->hostname;
+            int width = 0;
+            TTF_SizeUTF8(fg.body, name.c_str(), &width, nullptr);
+            const int left = (kLogicalW - width - 38) / 2;
+            draw_icon("icons", "desktop", left, 563, 26, 26);
+            draw_text(fg.body, name, left + 38, 576, kTextPrimary, false, true);
+        }
+    }
+    std::vector<std::pair<std::string, std::string>> actions = {{"a", i18n_.tr("act_select")}};
+    btn_customize_ = {};
+    if (settings_tab_ == SettingsTab::Game)
+        actions.emplace_back("x", i18n_.tr("shortcut_customize"));
+    draw_footer(actions, {{"b", i18n_.tr("act_back")}});
+}
+
+void AppUI::render_settings() {
+    if (editor_.active()) { editor_.draw(); return; }
+    const auto& fg = active_fonts();
+    const bool profile_tab = settings::quality(settings_tab_);
+    draw_vgradient(0.f, 0.f, 1280.f, profile_tab ? 132.f : 105.f, 0, 0, 0, 220, 0, 18);
+    auto heading = settings_heading();
+    int width = 0;
+    auto* font = fg.body;
+    TTF_SizeUTF8(font, heading.c_str(), &width, nullptr);
+    if (width > 1160) {
+        const auto lines = settings::wrap(heading, 1120, [&](const std::string& text) {
+            int w = 0;
+            TTF_SizeUTF8(font, text.c_str(), &w, nullptr);
+            return w;
+        });
+        if (!lines.empty()) heading = lines.front() + "…";
+    }
+    draw_text(font, heading, 640, 33, kTextPrimary, true, true);
+    if (settings_tab_ == SettingsTab::Language) {
+        render_language_picker(false);
+        return;
+    }
+    if (!settings::tiles(settings_tab_).empty()) {
+        render_settings_tiles();
+        return;
+    }
+    if (profile_tab) {
+        draw_icon("buttons", "l", 286, 65, 32, 32, 220);
+        draw_icon("buttons", "r", 962, 65, 32, 32, 220);
+        for (int i = 0; i < 2; ++i) {
+            const bool active = (settings_tab_ == SettingsTab::Docked) == (i == 1);
+            const int cx = 490 + 300 * i;
+            draw_text(fg.body, i18n_.tr(i ? "tab_docked" : "tab_handheld"), cx, 81,
+                      active ? kTextPrimary : kTextMuted, true, true);
+            if (active) deko_.draw_rect(cx - 100, 104, 200, 3, 120, 202, 255, 245);
+        }
+    }
 
     struct SettingRowInfo {
         std::string label;
@@ -2023,7 +2278,6 @@ void AppUI::render_settings() {
 
     const UpdateStatus update_status = updater_.status();
     const int update_pct = updater_.progress_percent();
-    const bool profile_tab = settings_tab_ == SettingsTab::Handheld || settings_tab_ == SettingsTab::Docked;
     const StreamProfile& prof = settings_profile(profile_tab ? settings_tab_ == SettingsTab::Docked
                                                            : AppConfig::is_docked_now());
     if (profile_tab) {
@@ -2032,12 +2286,11 @@ void AppUI::render_settings() {
         const char* res_ico = (prof.resolution == StreamResolution::Res1440p) ? "high-quality"
                             : ((prof.resolution == StreamResolution::Res1080p) ? "full-hd" : "hd");
         const char* fps_ico = prof.fps > 60 ? "flash" : (prof.fps == 60 ? "60fps" : "30fps");
-        const char* br_ico  = (prof.bitrate_kbps <= 0) ? "auto" : "network-check";
         rows = {
             {i18n_.tr("row_preset"),      preset_display_name(prof.preset),        "icons", "display-settings", "desc_preset"},
             {i18n_.tr("row_resolution"),  res_str,                                 "icons", res_ico,            "desc_resolution"},
             {i18n_.tr("row_fps"),         std::to_string(prof.fps) + " FPS",       "icons", fps_ico,            "desc_fps"},
-            {i18n_.tr("row_bitrate"),     bitrate_display_name(prof.bitrate_kbps), "icons", br_ico,             "desc_bitrate"},
+            {i18n_.tr("row_bitrate"),     bitrate_display_name(prof.bitrate_kbps), "icons", "network-check",    "desc_bitrate"},
             {i18n_.tr("row_quality"),     quality_display_name(prof.host_quality), "icons", "stars",            "desc_quality"},
             {i18n_.tr("row_filter"),      filter_display_name(prof.filter),        "icons", "panorama",         "desc_filter"},
             {i18n_.tr("row_dynamic_res"), prof.dynamic_resolution ? i18n_.tr("val_on") : i18n_.tr("val_off"), "icons", "auto", "desc_dynamic_res"}
@@ -2055,6 +2308,23 @@ void AppUI::render_settings() {
              "icons", "network-check", "desc_auto_reconnect"},
             {i18n_.tr("row_wake_mac"), mac, "icons", "desktop", "desc_wake_mac"}
         };
+    } else if (settings_tab_ == SettingsTab::Volume) {
+        rows = {
+            {i18n_.tr("row_ui_volume"), std::to_string(config_.ui_sound_volume) + "%", "icons", "sound", "desc_ui_volume"},
+            {i18n_.tr("stream_volume"), std::to_string(config_.stream_volume) + "%", "icons", "controller", "desc_stream_volume"}
+        };
+    } else if (settings_tab_ == SettingsTab::Controls) {
+        rows = {
+            {i18n_.tr("row_overlay"),     config_.overlay_enabled ? i18n_.tr("val_on") : i18n_.tr("val_off"), "icons", "overlay", "desc_overlay"},
+            {i18n_.tr("row_low_lat_vid"), config_.low_latency_video ? i18n_.tr("val_low_lat") : i18n_.tr("val_standard"), "icons", "flash", "desc_low_lat_vid"},
+            {i18n_.tr("row_low_lat_aud"), config_.low_latency_audio ? i18n_.tr("val_minimal") : i18n_.tr("val_standard"), "icons", "sound", "desc_low_lat_aud"},
+            {i18n_.tr("row_fast_input"),  config_.fast_vsync_input ? i18n_.tr("val_fast_125") : i18n_.tr("val_standard"), "icons", "flash", "desc_fast_input"},
+            {i18n_.tr("row_touch_input"), config_.touch_input_enabled ? i18n_.tr("val_on") : i18n_.tr("val_off"), "icons", "touch", "desc_touch_input"},
+            {i18n_.tr("row_left_deadzone"), std::to_string(config_.left_stick_deadzone) + "%", "buttons", "stick_l", "desc_deadzone"},
+            {i18n_.tr("row_right_deadzone"), std::to_string(config_.right_stick_deadzone) + "%", "buttons", "stick_r", "desc_deadzone"},
+        };
+    } else if (settings_tab_ == SettingsTab::Logs) {
+        rows = {{i18n_.tr("row_clear_log"), log_clear_status_, "icons", "delete", "desc_clear_log"}};
     } else {
         const char* update_key = "act_select";
         switch (update_status) {
@@ -2069,34 +2339,26 @@ void AppUI::render_settings() {
         if (update_status == UpdateStatus::Downloading && update_pct >= 0) {
             update_val += " " + std::to_string(update_pct) + "%";
         }
-        rows = {
-            {i18n_.tr("row_language"),    I18n::language_native_name(config_.language_index), "flags", flag_code_for_lang(config_.language_index), "desc_language"},
-            {i18n_.tr("row_ui_volume"),   config_.ui_sound_volume == 0 ? i18n_.tr("val_off") : (std::to_string(config_.ui_sound_volume) + "%"), "icons", "sound", "desc_ui_volume"},
-            {i18n_.tr("row_overlay"),     config_.overlay_enabled ? i18n_.tr("val_on") : i18n_.tr("val_off"), "icons", "overlay", "desc_overlay"},
-            {i18n_.tr("row_low_lat_vid"), config_.low_latency_video ? i18n_.tr("val_low_lat") : i18n_.tr("val_standard"), "icons", "flash", "desc_low_lat_vid"},
-            {i18n_.tr("row_low_lat_aud"), config_.low_latency_audio ? i18n_.tr("val_minimal") : i18n_.tr("val_standard"), "icons", "sound", "desc_low_lat_aud"},
-            {i18n_.tr("row_fast_input"),  config_.fast_vsync_input ? i18n_.tr("val_fast_125") : i18n_.tr("val_standard"), "icons", "flash", "desc_fast_input"},
-            {i18n_.tr("row_touch_input"), config_.touch_input_enabled ? i18n_.tr("val_on") : i18n_.tr("val_off"), "icons", "touch", "desc_touch_input"},
-            {i18n_.tr("row_clear_log"),   log_clear_status_.empty() ? i18n_.tr("act_select") : log_clear_status_, "icons", "delete", "desc_clear_log"},
-            {i18n_.tr("row_left_deadzone"), std::to_string(config_.left_stick_deadzone) + "%", "buttons", "stick_l", "desc_deadzone"},
-            {i18n_.tr("row_right_deadzone"), std::to_string(config_.right_stick_deadzone) + "%", "buttons", "stick_r", "desc_deadzone"},
-            {i18n_.tr("row_update"), update_val, "icons", "auto", "desc_update"}
-        };
+        rows = {{i18n_.tr("row_update"), update_val, "icons", "update", "desc_update"}};
     }
 
     const int n = static_cast<int>(rows.size());
     settings_focus_ = std::clamp(settings_focus_, 0, std::max(0, n - 1));
-    const int step_y = (n > 9) ? 48 : (n > 6) ? 56 : 64;
-    const int row_h  = (n > 9) ? 42 : (n > 6) ? 48 : 54;
-    const int base_y = (n > 6) ? 100 : 102;
-
     for (int i = 0; i < n; ++i) {
         const bool focused = (settings_focus_ == i);
-        SDL_Rect r{56, base_y + i * step_y, 720, row_h};
+        SDL_Rect r = settings_row_rect(i);
         draw_rounded_card(r, focused ? SDL_Color{34, 56, 94, 245} : SDL_Color{18, 26, 42, 220},
                           focused ? kBorderFocus : SDL_Color{50, 70, 102, 160}, 10, focused ? 2 : 1);
         if (focused) {
             deko_.draw_rect(static_cast<float>(r.x), static_cast<float>(r.y + 6), 4.0f, static_cast<float>(r.h - 12), 110, 198, 255, 255);
+        }
+        if (settings_tab_ == SettingsTab::Volume) {
+            const int volume = i == 0 ? config_.ui_sound_volume : config_.stream_volume;
+            const int bar = (r.w - 40) * volume / 100;
+            deko_.draw_rect(r.x + 20, r.y + 75, r.w - 40, 7, 56, 78, 112, 255);
+            if (bar) deko_.draw_rect(r.x + 20, r.y + 75, bar, 7, 76, 155, 255, 255);
+            deko_.draw_rect(r.x + 15 + bar, r.y + 69, 10, 19, 210, 232, 255, 255);
+            r.h = 62;
         }
         draw_icon(rows[i].icon_cat, rows[i].icon_name, r.x + 16.0f, r.y + (r.h - 28.0f) * 0.5f, 28.0f, 28.0f);
         draw_text(fg.body, rows[i].label, r.x + 56, r.y + r.h / 2, kTextPrimary, false, true);
@@ -2104,7 +2366,7 @@ void AppUI::render_settings() {
         SDL_Rect pill{r.x + r.w - 268, r.y + 7, 254, r.h - 14};
         draw_rect(pill, focused ? SDL_Color{22, 38, 66, 250} : SDL_Color{12, 18, 30, 210},
                   focused ? kAccentHover : SDL_Color{52, 72, 104, 150}, 1);
-        const bool is_update_row = (settings_tab_ == SettingsTab::App && i == 10);
+        const bool is_update_row = settings_tab_ == SettingsTab::Update;
         const bool update_busy = is_update_row &&
             (update_status == UpdateStatus::Checking || update_status == UpdateStatus::Downloading);
         if (update_busy) {
@@ -2150,9 +2412,9 @@ void AppUI::render_settings() {
     const auto description = settings::wrap(i18n_.tr(cur.desc_key), insp.w - 52, measure);
     const auto notice = warning ? settings::wrap(i18n_.tr(warning), insp.w - 76, measure)
                                 : std::vector<std::string>{};
-    const bool show_sticks = controller_ && settings_tab_ == SettingsTab::App &&
-                             (settings_focus_ == 8 || settings_focus_ == 9);
-    const bool show_update_bar = settings_tab_ == SettingsTab::App && settings_focus_ == 10 &&
+    const bool show_sticks = controller_ && settings_tab_ == SettingsTab::Controls &&
+                             (settings_focus_ == 5 || settings_focus_ == 6);
+    const bool show_update_bar = settings_tab_ == SettingsTab::Update &&
                                  (update_status == UpdateStatus::Checking ||
                                   update_status == UpdateStatus::Downloading ||
                                   update_status == UpdateStatus::Installed);
@@ -2178,7 +2440,7 @@ void AppUI::render_settings() {
     if (show_sticks) {
         const SDL_Rect sum_box{insp.x + 20, insp.y + insp.h - 112, insp.w - 40, 92};
         draw_rect(sum_box, SDL_Color{10, 16, 28, 230}, SDL_Color{58, 84, 124, 170}, 1);
-        const bool left = settings_focus_ == 8;
+        const bool left = settings_focus_ == 5;
         const int zone = left ? config_.left_stick_deadzone : config_.right_stick_deadzone;
         const auto x = SDL_GameControllerGetAxis(controller_, left ? SDL_CONTROLLER_AXIS_LEFTX : SDL_CONTROLLER_AXIS_RIGHTX);
         const auto y = SDL_GameControllerGetAxis(controller_, left ? SDL_CONTROLLER_AXIS_LEFTY : SDL_CONTROLLER_AXIS_RIGHTY);
@@ -2221,7 +2483,13 @@ void AppUI::render_settings() {
     }
     std::vector<std::pair<std::string, std::string>> right = {{"b", i18n_.tr("act_back")}};
     if (game_profile_draft_.game_id) right.emplace_back("y", i18n_.tr("act_reset_game_profile"));
-    draw_footer({{"a", i18n_.tr("act_select")}, {"dpad_left", ""}, {"dpad_right", i18n_.tr("act_change")}}, right, &prof);
+    if (settings_tab_ == SettingsTab::Volume)
+        draw_footer({{"dpad_left", ""}, {"dpad_right", "1%"}, {"l", ""}, {"r", "5%"}}, right);
+    else if (settings_tab_ == SettingsTab::Logs || settings_tab_ == SettingsTab::Update)
+        draw_footer({{"a", i18n_.tr("act_select")}}, right);
+    else
+        draw_footer({{"a", i18n_.tr("act_select")}, {"dpad_left", ""}, {"dpad_right", i18n_.tr("act_change")}},
+                    right, profile_tab || settings_tab_ == SettingsTab::Network ? &prof : nullptr);
 }
 
 void AppUI::render_network_test() {
@@ -2728,12 +2996,17 @@ void AppUI::draw_footer(const std::vector<std::pair<std::string, std::string>>& 
 
     int lx = 36;
     for (const auto& item : left_actions) {
-        lx += draw_button_hint(item.first, item.second, lx, 687, false);
+        const int width = draw_button_hint(item.first, item.second, lx, 687, false);
+        if (item.first == "x" && settings_tab_ == SettingsTab::Game)
+            btn_customize_ = {lx - 10, 652, width, 68};
+        lx += width;
     }
     int rx = 1244;
     for (int i = static_cast<int>(right_globals.size()) - 1; i >= 0; --i) {
-        rx -= draw_button_hint(right_globals[static_cast<size_t>(i)].first,
-                               right_globals[static_cast<size_t>(i)].second, rx, 687, true);
+        const auto& [button, label] = right_globals[static_cast<size_t>(i)];
+        const int width = draw_button_hint(button, label, rx, 687, true);
+        rx -= width;
+        if (button == "b") btn_settings_back_ = {rx + 11, 652, width, 68};
     }
     if (!profile) return;
 
@@ -2817,7 +3090,7 @@ void AppUI::draw_text(TTF_Font* font, const std::string& text, int x, int y, SDL
         }
     }
     if (!tex) {
-        tex = deko_.create_rgba_texture(rgba->pixels, w, h, rgba->pitch);
+        tex = deko_.create_rgba_texture(rgba->pixels, w, h, rgba->pitch, false);
         SDL_FreeSurface(rgba);
         if (!tex) return;
         g_text_cache.push_back(CachedTextEntry{&deko_, font, text, color, tex, w, h, g_text_cache_tick, g_text_frame_id});

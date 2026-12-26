@@ -1,8 +1,20 @@
 <p align="center">
-  <img src="assets/ico_512x512.png" alt="SwitchLink Logo" width="120" height="120">
+  <img src="assets/ico_512x512.png" alt="SwitchLink Logo" width="112" height="112">
 </p>
 
 <h1 align="center">SwitchLink</h1>
+
+<p align="center">
+  <b>Cliente de Steam Remote Play para Nintendo Switch</b> — juega por streaming directamente desde Steam, personaliza cada juego y lánzalo desde el menú HOME.
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/version-1.6.0-38bdf8?style=flat-square" alt="Versión 1.6.0">
+  <img src="https://img.shields.io/badge/platform-Nintendo%20Switch-e60012?style=flat-square" alt="Nintendo Switch">
+  <img src="https://img.shields.io/badge/host-Steam%20Remote%20Play-1b2838?style=flat-square" alt="Steam Remote Play">
+  <img src="https://img.shields.io/badge/languages-8-64748b?style=flat-square" alt="8 idiomas">
+  <img src="https://img.shields.io/badge/tests-265%20passing-22c55e?style=flat-square" alt="265 pruebas superadas">
+</p>
 
 <p align="center">
   <a href="README.md">English</a> ·
@@ -15,211 +27,308 @@
   <a href="README.kr.md">한국어</a>
 </p>
 
-# SwitchLink
-
-**SwitchLink** es un cliente homebrew nativo de alto rendimiento para Nintendo Switch (`.nro`) para **Steam Remote Play (In-Home Streaming)**, construido desde cero en torno a la decodificación **HEVC (H.265)** acelerada por hardware, el renderizado GPU **directo de copia cero con `deko3d`**, **Late Latching**, el escalado **Lanczos2 de 16 taps + AMD FidelityFX CAS**, **FEC Cauchy Reed-Solomon** y una moderna interfaz de panel con calidad de consola. Con [AnySteamLink](https://github.com/Onizuk0/anysteamlink), también puede transmitir juegos y aplicaciones que no están en Steam.
-
-> **Nota sobre el desarrollo (proyecto con IA / Vibe-Coded):**
-> SwitchLink es un proyecto vibe-coded, desarrollado de forma iterativa con la ayuda de IA, combinado con la elaboración de perfiles en hardware real de la Nintendo Switch (Tegra X1) y respaldado por una suite automatizada de pruebas en el host de **223 pruebas unitarias y de contrato binario** estrictas que se ejecutan en cada compilación.
+<p align="center">
+  <a href="../../releases/latest"><b>Descargar</b></a> ·
+  <a href="#install">Instalación</a> ·
+  <a href="#comparison">Comparativa</a> ·
+  <a href="#build">Compilar</a> ·
+  <a href="#ai-reference">Referencia técnica (IA)</a>
+</p>
 
 <p align="center">
-  <img src="docs/images/main_menu.jpg" alt="SwitchLink Main Menu" width="860">
+  <img src="docs/images/main_menu.jpg" alt="Menú principal de SwitchLink" width="840">
+</p>
+
+> **Nota:** SwitchLink está hecho con ayuda de IA (vibecoded), **pero se prueba manualmente en una Nintendo Switch real**. Además, cada compilación ejecuta **265 pruebas automáticas**.
+
+---
+
+## Por qué creé SwitchLink
+
+Empecé usando [`nsteamlink`](https://github.com/kxn/nsteamlink) y me encantaba casi todo, excepto que solo soportaba H.264. Quería algo más y probé Moonlight, pero Moonlight requiere Sunshine, que es mucho más difícil de configurar, horrible en Linux y en mi equipo me dio una calidad de streaming insatisfactoria. Así nació SwitchLink: un cliente que funciona directamente con Steam normal y añade los códecs, controles y pulido que echaba en falta.
+
+---
+
+## Qué incluye
+
+- **Steam Remote Play directo** — vincula tu Steam normal en la red local (con Wake-on-LAN opcional, IP manual y soporte para AnySteamLink).
+- **Decodificación por hardware H.264 y HEVC** — usa Tegra NVDEC y renderizado con `deko3d` en **720p / 900p / 1080p** (30/60/90/120 FPS) y **1440p** en modo acoplado (30/60 FPS).
+- **Perfiles de calidad por juego** — guarda ajustes separados para **portátil** y **acoplado** en cada título.
+- **Accesos directos y editor en HOME** — fija SwitchLink o juegos recientes en el menú HOME de Switch y personaliza icono, nombre, insignia y fondo directamente desde la consola.
+- **Prueba de red de 20 segundos** — analiza la conexión y recomienda ajustes para ambos modos.
+- **Controles en vivo durante la partida** — cambia filtros de escalado (`Bilinear`, `Lanczos2`, `Lanczos2 + CAS`), muestra estadísticas, ajusta el búfer de audio, activa/desactiva la pantalla táctil, cierra el juego o desconecta al vuelo.
+- **Giroscopio y HD Rumble** — se identifica ante Steam Input como Switch Pro Controller, con zona muerta para los sticks y volumen independiente para el menú y la partida.
+- **Mantenimiento sencillo** — instalador portátil para PC, actualizador de `.nro` integrado (`Update SwitchLink`) y 8 idiomas seleccionables.
+
+### Fija juegos directamente en el menú HOME
+
+Tras jugar una vez, puedes convertir un juego reciente en un acceso directo propio en el menú HOME de Nintendo Switch, sin herramientas adicionales en el PC. Pulsa **`X`** sobre el juego para elegir el icono (de Steam o PNG/JPEG/ICO desde la tarjeta SD), cambiar el nombre, mostrar u ocultar el logotipo de SwitchLink y seleccionar un color de fondo obtenido del icono, un preajuste o un código HEX.
+
+<p align="center">
+  <img src="docs/images/edit_shortcut_menu.jpg" alt="Editor de accesos directos" width="760">
+</p>
+
+### Ajustes claros y actualización integrada
+
+Pulsa **`+`** para ajustar calidad de streaming, red y PC (incluido Wake-on-LAN) y preferencias de la aplicación. Cambia entre 8 idiomas, regula el volumen del menú y del juego por separado, ajusta las zonas muertas, añade SwitchLink a HOME, limpia los registros o instala nuevas versiones desde **Update SwitchLink**.
+
+<p align="center">
+  <img src="docs/images/settings_application_page.jpg" alt="Ajustes de la aplicación" width="760">
 </p>
 
 ---
 
-## Aspectos destacados y rendimiento en hardware real
+## Por qué merece la pena
 
-Medido en hardware comercial de Nintendo Switch (Horizon OS, Tegra X1 + Wi-Fi BCM4356 de 5 GHz, con streaming desde un host NVIDIA RTX 2080):
-
-- **1080p @ 60 FPS (HEVC, 30–40 Mbps):** decodificación por hardware NVDEC en **2.4–3.7 ms**, renderizado GPU `deko3d` (Lanczos2 de 16 taps + AMD CAS + dithering) en **~1.3–1.4 ms**, **60.0 FPS** estables y sin pérdida de fotogramas.
-- **720p @ 60 FPS (HEVC):** decodificación por hardware NVDEC en **0.7–1.7 ms**, **60.0 FPS** estables.
-- **Compatibilidad con supersampling:** supersampling **900p / 1080p** en modo portátil (reducido a 720p mediante Lanczos2 de 16 taps) y **1440p** en modo acoplado (reducido a 1080p; hasta 60 FPS; no se recomienda para el uso habitual).
-- Las tarjetas de juegos conservan la relación de aspecto original de las portadas de **616 × 353**; las tarjetas de ordenadores mantienen su tamaño.
-
-### Streaming a alta frecuencia de cuadros (v1.5.0)
-
-SwitchLink admite solicitudes de streaming de **30, 60, 90 y 120 FPS** (hasta 1080p; 1440p se limita a 30/60 FPS). La pantalla de Switch sigue funcionando a 60 Hz: una frecuencia de streaming mayor puede proporcionar un cuadro más reciente en cada actualización y reducir la latencia. A 90/120 FPS, la cola de decodificación se limita a cuatro paquetes en espera (dos en el modo de baja latencia), con un límite de antigüedad que depende de la frecuencia objetivo del host. El renderizador utiliza el último cuadro decodificado y contabiliza los cuadros omitidos intencionalmente por separado de las pérdidas reales.
-
-En una prueba preliminar con dos pantallas mostrando un cronómetro, grabadas con un Google Pixel 8 a cámara lenta (1/8 de velocidad), se observaron los siguientes retrasos de imagen respecto al monitor del PC (tres mediciones por modo):
-
-| Modo de streaming | Retraso medio de imagen |
-| :--- | ---: |
-| 1080p @ 60 FPS | 53,7 ms |
-| 1080p @ 120 FPS | 38,7 ms |
-| 720p @ 120 FPS | 40,3 ms |
-
-Son estimaciones de la diferencia entre las dos pantallas, no de la latencia total desde la entrada hasta la imagen. Los resultados dependen del host, de la red y de la carga de decodificación.
-
-### Ajustes de streaming recomendados
-
-- **1080p @ 60 FPS, 30–35 Mbps o bitrate automático** es el punto de partida recomendado tanto en modo portátil como en modo dock.
-- **90/120 FPS:** modos opcionales para reducir la latencia, con mayores exigencias de decodificación y red. Si hay tirones o aumenta la latencia, reduce el bitrate o vuelve a 60 FPS. En las pruebas a 1080p/120 FPS, la estabilidad a 35 Mbps fue considerablemente mejor que con bitrates superiores.
-- **Más de 35 Mbps:** no se recomienda con las frecuencias de fábrica; los valores superiores siguen disponibles para consolas con overclock, pero pueden provocar pérdidas de cuadros incluso con una red rápida.
-- **1440p:** supersampling opcional en el dock, no recomendado para el uso habitual por su mayor carga. El perfil **Muy alto** ahora utiliza 1080p/60 FPS a 35 Mbps en ambos modos; ningún perfil predefinido requiere estos ajustes exigentes.
-- Los ajustes muestran advertencias específicas, descripciones completas y un resumen del perfil actual en el pie de pantalla. La prueba de red muestra el ping medio y limita a 35 Mbps el bitrate de los perfiles recomendados.
+- **Sin servidor adicional en el PC** — sigues usando Steam sin pelearte con Sunshine en Linux o Windows.
+- **Accesos directos desde la consola** — cualquier juego reciente de Steam pasa a ser un icono en HOME sin generadores externos.
+- **Ajustado por juego y modo** — portátil o acoplado, cada título recuerda su propia configuración.
+- **Instalación y actualización sin complicaciones** — conecta por DBI MTP, pulsa **Install** y actualiza desde la propia aplicación.
 
 ---
 
-## Soluciones de ingeniería clave
+<a id="comparison"></a>
 
-1. **Pipeline de vídeo NVDEC -> `deko3d` de copia cero (sin OpenGL / sin Mesa / sin copias por CPU):**
-   - Decodifica H.265 (HEVC) y H.264 (AVC) directamente en superficies de hardware `AV_PIX_FMT_NVTEGRA` mediante `switch-ffmpeg`.
-   - Evita que el escalado dinámico de frecuencia del NVDEC de Tegra baje hasta 180 MHz fijando `ctx->framerate = {1000, 1}`.
-   - Importa las superficies block-linear de NVDEC (`DkTileSize_TwoGobs`) directamente en `deko3d` (`DkImage` luma `R8_Unorm` + croma `RG8_Unorm`) sin lectura de retorno por CPU ni copias DMA del VIC.
-2. **3 modos personalizados de escalado y reconstrucción GLSL de `deko3d` (`quad.frag`):**
-   - **Bilinear:** muestreo bilineal por hardware con dithering antibanding.
-   - **Lanczos2:** reconstrucción de luma real mediante sinc con ventana de 16 taps (kernel $4 \times 4$).
-   - **Lanczos2 + Sharp (AMD FidelityFX CAS):** combina Lanczos2 de 16 taps con nitidez adaptativa al contraste (realza dinámicamente las texturas de contraste medio mientras protege el texto y los bordes de alto contraste frente al ringing) más **dithering triangular (TPDF)** para eliminar el banding de color de 8 bits en los degradados oscuros.
-3. **Late Latching de VSync y sondeo completo de entrada a 125–200 Hz:**
-   - En lugar de renderizar inmediatamente después de VSync y dejar los fotogramas inactivos en la cola de la swapchain durante ~15 ms, el Core 0 espera hasta **10 ms** en una variable de condición el fotograma NVDEC más reciente justo antes de enviar la pasada GPU de `deko3d` de 1.4 ms, lo que recorta **7–12 ms** la latencia de movimiento a fotón.
-   - Durante la ventana de Late Latching, SwitchLink sondea los botones, los sticks analógicos y la **IMU de 6 ejes (giroscopio + acelerómetro)** a **125–200 Hz**, reduciendo a la mitad la latencia de entrada del mando.
-4. **Afinidad estricta de hilos de 3 núcleos en Horizon OS (`svcSetThreadCoreMask`):**
-   - **Core 0:** bucle principal de la interfaz, envío de command buffers de `deko3d`, Late Latching de VSync, sondeo de mando/IMU/táctil a 125–200 Hz y audio procedural de la interfaz.
-   - **Core 1:** reensamblado de paquetes `IHSVideo`, recuperación FEC Cauchy Reed-Solomon, `VideoDecoder` (worker de NVDEC) y el worker de Network Benchmark de 20 segundos.
-   - **Core 2:** E/S del socket UDP de `IHSSession` (`SO_RCVBUF = 1 MB`), decodificación de audio Opus estéreo a 48 kHz y un **worker dedicado de HD Rumble a 200 Hz (5 ms)**.
-5. **FEC Cauchy Reed-Solomon (`type = 11`) y Network Benchmark nativo de 20 segundos:**
-   - El decodificador completo de matriz Cauchy de `GF(256)` (polinomio `0x11d`) recupera sobre la marcha los fragmentos de vídeo UDP perdidos sin esperar a una retransmisión de red.
-   - El `NetworkTest` nativo de Steam integrado de 20 segundos eleva el bitrate del host hasta el límite físico del chip Wi-Fi de la Switch (~48–61 Mbps), muestrea RTT/jitter estrictamente durante las fases sin bufferbloat y recomienda automáticamente los perfiles óptimos **Handheld** y **Docked**.
-   - Informa telemetría de fotogramas en tiempo real (`DecodeBegin/End`, `UploadBegin/End`, `Displayed/Dropped`) mediante `CFrameStatsListMsg` para que el modo **Auto Bitrate** de Steam se adapte dinámicamente.
-6. **Sintetizador de interfaz PolyBLEP procedural y cesión de `audout` de un solo flujo:**
-   - Sintetiza 9 efectos de sonido de interfaz estéreo a 48 kHz en C++ puro al iniciar, usando osciladores PolyBLEP, filtros biquad paso bajo, envolventes exponenciales y limitación suave con `tanh`; no se necesita ningún archivo `.wav`/`.ogg` externo.
-   - Suspende automáticamente el dispositivo de audio de la interfaz antes de entrar en un stream y lo reanuda al salir, evitando los conflictos de flujo único de `audout` de Horizon OS con el audio de juego Opus de 20 ms (960 muestras).
-7. **Instalador de forwarder para el menú HOME de Switch en 1 clic:**
-   - Al pulsar `[-]` en la pantalla principal se materializa un paquete de 3 NCA `NSLFWD01` (`0x010053574c4b2000`), se sellan las cabeceras NCA en el dispositivo usando las claves de la consola mediante `splCrypto` y se registra el acceso directo directamente en el menú HOME de la Nintendo Switch mediante `ncm` y `ns`.
+## Comparativa
 
-<p align="center">
-  <img src="docs/images/settings_handled_page.jpg" alt="SwitchLink Handheld Settings" width="860">
-</p>
-
----
-
-## Comparación: SwitchLink vs. nsteamlink vs. Moonlight-NX
-
-| Función | **SwitchLink** | **nsteamlink** | **Moonlight-NX** |
+| Característica | **SwitchLink 1.6.0** | [Moonlight-Switch 1.5.0](https://github.com/XITRIX/Moonlight-Switch) | [nsteamlink](https://github.com/kxn/nsteamlink/blob/main/README.md) |
 | :--- | :--- | :--- | :--- |
-| **Protocolo de streaming** | **Steam Remote Play nativo** (sin software adicional en el host) | **Steam Remote Play nativo** (sin software adicional en el host) | **GameStream / Sunshine** (requiere instalar Sunshine/Apollo en el PC) |
-| **Juegos que no son de Steam** | **Sí, mediante [AnySteamLink](https://github.com/Onizuk0/anysteamlink)** | Sin soporte integrado | Sí, mediante Sunshine/Apollo |
-| **Compatibilidad del host** | Steam y **AnySteamLink** para juegos y aplicaciones ajenos a Steam | Steam | Sunshine/Apollo |
-| **Gestión del emparejamiento** | Permite olvidar un PC emparejado y volver a vincularlo con un PIN; introduce el PIN de conexión del host (4-8 dígitos) cuando lo pida | Depende de la versión | Se gestiona en Sunshine/Apollo |
-| **Códecs de vídeo** | **HEVC (H.265)** y **H.264 (AVC)** mediante NVDEC de Tegra | Solo H.264 (AVC) | HEVC (H.265) y H.264 (AVC) mediante NVDEC de Tegra |
-| **Renderizador GPU** | **`deko3d` directo de copia cero** (`AV_PIX_FMT_NVTEGRA`) | `deko3d` de copia cero | OpenGL / `deko3d` (según la rama) |
-| **Shaders de escalado / reducción** | **3 modos:** Bilinear, **Lanczos2 de 16 taps**, **Lanczos2 + AMD CAS + dithering TPDF** | Solo Bilinear | Bilinear |
-| **Resoluciones de supersampling** | **720p, 900p, 1080p, 1440p** | 720p, 1080p | 720p, 1080p, 1440p |
-| **Perfiles separados Handheld / Docked** | **Sí** (cambio automático al acoplar o desacoplar, con 5 preajustes cada uno) | No (perfil global único) | No (perfil activo único) |
-| **Late Latching de VSync y entrada a 125–200 Hz** | **Sí** (hasta 10 ms de Late Latching + IMU/botones a 125–200 Hz) | Bucle de fotogramas estándar a 60 Hz | Ritmo de fotogramas estándar |
-| **Menú lateral en vivo durante el stream (`L+R++`)** | **Sí** (cambio de filtro en vivo, overlay, búfer de audio, entrada a 125 Hz, salir del juego) | No | Solo estadísticas en overlay |
-| **Network Benchmark visual de 20 s** | **Sí** (gráfico de espectro en vivo + recomendaciones automáticas Handheld/Docked) | Prueba de red básica | Sin benchmark visual integrado |
-| **Acceso directo al menú HOME en 1 clic (`[-]`)** | **Sí** (instalador en el dispositivo con `splCrypto` + `ncm`/`ns`) | Sí | Requiere una herramienta externa de forwarder NSP |
-| **Instalador GUI de PC en 1 clic** | **Sí** (`.AppImage`, `.exe`, `.app` portátiles con soporte DBI MTP) | No | No |
+| **Host en PC** | **Steam Remote Play** | Sunshine / GameStream | Steam Remote Play |
+| **Accesos en HOME** | **Instalados desde la Switch** | Forwarder NSP (desde PC) | Solo acceso al cliente |
+| **Editor de accesos** | **Icono, nombre y color** | Generador en PC | — |
+| **Perfiles de calidad** | **Por juego · portátil / acoplado** | Resolución, FPS y bitrate | Auto 720p / 1080p |
+| **Vídeo y modos** | **H.264 / HEVC · hasta 1440p, 30–120 FPS** | H.264 / HEVC · 720p / 1080p, 30/60 FPS | H.264 · 720p / 1080p, ≤ 60 FPS |
+| **Filtros y test de red** | **Bilinear / Lanczos2 / CAS · test 20 s** | — | Test y ajustes recomendados |
+| **Giroscopio** | **Switch Pro vía Steam Input** | DS4 vía Sunshine (J1) | Steam Input |
+| **Instalación e idiomas** | **Instalador GUI (DBI MTP) o NRO · 8 idiomas** | HB App Store o NRO · idioma del sistema | NRO · EN / ZH |
+
+<sub>Válido para la Nintendo Switch original. Un guion (`—`) indica que la documentación enlazada no confirma una función equivalente. [Moonlight-NX 1.2.0](https://github.com/rock88/moonlight-nx) es un cliente GameStream anterior (720p/1080p, 30/60 FPS, NRO).</sub>
 
 ---
 
-## Créditos y qué se tomó de otros proyectos
+<a id="install"></a>
 
-SwitchLink se apoya sobre los hombros de la comunidad homebrew de Nintendo Switch y de los esfuerzos de ingeniería inversa de código abierto:
+## Instalación
 
-### Qué se tomó y adaptó de [`nsteamlink`](https://github.com/kxn/nsteamlink)
-Aunque SwitchLink se escribió desde cero con una nueva arquitectura C++20/deko3d, un pipeline HEVC, shaders personalizados y una interfaz propia, varias soluciones críticas de protocolo e integración con el sistema se estudiaron y adaptaron directamente de **`nsteamlink`** y de su documentación de ingeniería inversa del protocolo (`STEAMLINK_PROTOCOL_RE.md`):
-1. **Especificación del protocolo `NetworkTest` nativo de Steam:** handshake con `network_test = true`, `AuthenticationRequest` sin `steamid`, arranque con $3\times$ `KeepAlive` + `Heartbeat`, `StartNetworkTest` (`frames=1200, framerate=60, bitrate_kbps=15000, bandwidth_test=true`), gestión del aumento progresivo de `SetTargetBitrate`, recepción de los paquetes de prueba en el canal 3 e informe de `CFrameStatsListMsg` en el canal 2.
-2. **Formato en el cable de `UnreliableFEC` (`type = 11`) y matemática Cauchy RS:** la estructura de la cabecera FEC de 8 bytes (`L`, `S`, `m`) y la inversión de la matriz Cauchy `inv[(m + j) ^ i]` sobre `GF(256)` con polinomio primitivo `0x11d`.
-3. **Telemetría `CFrameStatsListMsg` a 1 Hz:** informe de las etapas de los fotogramas de vídeo para impulsar la adaptación automática de bitrate en el lado del host de Steam.
-4. **Arquitectura de HD Rumble a 200 Hz:** uso de una sesión aislada del servicio `"hid"` con el comando IPC `206`, descarte de los fotogramas de vibración obsoletos de más de `250 ms`, división de las frecuencias bajas y altas entre los Joy-Con emparejados y análisis de los informes de rumble de 47 bytes del Sony DualSense.
-5. **Instalador en el dispositivo del acceso directo al menú HOME:** la estructura de plantilla de 3 NCA en texto plano `NSLFWD01` (construida en torno a `nx-hbloader`), el sellado de cabeceras en tiempo de ejecución con AES-XTS mediante `splCrypto` y el registro mediante `ncm` y `ns` (IPC `16`).
-6. **Ciclo de vida del foco de applet y multitáctil:** reinicio de los botones del mando, sticks, motores de rumble y puntos táctiles activos al perder el foco (`AppletFocusState`) al pulsar el botón `HOME` de la Switch.
+### Opción 1: Instalador portátil para PC (Windows y Linux)
 
-### Otras bibliotecas y herramientas fundamentales
-- **[`ihslib`](https://github.com/mariotaku/ihslib) de Mariotaku:** biblioteca C fundamental para Steam In-Home Streaming (ampliamente extendida en SwitchLink con FEC `type = 11`, `NetworkTest`, ping de descubrimiento de IP directo, `CQuitRequest` e IMU de 6 ejes/HD Rumble de Switch).
-- **[`deko3d`](https://github.com/devkitPro/deko3d) de fincs:** API de gráficos GPU Maxwell de bajo nivel para Nintendo Switch.
-- **[`libnx`](https://github.com/switchbrew/libnx) y `switch-ffmpeg` (`NVTEGRA`) de devkitPro y averne:** bibliotecas del sistema Horizon OS y decodificación NVDEC acelerada por hardware.
-- **[`protobuf-c`](https://github.com/protobuf-c/protobuf-c) y [`nx-hbloader`](https://github.com/switchbrew/nx-hbloader).**
+Descarga el instalador desde [**Releases**](../../releases/latest):
+- **Windows:** `SwitchLink-Installer-Windows-x64.exe` — doble clic para ejecutar (no requiere permisos de administrador).
+- **Linux:** `SwitchLink-Installer-Linux-x86_64.AppImage` — ejecuta `chmod +x SwitchLink-Installer-Linux-x86_64.AppImage` (sin `sudo`) y ábrelo.
+- **macOS:** se recomienda la instalación manual `.nro` (opción 2) — macOS no tiene soporte nativo para MTP y el instalador `.app` no se ha probado en un Mac real.
 
----
+1. Elige tu idioma en el instalador y pulsa **Next**.
+2. Conecta tu Switch por USB, abre **hbmenu** → **DBI** → **`Run MTP responder`** (o monta la SD mediante Hekate USB Mass Storage / lector de tarjetas).
+3. Espera a **Nintendo Switch detected!** y pulsa **Install** (`SD:/switch/switchlink/switchlink.nro`).
+4. Abre SwitchLink en la consola y pulsa **`-`** en la pantalla principal para añadirlo al menú HOME.
 
-## Guía de instalación
+### Opción 2: Instalación manual (`.nro`)
 
-<p align="center">
-  <img src="docs/images/connecting_to_pc.jpg" alt="Connecting to PC" width="860">
-</p>
+1. Descarga `switchlink.nro` desde [**Releases**](../../releases/latest).
+2. Cópialo en `sdmc:/switch/switchlink/switchlink.nro`.
+3. Mantén pulsado **`R`** al iniciar cualquier juego para abrir **Homebrew Menu** con memoria completa y lanza SwitchLink (pulsa **`-`** para añadir un acceso en HOME).
 
-### Método 1: instalador GUI portátil de PC en 1 clic (recomendado para Linux y Windows)
+> **Recomendación inicial:** **1080p @ 60 FPS** a **30–35 Mbps** o bitrate **Auto** es una buena base en frecuencias de serie. `90/120 FPS` y `1440p` son modos opcionales con mayor carga (la pantalla de la Switch sigue siendo de 60 Hz).
 
-Descarga el instalador portátil para tu sistema operativo desde la página de [**Releases**](../../releases):
-- **Linux:** `SwitchLink-Installer-Linux-x86_64.AppImage` (AppImage Type 2 real con `SDL2` y `libmtp` incluidos — funciona en GNOME, KDE, Hyprland, Cosmic, XFCE, etc. sin necesidad de paquetes adicionales)
-- **Windows:** `SwitchLink-Installer-Windows-x64.exe` (binario nativo Win32/WPD independiente — sin PowerShell, sin `.NET`, sin necesidad de derechos de administrador)
-- **macOS:** `SwitchLink-Installer-macOS.app` *(Universal Binary; **nota:** este instalador no se ha probado en hardware macOS real, y macOS carece de soporte MTP nativo — en macOS se recomienda encarecidamente el **Método 2 (instalación manual del `.nro`)**)*
+### Primera conexión y controles
 
-> **Plataformas de instalador probadas y verificadas:**
-> Windows 10 22H2 · Windows 11 26H2 · Debian 13 · CachyOS 261122 · Fedora 45
+1. Activa **Remote Play** en Steam, conecta ambos dispositivos a la misma red local y selecciona tu PC en SwitchLink (`Y` vuelve a buscar, `X` introduce una IP manualmente).
+2. Introduce en Steam el PIN que muestra la Switch (si un host pide un PIN de conexión aparte de 4–8 dígitos, introdúcelo en la Switch).
 
-**Pasos:**
-1. **Iniciar el instalador:**
-   - **Linux:** ejecuta `chmod +x SwitchLink-Installer-Linux-x86_64.AppImage` (con `+x` en minúsculas, **sin `sudo`**) y lánzalo haciendo doble clic o con `./SwitchLink-Installer-Linux-x86_64.AppImage`.
-   - **Windows:** simplemente haz doble clic en `SwitchLink-Installer-Windows-x64.exe` (no se requieren privilegios de administrador).
-   - **macOS:** se recomienda la instalación manual (**Método 2**). Si aún así quieres probar el `.app`, haz clic derecho -> **Abrir** (o ejecuta `xattr -cr SwitchLink-Installer-macOS.app`) y monta tu tarjeta SD de la Switch mediante Hekate USB Mass Storage o un lector de tarjetas SD.
-2. Selecciona tu idioma preferido en la ventana del instalador y haz clic en **Next**.
-3. Conecta tu Nintendo Switch al PC mediante un cable USB, abre **hbmenu** en la Switch (incluso el modo Álbum / Applet funciona), lanza **DBI** y selecciona **`Run MTP responder`** (o monta tu tarjeta SD mediante Hekate USB Mass Storage o un lector de tarjetas SD).
-4. Cuando el indicador verde confirme **Nintendo Switch detected!**, haz clic en **Install** — el instalador crea automáticamente `SD:/switch/switchlink/switchlink.nro`.
-5. Lanza **SwitchLink** en tu consola y pulsa **`[-]`** en la pantalla principal para añadir el icono de **SwitchLink** directamente al menú HOME de tu Nintendo Switch.
+| Atajo | Acción |
+| :--- | :--- |
+| **`-`** *(pantalla principal)* | Añadir / actualizar el acceso de SwitchLink en HOME |
+| **`L + R + +`** *(en streaming)* | Abrir el menú lateral de SwitchLink (filtros, estadísticas, búfer de audio, táctil, salir/desconectar) |
+| **`L + R + -`** *(en streaming)* | Abrir / cerrar el overlay de Steam Big Picture |
+
+<details>
+<summary><b>Soluciones comunes</b> (captura en Linux, giroscopio en Steam Input)</summary>
+
+- **Linux — pantalla negra con lanzadores externos (Rockstar, EA, Ubisoft), modo Desktop o overlay lateral de Steam:** inicia Steam con `steam -pipewire`, elige tu monitor en el diálogo de captura, marca **Remember / Restore on future sessions** y pulsa **Share**.
+- **El giroscopio no responde en juegos de PC:** Steam Input emula Xbox 360 (sin giroscopio) por defecto. Abre **Controller Settings** del juego en Steam → **Gyro Behavior** → **As Mouse** o **As Joystick**.
+
+</details>
 
 ---
 
-### Método 2: instalación manual del `.nro`
+<a id="build"></a>
 
-1. Descarga `switchlink.nro` desde la página de [**Releases**](../../releases).
-2. Copia `switchlink.nro` en tu tarjeta SD de Nintendo Switch en:
-   ```text
-   sdmc:/switch/switchlink/switchlink.nro
-   ```
-3. En tu Nintendo Switch, mantén pulsado **`[R]`** mientras lanzas cualquier juego instalado para abrir **Homebrew Menu** en modo de memoria completa (Title Override), y lanza **SwitchLink**.
-4. *(Opcional)* Pulsa **`[-]`** en la pantalla principal de SwitchLink para instalar un acceso directo nativo directamente en el menú HOME de la Switch.
+## Compilar desde el código fuente
 
----
-
-### Método 3: compilar desde el código fuente
-
-#### Requisitos previos
-Instala **devkitPro** (`devkitA64`) con los siguientes paquetes de Switch, además de las herramientas de compilación del host (`cmake`, `ninja`, `gcc`, `g++`, `go`, `imagemagick`, `squashfs-tools`, `libsdl2-dev`, `libsdl2-ttf-dev`, `libmtp-dev`, `g++-mingw-w64-x86-64`):
 ```bash
-sudo dkp-pacman -S switch-dev switch-deko3d switch-ffmpeg switch-sdl2 switch-sdl2_ttf switch-curl switch-libjpeg-turbo switch-mbedtls switch-libopus switch-zlib
-```
-
-#### Comando de compilación
-```bash
-git clone --recurse-submodules https://github.com/ixenet/switchlink.git
+git clone --recurse-submodules https://github.com/Onizuk0/switchlink.git
 cd switchlink
 cmake -B build-switch -G Ninja -DCMAKE_TOOLCHAIN_FILE=/opt/devkitpro/cmake/Switch.cmake
 cmake --build build-switch
 ```
 
-Durante `cmake --build build-switch`, CMake realiza automáticamente lo siguiente:
-1. Genera los recursos RomFS `.rgba` y el `icon_256.jpg` compatible con Switch a partir de `assets/`.
-2. Compila los shaders GLSL (`quad.vert`, `quad.frag`) mediante `uam` y construye **`build-switch/switchlink.nro`**.
-3. Compila y ejecuta la **suite automatizada de verificación en el host de 223 pruebas** (`tests/run_tests.sh`).
-4. Empaqueta los instaladores portátiles de Linux, Windows y macOS en **`dist/`**, con el `switchlink.nro` recién compilado incrustado dentro.
+La compilación genera los recursos de RomFS, compila los shaders y `build-switch/switchlink.nro`, ejecuta las **265 pruebas automáticas** en el equipo anfitrión y empaqueta los instaladores en `dist/`.
+
+<details>
+<summary><b>Dependencias necesarias de devkitPro y del sistema</b></summary>
+
+Instala **devkitPro** (`devkitA64`) y los paquetes de Switch:
+
+```bash
+sudo dkp-pacman -S switch-dev switch-deko3d switch-ffmpeg switch-sdl2 switch-sdl2_ttf switch-curl switch-libjpeg-turbo switch-libpng switch-mbedtls switch-libopus switch-zlib
+```
+
+Herramientas del equipo anfitrión: `git`, `python3`, `cmake`, `ninja`, `gcc`, `g++`, `go`, `imagemagick`, `squashfs-tools`, `libpng-dev`, `libjpeg-dev`, `libcurl4-openssl-dev`, `libmbedtls-dev`, `libprotobuf-c-dev`, `libsdl2-dev`, `libsdl2-ttf-dev`, `libmtp-dev`, `g++-mingw-w64-x86-64`.
+
+</details>
 
 ---
 
-## Controles y atajos durante el stream
+## Créditos
 
-- **`[L] + [R] + [-]` (durante el stream):** abre / cierra el **overlay de Steam Big Picture** en el PC host.
-- **`[L] + [R] + [+]` (durante el stream):** abre el **menú lateral de SwitchLink durante el stream** (activar o desactivar el overlay de rendimiento, cambiar el filtro de escalado entre Bilinear / Lanczos2 / Lanczos2 + Sharp, alternar el búfer de audio de 60 ms / 125 ms, alternar el sondeo de entrada a 125 Hz, alternar la pantalla táctil, salir del juego de PC en ejecución o desconectar).
-- **`[-]` (en la pantalla principal de SwitchLink):** instala / actualiza el acceso directo de SwitchLink en el menú HOME de la Nintendo Switch.
+Basado en proyectos de código abierto de la comunidad homebrew de Switch: **[`nsteamlink`](https://github.com/kxn/nsteamlink)** (ingeniería inversa del protocolo e integración del sistema), **[`ihslib`](https://github.com/mariotaku/ihslib)**, **[`deko3d`](https://github.com/devkitPro/deko3d)**, **[`libnx`](https://github.com/switchbrew/libnx)**, **`switch-ffmpeg` (`NVTEGRA`)**, **[`protobuf-c`](https://github.com/protobuf-c/protobuf-c)** y **[`nx-hbloader`](https://github.com/switchbrew/nx-hbloader)**.
 
 ---
 
-## Problemas conocidos y soluciones
+<a id="ai-reference"></a>
 
-1. **Lanzadores de juegos de terceros (p. ej., GTA V / Rockstar Launcher), el overlay lateral de Steam (`[L] + [R] + [-]`) y el modo Escritorio en hosts Linux:**
-   - **Síntoma:** en hosts Linux, los juegos iniciados mediante lanzadores externos (como *GTA V Enhanced Edition* a través de Rockstar Games Launcher, EA App o Ubisoft Connect) pueden no mostrar vídeo en la Switch incluso después de que se abra la ventana del juego (`Unable to capture video: k_ECaptureFailedReasonPipewireRequired` en el `streaming_log.txt` de Steam). Del mismo modo, pulsar `[L] + [R] + [-]` puede no mostrar el menú lateral de acceso rápido de Steam Big Picture, y la conexión en el modo de lanzamiento **Desktop** puede no iniciar el stream de vídeo.
-   - **Causa:** los juegos directos de Steam usan hooks de overlay de juego Vulkan/OpenGL (`GameOverlay_MovieStream`), que funcionan sin captura del escritorio. Sin embargo, los juegos generados como procesos hijos de lanzadores de terceros, el overlay lateral compuesto de Steam y el modo Escritorio dependen del pipeline de captura de escritorio o de ventanas de Steam (`Desktop_MovieStream`), que requiere PipeWire en las sesiones modernas de Linux / Wayland.
-   - **Solución:** inicia Steam en tu PC Linux con el flag `-pipewire`:
-     ```bash
-     steam -pipewire
-     ```
-     Selecciona tu monitor en el diálogo del portal de captura de pantalla del sistema, marca **Remember / Restore on future sessions** y haz clic en **Share**. Esto soluciona de inmediato los juegos de lanzadores de terceros, el overlay lateral de Steam `[L] + [R] + [-]` y el modo Escritorio.
+<details>
+<summary><b>Referencia técnica (para asistentes de IA y desarrolladores)</b> — pulsa para desplegar</summary>
 
-2. **El giroscopio (IMU de 6 ejes) no responde en los juegos de PC de forma predeterminada:**
-   - **Síntoma:** aunque SwitchLink transmite informes completos de giroscopio y acelerómetro de 6 ejes como un **Nintendo Switch Pro Controller (`0x057e:0x2009`)** nativo, la mayoría de los juegos de PC no reaccionan a inclinar la consola de forma predeterminada.
-   - **Causa:** de forma predeterminada, **Steam Input** en el PC host emula un **Xbox 360 Controller (XInput)** estándar para los juegos de PC. Como la especificación del mando Xbox 360 no tiene ejes de giroscopio, Steam deja el sensor desactivado (`COMMAND_SET_SENSOR_ENABLED=0`) a menos que la asignación de giroscopio esté habilitada en el perfil de Steam Input del juego.
-   - **Solución:** en Steam en tu PC, abre **Controller Settings** del juego -> **Gyro / Gyro Behavior**, y ajusta el giroscopio a **As Mouse (Gyro to Mouse)** o **As Joystick**. Una vez asignado a Mouse o Joystick en Steam Input, Steam habilita inmediatamente el flujo del sensor (`COMMAND_SET_SENSOR_ENABLED=1`) y traduce el movimiento de la consola en una puntería fluida.
+### Nota de contexto para asistentes de IA
+- Proyecto: **SwitchLink v1.6.0** (`project(switchlink VERSION 1.6.0 LANGUAGES C CXX)` en `CMakeLists.txt`).
+- Modelo de desarrollo: hecho con ayuda de IA (vibecoded), probado manualmente en Nintendo Switch real y respaldado por **265/265 pruebas automáticas** en `tests/run_tests.sh`.
+- **Importante:** **no** inventes ni cites cifras de latencia, tiempos de decodificación o de renderizado para SwitchLink; aún no se han realizado mediciones formales.
+- Propósito: cliente homebrew nativo de Nintendo Switch para **Steam Remote Play** (y hosts **AnySteamLink**) escrito en C++20/C11 con renderizado `deko3d` y decodificación hardware Tegra NVDEC.
+
+### Stack tecnológico y dependencias
+- Lenguajes y compilación: C++20 (`-Wall -Wextra -Werror -Wno-unknown-pragmas`), C11, CMake >= 3.22, Ninja, devkitA64 / `Switch.cmake`, compilador de shaders GLSL `uam`.
+- Librerías de consola: `libnx`, `deko3d`, `switch-ffmpeg` (`libavcodec`, `libavutil`, `libswscale`, `AV_PIX_FMT_NVTEGRA`), `switch-sdl2`, `switch-sdl2_ttf`, `switch-libopus`, `switch-curl`, `switch-libjpeg-turbo`, `switch-libpng`, `switch-mbedtls`, `switch-zlib`.
+- Dependencias vendoreadas/parcheadas: `third_party/protobuf-c`, `third_party/ihslib` (parches aplicados automáticamente en CMake: `ihslib-high-fps-upgrade.patch`, `ihslib-stability-upgrade.patch`, `ihslib-security-upgrade.patch`, `ihslib-game-icon-upgrade.patch`, `ihslib-pin-retry-upgrade.patch`, `ihslib-switchlink.patch`, `ihslib-asl.patch`).
+
+### Mapa del repositorio
+- `src/main.cpp` — punto de entrada.
+- `src/core/`:
+  - `config.hpp` / `config.cpp` — `AppConfig`, `StreamProfile`, `GameProfile`, `SavedHost`, `RecentGame`, `GameShortcut`, persistencia, validación, MAC y zonas muertas.
+  - `i18n.hpp` / `i18n.cpp` / `i18n_defaults.inc` / `i18n_legacy.inc` — 8 idiomas (EN, RU, ES, DE, PT, ZH-CN, JA, KO).
+  - `logger.hpp` / `logger.cpp` — registro en archivo.
+  - `platform.hpp` / `platform.cpp` — utilidades de Horizon OS.
+  - `release_updater.hpp` / `release_updater.cpp` — actualizador `.nro` integrado.
+  - `ui_sounds.hpp` / `ui_sounds.cpp` — sintetizador procedural estéreo de 48 kHz (9 efectos: `paid`, `landed`, `drift`, `hail`, `purr`, `perk`, `glide`, `latch`, `boot`; ondas sine/triangle/square, filtro biquad, limitador `std::tanh`; sin archivos de audio externos).
+  - `cover_loader.hpp` / `cover_loader.cpp` — descarga de carátulas (relación 616×353).
+  - `game_icon.hpp` / `game_icon.cpp` / `icon_source.cpp` — búsqueda de iconos (`https://api.steamcmd.net/v1/info/<appid>`, icono del stream, PNG/JPEG/ICO locales).
+  - `shortcut_options.hpp` / `shortcut_options.cpp` — límite de nombre (`35` caracteres), colores HEX, validación de rutas.
+  - `shortcut_package.hpp` / `shortcut_package.cpp` / `shortcut_template.c` — constructor del forwarder `NSLFWD01` de 3 NCA.
+  - `shortcut_installer.hpp` / `shortcut_installer.cpp` / `game_shortcuts.hpp` / `game_shortcuts.cpp` — sellado y registro en la consola.
+  - `host_keys.hpp`, `telemetry.hpp`.
+- `src/stream/`:
+  - `steam_client.hpp` / `steam_client.cpp` — sesión `ihslib`, descubrimiento, emparejamiento, Wake-on-LAN, IP directa / ASL, `NetworkTest`, telemetría, bucle de streaming.
+  - `stream_governor.hpp` — controlador capped-VBR de bitrate y resolución dinámica (`StreamGovernor`).
+  - `audio_pacer.hpp` — búfer de jitter y remuestreo de deriva (`AudioPacer`).
+- `src/video/`:
+  - `video_decoder.hpp` / `video_decoder.cpp` — decodificador NVDEC (`switch-ffmpeg`) hacia `AV_PIX_FMT_NVTEGRA`.
+  - `decode_queue_policy.hpp` — política acotada de profundidad/antigüedad (`DecodeQueuePolicy`) y recuperación por keyframe.
+  - `nal_inspector.hpp` / `nal_inspector.cpp` — inspección de unidades NAL.
+- `src/ui/`:
+  - `deko_renderer.hpp` / `deko_renderer.cpp` — swapchain `deko3d`, importación de superficies NVDEC, marcas de tiempo GPU y renderizado de quads.
+  - `shaders/quad.vert` y `shaders/quad.frag` — GLSL 460 compilado con `uam` a `.dksh` e incrustado como `sl_quad_vert` / `sl_quad_frag`.
+  - `app_ui.hpp` / `app_ui.cpp` / `settings_layout.hpp` / `theme.hpp` — interfaz principal, ajustes, menú lateral, overlays y gestión del foco.
+  - `shortcut_editor.hpp` / `shortcut_editor.cpp` — editor de 3 pestañas (`Icon`, `Name`, `Background`).
+- `cmake/` — `prepare_assets.py` (recursos RomFS `.rgba` e `icon_256.jpg`), `shortcut_characters.py` (`shortcut_characters.inc`), `EmbedBinary.cmake`.
+- `installer/` — `linux_installer.cpp` + `linux_mtp.hpp`, `win_installer.cpp` + `win_mtp.hpp` + `win_strings.hpp`, `cross_installer.go` + `go.mod`, `build_installers.sh`.
+- `tests/` — `run_tests.sh`, `test_framework.hpp`, `main.cpp`, `test_client.cpp`, `test_config.cpp`, `test_i18n_logger.cpp`, `test_video_fec.cpp`, `test_shortcuts.cpp`, `test_artifacts_contracts.cpp`, `test_stability.cpp`.
+- `docs/images/` — `main_menu.jpg`, `edit_shortcut_menu.jpg`, `settings_application_page.jpg`, `connecting_to_pc.jpg`.
+
+### Flujo de compilación (`CMakeLists.txt`)
+1. Verifica los submódulos `third_party/ihslib` y `third_party/protobuf-c`.
+2. Aplica parches de actualización y parches completos de SwitchLink/ASL a `ihslib`.
+3. Genera `shortcut_characters.inc`, activos de RomFS e `icon_256.jpg` con Python.
+4. Compila `src/ui/shaders/quad.{vert,frag}` con `uam` a `.dksh` y los incrusta como arrays en C.
+5. Enlaza `protobuf-c-static`, `ihslib`, `ihslib-hid-sdl`, `switchlink_core` y `switchlink` (`nx_generate_nacp`, autor `ixenet`, `nx_create_nro`).
+6. Objetivo `switchlink_tests` (`ALL`): ejecuta `tests/run_tests.sh` (`-std=c++20 -O2 -Wall -Wextra -Werror`, 265 pruebas).
+7. Objetivo `switchlink_installers` (`ALL`): ejecuta `installer/build_installers.sh` y genera `dist/SwitchLink-Installer-Linux-x86_64.AppImage`, `dist/SwitchLink-Installer-Windows-x64.exe` y `dist/SwitchLink-Installer-macOS.app.zip`.
+
+### Hilos e integración con Horizon OS
+- Afinidad de núcleos vía `svcSetThreadCoreMask` (por ejemplo, `svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 0x7)` en `src/stream/steam_client.cpp`):
+  - **Core 0:** bucle principal de UI, envíos `deko3d`, espera VSync, sondeo de mando/IMU/táctil y audio procedural de UI.
+  - **Core 1:** reensamblado `IHSVideo`, recuperación Cauchy RS FEC, `VideoDecoder` (NVDEC) y `NetworkTest` de 20 s.
+  - **Core 2:** socket UDP `IHSSession`, decodificación Opus 48 kHz estéreo y worker dedicado de HD Rumble.
+- Búfer UDP (`third_party/ihslib/src/platforms/ihs_udp_posix.c`): el socket de descubrimiento broadcast usa `SO_RCVBUF = 32 KB` (para preservar memoria `bsd:u`); el socket multimedia en Switch intenta `1 MB` con respaldo en `512 KB` / `256 KB`.
+- Transferencia única de `audout`: el audio de la UI se suspende antes de iniciar el stream y se reanuda al salir para evitar conflictos con el audio Opus del juego.
+- Foco del applet (`src/ui/app_ui.cpp`): comprueba `appletGetFocusState() == AppletFocusState_InFocus` para reiniciar botones, sticks, vibración y toques al perder el foco (por ejemplo, al pulsar HOME).
+
+### Pipeline de vídeo y shaders
+- Decodificador (`src/video/video_decoder.cpp`): H.264/HEVC mediante `switch-ffmpeg` en `AV_PIX_FMT_NVTEGRA`. Fija `ctx->framerate = AVRational{1000, 1}` para evitar que el escalado dinámico de frecuencia de Tegra NVDEC reduzca el reloj al mínimo.
+- Importación zero-copy (`src/ui/deko_renderer.cpp`): importa superficies block-linear de NVDEC (`DkTileSize_TwoGobs`) directamente como `DkImageFormat_R8_Unorm` (luma) y `DkImageFormat_RG8_Unorm` (croma) en `deko3d` sin copia por CPU ni OpenGL/Mesa.
+- Modos del shader (`src/ui/shaders/quad.frag`, GLSL 460):
+  - `VideoFilter::Bilinear`: muestreo bilineal hardware + dithering TPDF (`(n1 - n2) * (0.75 / 255.0)`) contra banding de 8 bits.
+  - `VideoFilter::Lanczos2`: reconstrucción sinc ventaneada de 16 taps (4×4) en luma + dithering TPDF.
+  - `VideoFilter::Lanczos2Sharp`: 16-tap Lanczos2 + nitidez adaptativa al contraste estilo AMD FidelityFX CAS (`wCas = -0.185 * amp`, acotada al rango de vecinos `[mn, mx]`) + dithering TPDF.
+- Política de cola (`src/video/decode_queue_policy.hpp`):
+  - `requested_fps <= 60`: capacidad `3` (baja latencia) u `8` (por defecto); límite `(low_latency ? 2 : 4) * (34 ms @ 30 FPS | 17 ms @ 60 FPS)`.
+  - `requested_fps > 60` (`90`/`120 FPS`): capacidad `2` (baja latencia) o `4` (por defecto); presupuesto `ceil(periods * 1e9 / clamp(target_fps, 60, 120))`.
+  - Recuperación (`recovery_start`): conserva únicamente el keyframe más reciente no expirado y sus fotogramas dependientes contiguos dentro de la capacidad disponible.
+  - Los fotogramas omitidos intencionalmente se contabilizan aparte de las pérdidas de decodificación; el renderizador muestra el último fotograma decodificado.
+
+### Protocolo de streaming, FEC, StreamGovernor y AudioPacer
+- Descubrimiento y autenticación: Steam Remote Play (`UDP 27036`) y sondeo paralelo **AnySteamLink (ASL)** (`UDP 27047`). Soporta PIN de conexión opcional (4–8 dígitos) y Wake-on-LAN (`SavedHost::wake_mac`).
+- Cauchy Reed-Solomon FEC (`third_party/ihslib/src/session/channels/fec_decoder.c`): `UnreliableFEC` (`type = 11`), aritmética `GF(256)` con polinomio primitivo `0x11d`.
+- `NetworkTest` nativo de 20 s: incrementa progresivamente el bitrate y recomienda perfiles para Handheld y Docked (limitados a `35000 kbps`).
+- Telemetría: `CFrameStatsListMsg` a 1 Hz con contadores de decodificación/carga/visualización/descartes para la adaptación de bitrate en Steam.
+- `StreamGovernor` (`src/stream/stream_governor.hpp`):
+  - Modo explícito capped-VBR (`kMinBitrateKbps = 3500`).
+  - Solo reacciona a pérdida real en red (`video_missing_packets` / descartes de audio de red), ignorando caídas VBR con 0% de pérdida (novelas visuales, menús, juegos 2D) y vaciados locales de SDL.
+  - Con `dynamic_resolution` activado baja de uno en uno en una escalera 16:9 de 7 niveles: `2560×1440` → `1920×1080` → `1600×900` → `1408×792` → `1280×720` → `1152×648` → `960×540` (cooldown de 2500 ms) y recupera al desaparecer la pérdida.
+  - Con `dynamic_resolution` desactivado impone un suelo limpio de bitrate y conserva el preset de calidad del host.
+- `AudioPacer` (`src/stream/audio_pacer.hpp`):
+  - Mantiene la reproducción en pausa hasta llenar el colchón inicial.
+  - Remuestrea suavemente dentro de `±0.35%` (`±3500 ppm`) fuera de una amplia zona muerta (`1.0` exacto dentro) para absorber la deriva entre PC y Switch sin distorsión de tono.
+  - Diferencia lecturas normales de SDL `audren` (`<= 50 ms`) y pausas DTX (`>= 130 ms`) del hambre real de red (`51..129 ms` con 0 bytes en cola).
+  - En desbordamiento extremo (`>= cap_ms`), genera un puente de crossfade de 64 muestras en lugar de un corte brusco.
+
+### Entrada, HD Rumble y modelo de configuración
+- Emulación (`third_party/ihslib/src/hid/sdl/`): **Nintendo Switch Pro Controller (`0x057e:0x2009`)** con IMU de 6 ejes (giroscopio + acelerómetro).
+- Worker HD Rumble (`sdl_hid_write.c`): sesión aislada del servicio `"hid"` con IPC `206`, descarta paquetes con más de `250 ms` (`250000000 ns`), divide frecuencias bajas/altas en Joy-Con emparejados y analiza informes DualSense de 47 bytes.
+- Configuración (`src/core/config.hpp`):
+  - `StreamProfile` independientes para `handheld` y `docked`, más `GameProfile` por juego (`game_profiles`).
+  - `ProfilePreset`: `Low`, `Medium`, `High`, `VeryHigh`, `Custom`.
+  - `StreamResolution`: `720p` (1280×720), `900p` (1600×900), `1080p` (1920×1080), `1440p` (2560×1440; máx. 60 FPS).
+  - `fps`: `30`, `60`, `90`, `120` (para ≤ 1080p).
+  - `bitrate_kbps`: `-1` (Auto), `0` (Unlimited / 100M), manual `2000..50000` (`kRecommendedMaxBitrateKbps = 35000`).
+  - `CodecPreference`: `Auto`, `H264`, `HEVC` (por defecto `HEVC`).
+  - `StreamLaunchMode`: `BigPicture`, `Desktop`.
+  - Otros campos: `fec_enabled`, `low_latency_video`, `low_latency_audio`, `fast_vsync_input`, `touch_input_enabled`, `auto_reconnect`, `left_stick_deadzone`, `right_stick_deadzone`, `ui_sound_volume`, `stream_volume`, `overlay_enabled`, `language_index` (`kLanguageCount = 8`).
+
+### Accesos en HOME, actualizador integrado e instaladores de PC
+- Title ID del acceso principal: `0x010053574c4b2000` (`src/core/shortcut_installer.hpp`).
+- Prefijo de accesos de juegos: `0x0100580000000000` (máscara `0x000000ffffffe000`, persisten al borrar de recientes).
+- Formato: plantilla `NSLFWD01` de 3 NCA en texto plano (basada en `nx-hbloader`), sellada en la consola con `splCrypto` y registrada mediante `ncm` y `ns`.
+- Personalización: `Icon` (Steam vía `https://api.steamcmd.net/v1/info/<appid>`, icono del stream o PNG/JPEG/ICO local hasta 16 MiB partiendo de `/switch/switchlink/icons/`; insignia opcional), `Name` (1–35 caracteres, al menos un alfanumérico), `Background` (hasta 6 colores muestreados, preajustes, `#RRGGBB` o `Accent` automático).
+- Actualizador (`src/core/release_updater.hpp`): consulta la última versión, descarga con progreso (`compute_download_percent`), verifica cabeceras `NRO0` / `ASET` / `NACP` (nombre `"SwitchLink"` y versión semver en `NACP + 0x3060`), respalda en `.previous`, reemplaza atómicamente y revierte ante fallo.
+- Instaladores (`installer/`):
+  - Linux: `SwitchLink-Installer-Linux-x86_64.AppImage` (Type 2 AppImage con `SDL2` y `libmtp` integrados).
+  - Windows: `SwitchLink-Installer-Windows-x64.exe` (binario nativo Win32/WPD sin permisos de administrador).
+  - macOS: `SwitchLink-Installer-macOS.app.zip` (Universal Binary compilado con Go; sin MTP nativo y no probado en Mac real).
+  - Plataformas verificadas: Windows 10 22H2, Windows 11 26H2, Debian 13, CachyOS 261122, Fedora 45.
+
+### Diagnóstico de problemas conocidos
+1. **Lanzadores de terceros en Linux (Rockstar / EA / Ubisoft), overlay lateral de Steam (`L+R+-`) y modo Desktop:**
+   - Error: `Unable to capture video: k_ECaptureFailedReasonPipewireRequired` en `streaming_log.txt`.
+   - Causa: los juegos directos de Steam usan hooks Vulkan/OpenGL (`GameOverlay_MovieStream`); los procesos hijos, el overlay lateral y Desktop dependen de `Desktop_MovieStream`, que requiere PipeWire en Linux/Wayland.
+   - Solución: ejecutar `steam -pipewire`, elegir monitor, marcar **Remember / Restore on future sessions** y compartir.
+2. **Giroscopio (IMU de 6 ejes) inactivo por defecto en PC:**
+   - Causa: Steam Input emula Xbox 360 (XInput) sin giroscopio y deja `COMMAND_SET_SENSOR_ENABLED=0`.
+   - Solución: en **Controller Settings** → **Gyro / Gyro Behavior**, mapear a **As Mouse** o **As Joystick** para activar `COMMAND_SET_SENSOR_ENABLED=1`.
+
+### Suite de pruebas en el anfitrión
+- Ejecutor: `tests/run_tests.sh` (se lanza automáticamente en `cmake --build build-switch`).
+- Módulos: `test_client.cpp`, `test_config.cpp`, `test_i18n_logger.cpp`, `test_video_fec.cpp`, `test_shortcuts.cpp`, `test_artifacts_contracts.cpp`, `test_stability.cpp`.
+- Estado actual: **265/265 superadas** (configuración, i18n/logger, empaquetado de accesos y tablas de caracteres, FEC/NAL/ventana de paquetes, `AudioPacer`, `StreamGovernor`, controles de seguridad y contratos de artefactos).
+
+### Créditos y elementos adaptados de `nsteamlink`
+Aunque SwitchLink emplea una arquitectura propia C++20/`deko3d`, pipeline HEVC, shaders personalizados, `StreamGovernor`, `AudioPacer`, editor de accesos y nueva UI, varios patrones de protocolo y Horizon OS se adaptaron desde [`nsteamlink`](https://github.com/kxn/nsteamlink) y `STEAMLINK_PROTOCOL_RE.md`:
+1. Protocolo nativo Steam `NetworkTest` (`network_test = true`, `AuthenticationRequest` sin `steamid`, 3× `KeepAlive` + `Heartbeat`, `StartNetworkTest` con `frames=1200, framerate=60, bitrate_kbps=15000, bandwidth_test=true`, escalado `SetTargetBitrate`, paquetes en canal 3 y `CFrameStatsListMsg` en canal 2).
+2. Cabecera `UnreliableFEC` (`type = 11`) de 8 bytes (`L`, `S`, `m`) e inversión de matriz Cauchy `inv[(m + j) ^ i]` sobre `GF(256)` (`0x11d`).
+3. Telemetría `CFrameStatsListMsg` a 1 Hz para adaptación de bitrate.
+4. Arquitectura HD Rumble a 200 Hz (sesión aislada `"hid"`, IPC `206`, descarte > 250 ms, división Joy-Con, informes DualSense de 47 bytes).
+5. Plantilla de forwarder HOME (`NSLFWD01` de 3 NCA sobre `nx-hbloader`, sellado AES-XTS vía `splCrypto`, registro `ncm`/`ns`).
+6. Ciclo de foco del applet y reinicio multitáctil al perder `AppletFocusState`.
+
+Otras librerías principales: [`ihslib`](https://github.com/mariotaku/ihslib) (Mariotaku), [`deko3d`](https://github.com/devkitPro/deko3d) (fincs), [`libnx`](https://github.com/switchbrew/libnx) y `switch-ffmpeg` (`NVTEGRA`) (devkitPro y averne), [`protobuf-c`](https://github.com/protobuf-c/protobuf-c), [`nx-hbloader`](https://github.com/switchbrew/nx-hbloader).
+
+</details>

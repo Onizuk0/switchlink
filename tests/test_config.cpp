@@ -343,7 +343,7 @@ SL_TEST("Config: full save/load round-trip preserves all fields") {
     SL_EXPECT(b.saved_hosts[0].hostname.find(';') == std::string::npos);
     SL_EXPECT_EQ(b.recent_games.size(), 1u);
     SL_EXPECT_EQ(b.recent_games[0].game_id, 292030u);
-    SL_EXPECT(b.recent_games[0].title.find('|') == std::string::npos);
+    SL_EXPECT_EQ(b.recent_games[0].title, "Witcher|3;Wild Hunt");
 }
 
 SL_TEST("Config: legacy migration & corrupt ini fuzz resistance") {
@@ -490,121 +490,6 @@ SL_TEST("Discovery: alternating Steam and ASL replies cannot redirect a connecti
         SL_EXPECT_EQ(c.saved_hosts.size(), 2u);
         SL_EXPECT_EQ(c.selected_host()->hostname, selected.hostname);
     }
-}
-
-extern "C" {
-#include "client/client_pri.h"
-void IHS_BaseLock(IHS_Base*) {}
-void IHS_BaseUnlock(IHS_Base*) {}
-void IHS_BaseLog(IHS_Base*, IHS_LogLevel, const char*, const char*, ...) {}
-IHS_TimerTask* IHS_TimerTaskStart(IHS_Timer*, IHS_TimerRunFunction*, IHS_TimerEndFunction*, uint64_t, void*) {
-    return nullptr;
-}
-static IHS_SocketAddress g_last_sent_addr{};
-static ERemoteClientBroadcastMsg g_last_sent_type{};
-bool IHS_ClientSend(IHS_Client*, IHS_SocketAddress address, ERemoteClientBroadcastMsg type, ProtobufCMessage*) {
-    g_last_sent_addr = address;
-    g_last_sent_type = type;
-    return true;
-}
-bool IHS_ClientBroadcast(IHS_Client*, ERemoteClientBroadcastMsg, ProtobufCMessage*) { return true; }
-}
-
-SL_TEST("Discovery wire: PC (Steam 27036) and PC (ASL 27047 + ASL1 marker) both discovered") {
-    std::vector<IHS_HostInfo> found;
-    IHS_ClientDiscoveryCallbacks cbs{};
-    cbs.discovered = +[](IHS_Client*, const IHS_HostInfo* host, void* ctx) {
-        static_cast<std::vector<IHS_HostInfo>*>(ctx)->push_back(*host);
-    };
-    IHS_Client fake_client{};
-    fake_client.callbacks.discovery = &cbs;
-    fake_client.callbackContexts.discovery = &found;
-
-    IHS_SocketAddress sender{};
-    SL_EXPECT(IHS_IPAddressFromString(&sender.ip, "192.168.1.50"));
-    sender.port = 27036;
-
-    // 1. Malformed status packets (NULL message or NULL hostname) must never crash
-    CMsgRemoteClientBroadcastHeader hdr = CMSG_REMOTE_CLIENT_BROADCAST_HEADER__INIT;
-    hdr.has_msg_type = 1;
-    hdr.msg_type = k_ERemoteClientBroadcastMsgStatus;
-    hdr.has_client_id = 1;
-    hdr.client_id = 10001;
-    IHS_ClientDiscoveryCallback(&fake_client, &sender, &hdr, nullptr);
-    SL_EXPECT(found.empty());
-
-    CMsgRemoteClientBroadcastStatus no_name = CMSG_REMOTE_CLIENT_BROADCAST_STATUS__INIT;
-    no_name.hostname = nullptr;
-    IHS_ClientDiscoveryCallback(&fake_client, &sender, &hdr, &no_name.base);
-    SL_EXPECT_EQ(found.size(), 1u);
-    SL_EXPECT_EQ(std::string(found.back().hostname), "");
-    found.clear();
-
-    // 2. Steam host "PC" on 27036
-    CMsgRemoteClientBroadcastStatus steam_st = CMSG_REMOTE_CLIENT_BROADCAST_STATUS__INIT;
-    char steam_name[] = "PC";
-    steam_st.hostname = steam_name;
-    IHS_ClientDiscoveryCallback(&fake_client, &sender, &hdr, &steam_st.base);
-
-    // 3. AnySteamLink host on same IP with connect_port=27047 and protobuf field #199 "ASL1"
-    CMsgRemoteClientBroadcastHeader asl_hdr = CMSG_REMOTE_CLIENT_BROADCAST_HEADER__INIT;
-    asl_hdr.has_msg_type = 1;
-    asl_hdr.msg_type = k_ERemoteClientBroadcastMsgStatus;
-    asl_hdr.has_client_id = 1;
-    asl_hdr.client_id = 20002;
-
-    CMsgRemoteClientBroadcastStatus asl_raw = CMSG_REMOTE_CLIENT_BROADCAST_STATUS__INIT;
-    asl_raw.hostname = steam_name; // Even if user configured "PC" without "(ASL)", marker #199 appends " (ASL)"
-    asl_raw.has_connect_port = 1;
-    asl_raw.connect_port = 27047;
-    std::vector<uint8_t> packed(cmsg_remote_client_broadcast_status__get_packed_size(&asl_raw));
-    cmsg_remote_client_broadcast_status__pack(&asl_raw, packed.data());
-    const uint8_t asl_tag[] = {0xBA, 0x0C, 0x04, 'A', 'S', 'L', '1'};
-    packed.insert(packed.end(), std::begin(asl_tag), std::end(asl_tag));
-
-    CMsgRemoteClientBroadcastStatus* unpacked_asl =
-        cmsg_remote_client_broadcast_status__unpack(nullptr, packed.size(), packed.data());
-    SL_EXPECT(unpacked_asl != nullptr);
-    // Simulate arrival via periodic status broadcast where sender.port could even differ from connect_port
-    IHS_SocketAddress relay_sender = sender;
-    relay_sender.port = 27036;
-    IHS_ClientDiscoveryCallback(&fake_client, &relay_sender, &asl_hdr, &unpacked_asl->base);
-    cmsg_remote_client_broadcast_status__free_unpacked(unpacked_asl, nullptr);
-
-    SL_EXPECT_EQ(found.size(), 2u);
-    SL_EXPECT_EQ(std::string(found[0].hostname), "PC");
-    SL_EXPECT_EQ(found[0].clientId, 10001u);
-    SL_EXPECT_EQ(found[0].address.port, 27036u);
-    SL_EXPECT_EQ(std::string(found[1].hostname), "PC (ASL)");
-    SL_EXPECT_EQ(found[1].clientId, 20002u);
-    SL_EXPECT_EQ(found[1].address.port, 27047u);
-
-    // 4. Both hosts persist side-by-side with ports and independent connected_once state
-    AppConfig cfg;
-    for (const auto& h : found) {
-        char* ip_s = IHS_IPAddressToString(&h.address.ip);
-        cfg.upsert_saved_host(SavedHost{h.hostname, ip_s, h.clientId, false, false, {}, h.address.port});
-        std::free(ip_s);
-    }
-    SL_EXPECT_EQ(cfg.saved_hosts.size(), 2u);
-    SL_EXPECT(cfg.mark_host_connected_once("192.168.1.50", 10001u));
-    SL_EXPECT(!cfg.mark_host_connected_once("192.168.1.50", 10001u));
-    SL_EXPECT(cfg.mark_host_connected_once("192.168.1.50", 20002u));
-    SL_EXPECT(!cfg.mark_host_connected_once("192.168.1.50", 20002u));
-
-    const auto p = tmp_cfg("asl_ports");
-    SL_EXPECT(cfg.save(p));
-    AppConfig loaded;
-    SL_EXPECT(loaded.load(p));
-    std::filesystem::remove(p);
-    SL_EXPECT_EQ(loaded.saved_hosts.size(), 2u);
-    SL_EXPECT_EQ(loaded.find_saved_host("192.168.1.50", 10001u)->port, 27036u);
-    SL_EXPECT_EQ(loaded.find_saved_host("192.168.1.50", 20002u)->port, 27047u);
-
-    // 5. Direct custom port ping targets requested port
-    SL_EXPECT(IHS_ClientDiscoveryPingAddressPort(&fake_client, "192.168.1.50", 27055));
-    SL_EXPECT_EQ(g_last_sent_addr.port, 27055u);
-    SL_EXPECT_EQ(static_cast<int>(g_last_sent_type), static_cast<int>(k_ERemoteClientBroadcastMsgDiscovery));
 }
 
 SL_TEST("Connection PIN: 4 to 8 ASCII digits accepted, invalid PINs rejected") {

@@ -288,6 +288,40 @@ SL_TEST("I18n: 1.4.2 help upgrades without overwriting a custom translation") {
     }
 }
 
+SL_TEST("I18n: update the shipped HOME tile label without changing custom labels") {
+    const std::string path = "/tmp/sl_test_lang_home.json";
+    {
+        std::ofstream file(path);
+        file << R"({"app_shortcut_tile":["My shortcut", "Ярлык SwitchLink на HOME", "Añadir SwitchLink a HOME", "SwitchLink zum HOME-Menü hinzufügen", "Adicionar SwitchLink ao HOME", "将 SwitchLink 添加到主菜单", "SwitchLink を HOME に追加", "HOME에 SwitchLink 추가"]})";
+    }
+    I18n dict, saved, defaults;
+    SL_EXPECT(dict.load_or_create(path));
+    SL_EXPECT(saved.load_or_create(path));
+    std::filesystem::remove(path);
+    for (int lang = 0; lang < I18n::kLangCount; ++lang) {
+        saved.set_language(lang);
+        defaults.set_language(lang);
+        SL_EXPECT_EQ(saved.tr("app_shortcut_tile"), lang == 0 ? "My shortcut" : defaults.tr("app_shortcut_tile"));
+    }
+}
+
+SL_TEST("I18n: migrate the Russian shortcut name action and keep custom text") {
+    const std::string path = "/tmp/sl_test_lang_shortcut_edit.json";
+    for (const bool custom : {false, true}) {
+        const auto label = custom ? "Мой текст" : "Изменить название на HOME";
+        std::ofstream(path) << R"({"shortcut_edit":["Custom",")" << label << R"("]})";
+        I18n dict, saved;
+        SL_EXPECT(dict.load_or_create(path));
+        SL_EXPECT(saved.load_or_create(path));
+        saved.set_language(0);
+        SL_EXPECT_EQ(saved.tr("shortcut_edit"), "Custom");
+        saved.set_language(1);
+        SL_EXPECT_EQ(saved.tr("shortcut_edit"), custom ? label : "Изменить название на главном экране");
+        SL_EXPECT_EQ(saved.tr("shortcut_badge"), "Показывать логотип SwitchLink");
+    }
+    std::filesystem::remove(path);
+}
+
 SL_TEST("I18n: migrate the benchmark to one average ping label and preserve user edits") {
     const std::string path = "/tmp/sl_test_lang_ping.json";
     {

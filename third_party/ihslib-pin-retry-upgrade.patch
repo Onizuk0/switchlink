@@ -1,0 +1,183 @@
+diff --git a/include/ihslib/client.h b/include/ihslib/client.h
+--- a/include/ihslib/client.h
++++ b/include/ihslib/client.h
+@@ -72,6 +72,7 @@
+     void (*progress)(IHS_Client *client, const IHS_HostInfo *host, void *context);
+     void (*success)(IHS_Client *client, const IHS_HostInfo *host, uint64_t steamId, void *context);
+     void (*failed)(IHS_Client *client, const IHS_HostInfo *host, IHS_AuthorizationResult result, void *context);
++    void (*retry)(IHS_Client *client, const IHS_HostInfo *host, const char *pin, void *context);
+ } IHS_ClientAuthorizationCallbacks;
+ 
+ typedef struct IHS_ClientStreamingCallbacks {
+diff --git a/src/client/authorization.c b/src/client/authorization.c
+--- a/src/client/authorization.c
++++ b/src/client/authorization.c
+@@ -16,7 +16,7 @@
+     uint8_t publicKey[IHS_CRYPTO_X25519_KEY_SIZE];
+     uint8_t pinHash[IHS_CRYPTO_SHA256_SIZE];
+     uint8_t maskedKey[IHS_CRYPTO_X25519_KEY_SIZE];
+-    bool completed;
++    bool requiresVerifiedKey;
+ } IHS_AuthorizationState;
+ 
+ static uint64_t AuthorizationRequestTimer(int runCount, void *data);
+@@ -36,7 +36,7 @@
+     if (state->host.universe == 0) {
+         state->host.universe = IHS_SteamUniversePublic;
+     }
+-    strncpy(state->deviceName, client->base.deviceName, sizeof(state->deviceName) - 1);
++    memcpy(state->deviceName, client->base.deviceName, sizeof(state->deviceName) - 1);
+     strncpy(state->pin, pin, sizeof(state->pin) - 1);
+ 
+     do {
+@@ -57,10 +57,15 @@
+     }
+ 
+     IHS_BaseLock(&client->base);
+-    client->taskHandles.authorization = IHS_TimerTaskStart(client->timers, AuthorizationRequestTimer,
+-                                                           AuthorizationRequestCleanup, 0, state);
++    IHS_TimerTask *task = IHS_TimerTaskStart(client->timers, AuthorizationRequestTimer,
++                                            AuthorizationRequestCleanup, 0, state);
++    client->taskHandles.authorization = task;
+     IHS_BaseUnlock(&client->base);
+-    return true;
++    if (!task) {
++        IHS_CryptoZeroize(state, sizeof(*state));
++        free(state);
++    }
++    return task != NULL;
+ }
+ 
+ bool IHS_ClientAuthorizationCancel(IHS_Client *client) {
+@@ -73,7 +78,7 @@
+     CMsgRemoteDeviceAuthorizationCancelRequest request = CMSG_REMOTE_DEVICE_AUTHORIZATION_CANCEL_REQUEST__INIT;
+     IHS_SocketAddress address = state->host.address;
+ 
+-    IHS_TimerTaskStop(task);
++    IHS_TimerTaskStopImmediate(task);
+ 
+     IHS_ClientSend(client, address, k_ERemoteDeviceAuthorizationCancelRequest, (ProtobufCMessage *) &request);
+     return true;
+@@ -94,9 +99,6 @@
+         return;
+     }
+     IHS_AuthorizationState *state = IHS_TimerTaskGetContext(task);
+-    if (state->completed) {
+-        return;
+-    }
+     if (IHS_IPAddressCompare(&address->ip, &state->host.address.ip) != 0) {
+         return;
+     }
+@@ -118,10 +120,12 @@
+             return;
+ 
+         case k_ERemoteDeviceAuthorizationSuccess: {
+-            if (resp->has_auth_key) {
++            IHS_HostInfo hostCopy = state->host;
++            uint8_t newSecret[IHS_CRYPTO_SHA256_SIZE] = {0};
++            if (resp->has_auth_key || state->requiresVerifiedKey) {
++                state->requiresVerifiedKey = true;
+                 bool ok = false;
+-                uint8_t newSecret[IHS_CRYPTO_SHA256_SIZE] = {0};
+-                if (resp->auth_key.len == IHS_CRYPTO_X25519_KEY_SIZE && resp->has_device_token) {
++                if (resp->has_auth_key && resp->auth_key.len == IHS_CRYPTO_X25519_KEY_SIZE && resp->has_device_token) {
+                     uint8_t hostPublicKey[IHS_CRYPTO_X25519_KEY_SIZE];
+                     for (size_t i = 0; i < IHS_CRYPTO_X25519_KEY_SIZE; ++i) {
+                         hostPublicKey[i] = resp->auth_key.data[i] ^ state->pinHash[i];
+@@ -144,18 +148,24 @@
+ 
+                 if (!ok) {
+                     IHS_CryptoZeroize(newSecret, sizeof(newSecret));
+-                    IHS_ClientLog(client, IHS_LogLevelError, "Authorization",
+-                                  "X25519 key exchange verification failed");
++                    IHS_ClientLog(client, IHS_LogLevelWarn, "Authorization",
++                                  "Pairing verification failed, waiting for PIN retry");
+                     SendAuthorizationConfirm(client, *address, k_ERemoteDeviceAuthorizationDenied);
+-                    state->completed = true;
+-                    IHS_TimerTaskStop(task);
+-                    if (client->callbacks.authorization && client->callbacks.authorization->failed) {
+-                        client->callbacks.authorization->failed(client, &state->host, IHS_AuthorizationDenied,
+-                                                                client->callbackContexts.authorization);
++                    // Keep the request alive so the host can retry with the displayed PIN.
++                    const IHS_ClientAuthorizationCallbacks *cb = client->callbacks.authorization;
++                    if (cb && cb->retry) {
++                        cb->retry(client, &state->host, state->pin, client->callbackContexts.authorization);
++                    } else if (cb && cb->progress) {
++                        cb->progress(client, &state->host, client->callbackContexts.authorization);
+                     }
+                     return;
+                 }
+ 
++            }
++
++            // Stop retransmissions before replacing the secret used by the timer.
++            IHS_TimerTaskStopImmediate(task);
++            if (resp->has_auth_key) {
+                 IHS_ClientUpdateSecretKey(client, newSecret);
+                 IHS_CryptoZeroize(newSecret, sizeof(newSecret));
+                 SendAuthorizationConfirm(client, *address, k_ERemoteDeviceAuthorizationSuccess);
+@@ -163,9 +173,6 @@
+                               "X25519 key exchange succeeded and confirmed!");
+             }
+ 
+-            state->completed = true;
+-            IHS_HostInfo hostCopy = state->host;
+-            IHS_TimerTaskStop(task);
+             if (client->callbacks.authorization && client->callbacks.authorization->success) {
+                 client->callbacks.authorization->success(client, &hostCopy, resp->steamid,
+                                                          client->callbackContexts.authorization);
+@@ -173,14 +180,15 @@
+             return;
+         }
+ 
+-        default:
+-            state->completed = true;
+-            IHS_TimerTaskStop(task);
++        default: {
++            IHS_HostInfo hostCopy = state->host;
++            IHS_TimerTaskStopImmediate(task);
+             if (client->callbacks.authorization && client->callbacks.authorization->failed) {
+-                client->callbacks.authorization->failed(client, &state->host, (IHS_AuthorizationResult) resp->result,
++                client->callbacks.authorization->failed(client, &hostCopy, (IHS_AuthorizationResult) resp->result,
+                                                         client->callbackContexts.authorization);
+             }
+             return;
++        }
+     }
+ }
+ 
+@@ -215,9 +223,6 @@
+ static uint64_t AuthorizationRequestTimer(int runCount, void *data) {
+     (void) runCount;
+     IHS_AuthorizationState *state = data;
+-    if (state->completed) {
+-        return 0;
+-    }
+     IHS_Client *client = state->client;
+     uint8_t pubKey[384];
+     size_t pubKeyLen = sizeof(pubKey);
+diff --git a/src/client/client.c b/src/client/client.c
+--- a/src/client/client.c
++++ b/src/client/client.c
+@@ -15,6 +15,13 @@
+ 
+ static void ClientInitialized(IHS_Base *base, void *context);
+ 
++static void ClientFinalized(IHS_Base *base, void *context) {
++    (void) context;
++    // The receive loop has ended, but the socket is still available to dismiss
++    // a pending PIN dialog when the user backs out of pairing.
++    IHS_ClientAuthorizationCancel((IHS_Client *)base);
++}
++
+ static const unsigned char PACKET_MAGIC[8] = {0xff, 0xff, 0xff, 0xff, 0x21, 0x4c, 0x5f, 0xa0};
+ 
+ static void ClientRecvCallback(IHS_Base *base, const IHS_SocketAddress *address, IHS_Buffer *data);
+@@ -39,6 +46,7 @@
+ 
+ static IHS_BaseRunCallbacks ClientRunCallbacks = {
+         .initialized = ClientInitialized,
++        .finalized = ClientFinalized,
+ };
+ 
+ IHS_Client *IHS_ClientCreate(const IHS_ClientConfig *config) {

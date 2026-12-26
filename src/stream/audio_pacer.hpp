@@ -18,12 +18,14 @@ struct AudioPacerResult {
     uint32_t estimated_queued_ms = 0;
 };
 
-// Keeps the audio playback buffer centered in a safe jitter window without clicks:
+// Keeps the audio playback buffer centered in a safe jitter window without clicks or pitch warble:
 // 1. Holds playback paused until an initial prefill cushion is queued.
-// 2. Smoothly resamples (+/-0.05%..3.5% outside a deadband, bit-exact 1.0 inside)
-//    so PC-vs-Switch clock drift can neither overflow nor starve the DAC.
-// 3. On rare severe blackouts where the hardware queue hits 0 bytes, prepends a
-//    smooth ramp-to-zero + 14ms cushion + 64-sample fade-in instead of raw popping.
+// 2. Smoothly resamples within an imperceptible +/-0.35% (+/-3500 ppm) ceiling outside a wide
+//    deadband (bit-exact 1.0 inside) so PC-vs-Switch clock drift and normal Switch SDL2 audren
+//    chunk drains never cause audible pitch warble or starvation.
+// 3. Distinguishes normal SDL chunk pulls (packets arriving <=50ms apart) and intentional DTX
+//    silence pauses (>=130ms) from true network starvation (51..129ms stall at 0 queued bytes),
+//    so 14ms silence cushions are never injected into continuous music.
 // 4. On extreme burst overflow (>= cap_ms), emits a 64-sample crossfaded bridge
 //    from the last queued sample to the tail of the incoming frame instead of a hard drop.
 class AudioPacer {
@@ -42,6 +44,8 @@ public:
         current_step_ = 1.0;
         phase_ = 0.0;
         has_prev_input_ = false;
+        has_last_feed_ = false;
+        last_feed_ms_ = 0;
         prev_in_sample_[0] = 0;
         prev_in_sample_[1] = 0;
         last_out_sample_[0] = 0;
@@ -64,10 +68,21 @@ public:
     }
 
     AudioPacerResult process_frame(const int16_t* in_pcm, size_t in_frames,
-                                   uint32_t queued_bytes_before, uint32_t cap_ms) {
+                                   uint32_t queued_bytes_before, uint32_t cap_ms,
+                                   uint64_t now_ms = 0) {
         AudioPacerResult res{};
         if (!in_pcm || in_frames == 0 || freq_ <= 0 || (channels_ != 1 && channels_ != 2)) {
             return res;
+        }
+
+        const bool has_wall_clock = (now_ms > 0);
+        const bool had_prior_wall_feed = (has_wall_clock && has_last_feed_);
+        const uint64_t dt_feed_ms = (had_prior_wall_feed && now_ms >= last_feed_ms_)
+                                        ? (now_ms - last_feed_ms_)
+                                        : 0;
+        if (has_wall_clock) {
+            last_feed_ms_ = now_ms;
+            has_last_feed_ = true;
         }
 
         const uint32_t bytes_per_frame = static_cast<uint32_t>(channels_) * static_cast<uint32_t>(sizeof(int16_t));
@@ -75,43 +90,16 @@ public:
         const double queued_ms_before =
             (static_cast<double>(queued_frames_before) * 1000.0) / static_cast<double>(freq_);
 
-        const double prefill_ms = low_latency_ ? 26.0 : 45.0;
-        const double target_ms = low_latency_ ? 32.0 : 55.0;
-        const double deadband_ms = low_latency_ ? 7.0 : 11.0;
+        const double prefill_ms = low_latency_ ? 26.0 : 48.0;
+        const double target_ms = low_latency_ ? 34.0 : 62.0;
+        const double deadband_ms = low_latency_ ? 10.0 : 18.0;
 
         out_buf_.clear();
-        bool apply_fade_in = false;
+        size_t fade_in_limit = 0;
 
-        if (started_ && queued_bytes_before == 0) {
-            res.had_underrun = true;
-            ++underruns_;
-
-            const size_t cushion_frames = std::max<size_t>(32u, static_cast<size_t>((freq_ * 14) / 1000));
-            const size_t decay_frames = std::min<size_t>(cushion_frames, std::max<size_t>(16u, static_cast<size_t>(freq_ / 1000)));
-            for (size_t f = 0; f < decay_frames; ++f) {
-                const float w = 1.0f - static_cast<float>(f + 1) / static_cast<float>(decay_frames);
-                for (int c = 0; c < channels_; ++c) {
-                    out_buf_.push_back(clamp_i16(std::lround(static_cast<float>(last_out_sample_[c]) * w)));
-                }
-            }
-            for (size_t f = decay_frames; f < cushion_frames; ++f) {
-                for (int c = 0; c < channels_; ++c) {
-                    out_buf_.push_back(0);
-                }
-            }
-
-            apply_fade_in = true;
-            ema_queued_ms_ = (static_cast<double>(cushion_frames) * 1000.0) / static_cast<double>(freq_);
-            ema_initialized_ = true;
-            current_step_ = 0.994;
-            phase_ = 0.0;
-            has_prev_input_ = false;
-        } else if (!started_) {
-            current_step_ = 1.0;
-            phase_ = 0.0;
-        } else {
+        auto update_drift_step = [&](double ema_alpha) {
             ema_queued_ms_ = ema_initialized_
-                                 ? (0.88 * ema_queued_ms_ + 0.12 * queued_ms_before)
+                                 ? ((1.0 - ema_alpha) * ema_queued_ms_ + ema_alpha * queued_ms_before)
                                  : queued_ms_before;
             ema_initialized_ = true;
 
@@ -119,22 +107,69 @@ public:
             double target_step = 1.0;
             if (err_ms > deadband_ms) {
                 const double excess = err_ms - deadband_ms;
-                target_step = 1.0 + std::min(0.035, excess * 0.00075);
-                if (cap_ms > 0 && queued_ms_before > static_cast<double>(cap_ms) * 0.82) {
-                    target_step = std::max(target_step, 1.028);
+                target_step = 1.0 + std::min(0.0035, excess * 0.00022);
+                if (cap_ms > 0 && queued_ms_before > static_cast<double>(cap_ms) * 0.85) {
+                    target_step = std::max(target_step, 1.0035);
                 }
             } else if (err_ms < -deadband_ms) {
                 const double deficit = (-err_ms) - deadband_ms;
-                target_step = 1.0 - std::min(0.018, deficit * 0.00065);
+                target_step = 1.0 - std::min(0.0035, deficit * 0.00018);
                 if (queued_ms_before < 12.0) {
-                    target_step = std::min(target_step, 0.986);
+                    target_step = std::min(target_step, 0.9965);
                 }
             }
 
-            current_step_ += std::clamp(target_step - current_step_, -0.0025, 0.0025);
+            current_step_ += std::clamp(target_step - current_step_, -0.0006, 0.0006);
             if (target_step == 1.0 && std::fabs(current_step_ - 1.0) < 1e-5) {
                 current_step_ = 1.0;
             }
+        };
+
+        if (started_ && queued_bytes_before == 0) {
+            if (had_prior_wall_feed && dt_feed_ms >= 130u) {
+                // Intentional DTX / silent interval on host: resume cleanly without injecting 14ms delay
+                ema_queued_ms_ = target_ms;
+                ema_initialized_ = true;
+                current_step_ = 1.0;
+                phase_ = 0.0;
+                has_prev_input_ = false;
+                fade_in_limit = 32u;
+            } else if (had_prior_wall_feed && dt_feed_ms <= 50u) {
+                // Normal Switch SDL2 audren chunk drain: hardware DMA ring still has audio playing.
+                // Never inject a 14ms zero gap into continuous music; rebuild cushion smoothly.
+                update_drift_step(0.06);
+            } else {
+                // Genuine packet stall (or synthetic 0-timestamp unit test): smooth ramp + cushion
+                res.had_underrun = true;
+                ++underruns_;
+
+                const size_t cushion_frames = std::max<size_t>(32u, static_cast<size_t>((freq_ * 14) / 1000));
+                const size_t decay_frames =
+                    std::min<size_t>(cushion_frames, std::max<size_t>(16u, static_cast<size_t>(freq_ / 1000)));
+                for (size_t f = 0; f < decay_frames; ++f) {
+                    const float w = 1.0f - static_cast<float>(f + 1) / static_cast<float>(decay_frames);
+                    for (int c = 0; c < channels_; ++c) {
+                        out_buf_.push_back(clamp_i16(std::lround(static_cast<float>(last_out_sample_[c]) * w)));
+                    }
+                }
+                for (size_t f = decay_frames; f < cushion_frames; ++f) {
+                    for (int c = 0; c < channels_; ++c) {
+                        out_buf_.push_back(0);
+                    }
+                }
+
+                fade_in_limit = 64u;
+                ema_queued_ms_ = (static_cast<double>(cushion_frames) * 1000.0) / static_cast<double>(freq_);
+                ema_initialized_ = true;
+                current_step_ = 0.9975;
+                phase_ = 0.0;
+                has_prev_input_ = false;
+            }
+        } else if (!started_) {
+            current_step_ = 1.0;
+            phase_ = 0.0;
+        } else {
+            update_drift_step(0.12);
         }
 
         const size_t audio_start_idx = out_buf_.size();
@@ -209,9 +244,9 @@ public:
             has_prev_input_ = true;
         }
 
-        if (apply_fade_in && out_buf_.size() > audio_start_idx) {
+        if (fade_in_limit > 0 && out_buf_.size() > audio_start_idx) {
             const size_t avail_frames = (out_buf_.size() - audio_start_idx) / static_cast<size_t>(channels_);
-            const size_t fade_frames = std::min<size_t>(avail_frames, 64u);
+            const size_t fade_frames = std::min<size_t>(avail_frames, fade_in_limit);
             for (size_t f = 0; f < fade_frames; ++f) {
                 const float gain = static_cast<float>(f + 1) / static_cast<float>(fade_frames);
                 const size_t base = audio_start_idx + f * static_cast<size_t>(channels_);
@@ -262,6 +297,8 @@ private:
     double current_step_ = 1.0;
     double phase_ = 0.0;
     bool has_prev_input_ = false;
+    bool has_last_feed_ = false;
+    uint64_t last_feed_ms_ = 0;
     int16_t prev_in_sample_[2]{0, 0};
     int16_t last_out_sample_[2]{0, 0};
     uint64_t underruns_ = 0;

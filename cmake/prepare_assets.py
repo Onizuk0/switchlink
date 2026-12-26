@@ -5,13 +5,20 @@ root = sys.argv[1]
 bdir = sys.argv[2]
 romfs = os.path.join(bdir, "romfs")
 icon_jpg = os.path.join(bdir, "icon_256.jpg")
+script_mtime = os.path.getmtime(os.path.abspath(__file__))
 
-if os.path.exists(icon_jpg) and os.path.exists(os.path.join(romfs, "icons", "desktop.rgba")):
-    sys.exit(0)
+def needs_update(src, dst):
+    if not os.path.exists(dst):
+        return True
+    dst_mtime = os.path.getmtime(dst)
+    return os.path.getmtime(src) > dst_mtime or script_mtime > dst_mtime
 
 def png_to_rgba(src, dst, size):
+    if not needs_update(src, dst):
+        return
     raw = subprocess.check_output([
-        "magick", src, "-background", "none", "-resize", f"{size}x{size}!", "-depth", "8", "rgba:-"
+        "magick", src, "-background", "none", "-filter", "Mitchell",
+        "-resize", f"{size}x{size}!", "-depth", "8", "rgba:-"
     ])
     with open(dst, "wb") as f:
         f.write(struct.pack("<II", size, size))
@@ -26,12 +33,21 @@ for cat, sz in [("buttons", 64), ("icons", 256), ("flags", 256)]:
             name = fn[:-len("_512x512.png")]
             png_to_rgba(os.path.join(src_d, fn), os.path.join(dst_d, f"{name}.rgba"), sz)
 
-shutil.copyfile(os.path.join(root, "assets", "bg_1920x1080.jpg"), os.path.join(romfs, "bg.jpg"))
+bg_src = os.path.join(root, "assets", "bg_1920x1080.jpg")
+bg_dst = os.path.join(romfs, "bg.jpg")
+if needs_update(bg_src, bg_dst):
+    shutil.copyfile(bg_src, bg_dst)
+
 ico_src = os.path.join(root, "assets", "ico_512x512.png")
 png_to_rgba(ico_src, os.path.join(romfs, "icons", "app_logo.rgba"), 256)
-subprocess.check_call([
-    "magick", ico_src, "-background", "#0a101c", "-alpha", "remove", "-alpha", "off",
-    "-resize", "256x256!", "-colorspace", "sRGB", "-type", "TrueColor",
-    "-define", "jpeg:color-space=RGB", "-strip", "-interlace", "none",
-    "-sampling-factor", "2x2", "-quality", "92", icon_jpg
-])
+if needs_update(ico_src, icon_jpg):
+    subprocess.check_call([
+        "magick", ico_src, "-background", "#0a101c", "-alpha", "remove", "-alpha", "off",
+        "-resize", "256x256!", "-colorspace", "sRGB", "-type", "TrueColor",
+        "-define", "jpeg:color-space=RGB", "-strip", "-interlace", "none",
+        "-sampling-factor", "2x2", "-quality", "92", icon_jpg
+    ])
+
+# Keep the transparent badge separate from the opaque application artwork.
+png_to_rgba(os.path.join(root, "assets", "ico_64x64_nobg.png"),
+            os.path.join(romfs, "shortcut_badge.rgba"), 64)

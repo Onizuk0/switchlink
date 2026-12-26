@@ -214,6 +214,8 @@ bool I18n::load_or_create(const std::string& json_path) {
         const auto fps_description = table_.at("desc_fps");
         const auto bitrate_description = table_.at("desc_bitrate");
         const auto ping_label = table_.at("net_rtt_ping");
+        const auto app_shortcut_label = table_.at("app_shortcut_tile");
+        const auto shortcut_edit_ru = table_.at("shortcut_edit")[1];
         size_t loaded_keys = 0;
         const bool parsed = parse_json(ss.str(), loaded_keys);
         bool migrated = false;
@@ -221,6 +223,10 @@ bool I18n::load_or_create(const std::string& json_path) {
         if (users_it != table_.end() && users_it->second[0] == "Computers" &&
             users_it->second[1] == "Пользователи") {
             users_it->second[1] = "Компьютеры";
+            migrated = true;
+        }
+        if (table_.at("shortcut_edit")[1] == "Изменить название на HOME") {
+            table_.at("shortcut_edit")[1] = shortcut_edit_ru;
             migrated = true;
         }
         // Upgrade only the shipped strings, preserving per-language user edits.

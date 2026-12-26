@@ -15,25 +15,18 @@
 namespace switchlink {
 namespace {
 
-struct CurlBuf {
-    uint8_t* data = nullptr;
-    size_t size = 0;
-    size_t limit = 1024 * 1024;
-};
-
-size_t curl_write_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
-    auto* b = static_cast<CurlBuf*>(userdata);
-    const size_t bytes = size * nmemb;
-    if (!bytes || b->size + bytes > b->limit) return 0;
-    auto* next = static_cast<uint8_t*>(std::realloc(b->data, b->size + bytes));
-    if (!next) return 0;
-    b->data = next;
-    std::memcpy(b->data + b->size, ptr, bytes);
-    b->size += bytes;
-    return bytes;
+size_t curl_write_cb(char* ptr, size_t size, size_t count, void* userdata) {
+    auto& out = *static_cast<std::vector<uint8_t>*>(userdata);
+    constexpr size_t limit = 2 * 1024 * 1024;
+    if (!size || count > (limit - out.size()) / size) return 0;
+    out.insert(out.end(), ptr, ptr + size * count);
+    return size * count;
 }
+} // namespace
 
-bool download_https_url(const std::string& url, CurlBuf& out, const std::atomic<bool>& cancelled) {
+bool CoverLoader::download(const std::string& url, std::vector<uint8_t>& out, const std::atomic<bool>& cancelled) {
+    out.clear();
+    if (cancelled.load()) return false;
     CURL* c = curl_easy_init();
     if (!c) return false;
     curl_easy_setopt(c, CURLOPT_URL, url.c_str());
@@ -44,8 +37,13 @@ bool download_https_url(const std::string& url, CurlBuf& out, const std::atomic<
     curl_easy_setopt(c, CURLOPT_MAXREDIRS, 4L);
     curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L);
+#if LIBCURL_VERSION_NUM >= 0x075500
+    curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "https");
+    curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS_STR, "https");
+#else
     curl_easy_setopt(c, CURLOPT_PROTOCOLS, static_cast<long>(CURLPROTO_HTTPS));
     curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS, static_cast<long>(CURLPROTO_HTTPS));
+#endif
     curl_easy_setopt(c, CURLOPT_USERAGENT, "SwitchLink/1.0");
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, curl_write_cb);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &out);
@@ -59,9 +57,10 @@ bool download_https_url(const std::string& url, CurlBuf& out, const std::atomic<
     long http_code = 0;
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &http_code);
     curl_easy_cleanup(c);
-    return rc == CURLE_OK && http_code == 200 && out.size > 256 && out.data[0] == 0xFF && out.data[1] == 0xD8;
+    return rc == CURLE_OK && http_code == 200 && !out.empty();
 }
 
+namespace {
 struct JpegErr { jpeg_error_mgr pub; jmp_buf setjmp_buffer; };
 void jpeg_error_exit(j_common_ptr cinfo) {
     longjmp(reinterpret_cast<JpegErr*>(cinfo->err)->setjmp_buffer, 1);
@@ -82,7 +81,7 @@ bool CoverLoader::ensure_cover_cached(uint64_t game_id, const std::atomic<bool>&
     if (std::filesystem::exists(path, ec) && std::filesystem::file_size(path, ec) > 256) return true;
     std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
 
-    CurlBuf buf{};
+    std::vector<uint8_t> buf;
     const std::string s = std::to_string(app_id);
     const std::string urls[3] = {
         "https://shared.steamstatic.com/store_item_assets/steam/apps/" + s + "/capsule_616x353.jpg",
@@ -92,14 +91,13 @@ bool CoverLoader::ensure_cover_cached(uint64_t game_id, const std::atomic<bool>&
     bool ok = false;
     for (const auto& u : urls) {
         if (cancelled.load()) break;
-        std::free(buf.data); buf = CurlBuf{};
-        if (download_https_url(u, buf, cancelled)) { ok = true; break; }
+        if (download(u, buf, cancelled) && buf.size() > 256 && buf[0] == 0xff && buf[1] == 0xd8) { ok = true; break; }
     }
     if (ok) {
         const std::string tmp_path = path + ".tmp";
         bool wrote = false;
         if (FILE* f = std::fopen(tmp_path.c_str(), "wb")) {
-            wrote = (std::fwrite(buf.data, 1, buf.size, f) == buf.size) && (std::fflush(f) == 0);
+            wrote = (std::fwrite(buf.data(), 1, buf.size(), f) == buf.size()) && (std::fflush(f) == 0);
             std::fclose(f);
         }
         if (wrote) {
@@ -116,7 +114,6 @@ bool CoverLoader::ensure_cover_cached(uint64_t game_id, const std::atomic<bool>&
             ok = false;
         }
     }
-    std::free(buf.data);
     return ok;
 }
 
@@ -128,32 +125,34 @@ bool CoverLoader::load_and_decode_cover(uint64_t game_id, DecodedCoverRGBA& out)
     const long fsz = std::ftell(f);
     std::fseek(f, 0, SEEK_SET);
     if (fsz <= 256 || fsz > 1024 * 1024) { std::fclose(f); return false; }
-    auto* jpg = static_cast<uint8_t*>(std::malloc(static_cast<size_t>(fsz)));
-    if (!jpg || std::fread(jpg, 1, static_cast<size_t>(fsz), f) != static_cast<size_t>(fsz)) {
-        std::fclose(f); std::free(jpg); return false;
-    }
+    std::vector<uint8_t> jpg(static_cast<size_t>(fsz));
+    const bool read = std::fread(jpg.data(), 1, jpg.size(), f) == jpg.size();
     std::fclose(f);
-    if (jpg[0] != 0xFF || jpg[1] != 0xD8) { std::free(jpg); return false; }
+    return read && decode_jpeg(jpg, out);
+}
 
+bool CoverLoader::decode_jpeg(std::span<const uint8_t> jpg, DecodedCoverRGBA& out, bool square, bool original) {
+    if (jpg.size() < 4 || jpg[0] != 0xFF || jpg[1] != 0xD8) return false;
     jpeg_decompress_struct cinfo{};
     JpegErr jerr{};
     cinfo.err = jpeg_std_error(&jerr.pub);
     jerr.pub.error_exit = jpeg_error_exit;
     if (setjmp(jerr.setjmp_buffer)) {
-        jpeg_destroy_decompress(&cinfo); out = {}; std::free(jpg); return false;
+        jpeg_destroy_decompress(&cinfo); out = {}; return false;
     }
     jpeg_create_decompress(&cinfo);
-    jpeg_mem_src(&cinfo, jpg, static_cast<unsigned long>(fsz));
+    jpeg_mem_src(&cinfo, jpg.data(), static_cast<unsigned long>(jpg.size()));
     if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK ||
         cinfo.image_width == 0 || cinfo.image_height == 0 ||
-        cinfo.image_width > 4096 || cinfo.image_height > 4096) {
-        jpeg_destroy_decompress(&cinfo); std::free(jpg); return false;
+        cinfo.image_width > 4096 || cinfo.image_height > 4096 ||
+        (square && (cinfo.image_width != cinfo.image_height || cinfo.image_width > 512 || cinfo.image_width < 32))) {
+        jpeg_destroy_decompress(&cinfo); return false;
     }
     // Keep Steam capsules at native resolution. Bound larger cached JPEGs
     // using libjpeg's uniform scaling so the entire image stays visible.
     cinfo.scale_num = 8;
     cinfo.scale_denom = 8;
-    while (cinfo.scale_num > 1 &&
+    while (!original && !square && cinfo.scale_num > 1 &&
            (cinfo.image_width * cinfo.scale_num > capsule_width * 8 ||
             cinfo.image_height * cinfo.scale_num > capsule_height * 8)) {
         --cinfo.scale_num;
@@ -170,7 +169,6 @@ bool CoverLoader::load_and_decode_cover(uint64_t game_id, DecodedCoverRGBA& out)
     }
     jpeg_finish_decompress(&cinfo);
     jpeg_destroy_decompress(&cinfo);
-    std::free(jpg);
     return true;
 }
 

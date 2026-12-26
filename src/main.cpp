@@ -137,7 +137,7 @@ int main(int argc, char* argv[]) {
     });
 
     if (ui.init()) {
-        if (!config.first_run) {
+        if (!config.first_run && !ui.launch_home_game()) {
             steam_client.start_discovery_only();
         }
         const auto log_flush_interval = std::chrono::seconds(1);

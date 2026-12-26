@@ -1,0 +1,844 @@
+diff --git a/src/base.c b/src/base.c
+index 4b470da..8cf87c1 100644
+--- a/src/base.c
++++ b/src/base.c
+@@ -149,6 +149,8 @@ void IHS_BaseWaitWorker(IHS_Base *base) {
+ 
+ void IHS_BaseDestroy(IHS_Base *base) {
+     assert(base != NULL);
++    IHS_CryptoZeroize(base->secretKey, sizeof(base->secretKey));
++    IHS_CryptoZeroize(base->deviceToken, sizeof(base->deviceToken));
+     IHS_MutexDestroy(base->lock);
+ }
+ 
+diff --git a/src/client/authorization.c b/src/client/authorization.c
+index ce92e09..e2b611b 100644
+--- a/src/client/authorization.c
++++ b/src/client/authorization.c
+@@ -48,6 +48,7 @@ bool IHS_ClientAuthorizationRequest(IHS_Client *client, const IHS_HostInfo *host
+         IHS_CryptoX25519PublicKey(state->privateKey, state->publicKey) != 0 ||
+         IHS_CryptoSHA256((const uint8_t *)state->pin, strlen(state->pin), state->pinHash) != 0) {
+         IHS_ClientLog(client, IHS_LogLevelError, "Authorization", "Failed to initialize X25519 key exchange");
++        IHS_CryptoZeroize(state, sizeof(*state));
+         free(state);
+         return false;
+     }
+@@ -88,7 +89,7 @@ static void SendAuthorizationConfirm(IHS_Client *client, IHS_SocketAddress addre
+ void IHS_ClientAuthorizationCallback(IHS_Client *client, const IHS_SocketAddress *address,
+                                      CMsgRemoteClientBroadcastHeader *header, ProtobufCMessage *message) {
+     IHS_TimerTask *task = client->taskHandles.authorization;
+-    if (!task) return;
++    if (!task || !address || !header) return;
+     if (header->msg_type != k_ERemoteDeviceAuthorizationResponse || !message) {
+         return;
+     }
+@@ -96,6 +97,12 @@ void IHS_ClientAuthorizationCallback(IHS_Client *client, const IHS_SocketAddress
+     if (state->completed) {
+         return;
+     }
++    if (IHS_IPAddressCompare(&address->ip, &state->host.address.ip) != 0) {
++        return;
++    }
++    if (header->has_client_id && state->host.clientId != 0 && header->client_id != state->host.clientId) {
++        return;
++    }
+     CMsgRemoteDeviceAuthorizationResponse *resp = (CMsgRemoteDeviceAuthorizationResponse *) message;
+ 
+     IHS_ClientLog(client, IHS_LogLevelInfo, "Authorization",
+@@ -130,10 +137,13 @@ void IHS_ClientAuthorizationCallback(IHS_Client *client, const IHS_SocketAddress
+                             IHS_ReadUInt64LE(token, &tokenDeviceId);
+                             ok = (tokenDeviceId == client->base.deviceId);
+                         }
++                        IHS_CryptoZeroize(token, sizeof(token));
+                     }
++                    IHS_CryptoZeroize(hostPublicKey, sizeof(hostPublicKey));
+                 }
+ 
+                 if (!ok) {
++                    IHS_CryptoZeroize(newSecret, sizeof(newSecret));
+                     IHS_ClientLog(client, IHS_LogLevelError, "Authorization",
+                                   "X25519 key exchange verification failed");
+                     SendAuthorizationConfirm(client, *address, k_ERemoteDeviceAuthorizationDenied);
+@@ -147,6 +157,7 @@ void IHS_ClientAuthorizationCallback(IHS_Client *client, const IHS_SocketAddress
+                 }
+ 
+                 IHS_ClientUpdateSecretKey(client, newSecret);
++                IHS_CryptoZeroize(newSecret, sizeof(newSecret));
+                 SendAuthorizationConfirm(client, *address, k_ERemoteDeviceAuthorizationSuccess);
+                 IHS_ClientLog(client, IHS_LogLevelInfo, "Authorization",
+                               "X25519 key exchange succeeded and confirmed!");
+@@ -222,8 +233,10 @@ static uint64_t AuthorizationRequestTimer(int runCount, void *data) {
+ 
+     uint8_t encryptedTicket[2048];
+     ProtobufCBinaryData encryptedRequest = {.data = encryptedTicket, .len = sizeof(encryptedTicket)};
+-    if (IHS_CryptoRSAEncrypt(serTicket, serTicketLen, pubKey, pubKeyLen, encryptedRequest.data,
+-                             &encryptedRequest.len) != 0) {
++    int rsaRet = IHS_CryptoRSAEncrypt(serTicket, serTicketLen, pubKey, pubKeyLen, encryptedRequest.data,
++                                      &encryptedRequest.len);
++    IHS_CryptoZeroize(serTicket, sizeof(serTicket));
++    if (rsaRet != 0) {
+         IHS_ClientLog(client, IHS_LogLevelError, "Authorization", "RSA ticket encryption failed");
+         return 0;
+     }
+@@ -270,5 +283,6 @@ static void AuthorizationRequestCleanup(void *data) {
+     IHS_BaseLock(&client->base);
+     client->taskHandles.authorization = NULL;
+     IHS_BaseUnlock(&client->base);
++    IHS_CryptoZeroize(state, sizeof(*state));
+     free(data);
+ }
+diff --git a/src/client/streaming.c b/src/client/streaming.c
+index 5add221..98188b1 100644
+--- a/src/client/streaming.c
++++ b/src/client/streaming.c
+@@ -10,7 +10,8 @@ typedef struct IHS_StreamingState {
+     uint32_t requestId;
+     ERemoteClientBroadcastMsg lastMsgType;
+     uint64_t lastMsgTime;
+-    bool proofUpdated;
++    uint8_t pendingSecretKey[IHS_CRYPTO_SHA256_SIZE];
++    bool hasPendingSecret;
+ } IHS_StreamingState;
+ 
+ static uint64_t StreamingRequestTimer(int runCount, void *context);
+@@ -46,32 +47,38 @@ bool IHS_ClientStreamingRequest(IHS_Client *client, const IHS_HostInfo *host, co
+ 
+ void IHS_ClientStreamingCallback(IHS_Client *client, const IHS_SocketAddress *address,
+                                  CMsgRemoteClientBroadcastHeader *header, ProtobufCMessage *message) {
+-    IHS_UNUSED(address);
+     IHS_TimerTask *timer = client->taskHandles.streaming;
+-    if (!timer || !message) return;
++    if (!timer || !address || !header || !message) return;
+     IHS_StreamingState *state = IHS_TimerTaskGetContext(timer);
++    if (IHS_IPAddressCompare(&address->ip, &state->host.address.ip) != 0) {
++        return;
++    }
++    if (header->has_client_id && state->host.clientId != 0 && header->client_id != state->host.clientId) {
++        return;
++    }
+     state->lastMsgType = header->msg_type;
+     state->lastMsgTime = IHS_TimerNow();
+     switch (header->msg_type) {
+         case k_ERemoteDeviceProofRequest: {
+             CMsgRemoteDeviceProofRequest *request = (CMsgRemoteDeviceProofRequest *) message;
+             if (request->has_request_id && request->request_id != state->requestId) return;
++            if (request->challenge.len > 512) return;
+ 
+-            if (request->update_secret && !state->proofUpdated) {
+-                size_t count = sizeof(client->base.secretKey) + request->challenge.len;
+-                uint8_t *input = malloc(count);
+-                if (!input) return;
+-                memcpy(input, client->base.secretKey, sizeof(client->base.secretKey));
+-                if (request->challenge.len > 0) {
+-                    memcpy(input + sizeof(client->base.secretKey), request->challenge.data, request->challenge.len);
++            const uint8_t *proofKey = client->base.secretKey;
++            if (request->update_secret) {
++                if (!state->hasPendingSecret) {
++                    uint8_t input[32 + 512];
++                    size_t count = sizeof(client->base.secretKey) + request->challenge.len;
++                    memcpy(input, client->base.secretKey, sizeof(client->base.secretKey));
++                    if (request->challenge.len > 0) {
++                        memcpy(input + sizeof(client->base.secretKey), request->challenge.data, request->challenge.len);
++                    }
++                    int hashed = IHS_CryptoSHA256(input, count, state->pendingSecretKey);
++                    IHS_CryptoZeroize(input, sizeof(input));
++                    if (hashed != 0) return;
++                    state->hasPendingSecret = true;
+                 }
+-                uint8_t newSecret[IHS_CRYPTO_SHA256_SIZE];
+-                int hashed = IHS_CryptoSHA256(input, count, newSecret);
+-                free(input);
+-                if (hashed != 0) return;
+-                IHS_ClientUpdateSecretKey(client, newSecret);
+-                state->proofUpdated = true;
+-                IHS_ClientLog(client, IHS_LogLevelInfo, "Client", "Ratcheted secretKey on ProofRequest");
++                proofKey = state->pendingSecretKey;
+             }
+ 
+             CMsgRemoteDeviceProofResponse response = CMSG_REMOTE_DEVICE_PROOF_RESPONSE__INIT;
+@@ -84,7 +91,7 @@ void IHS_ClientStreamingCallback(IHS_Client *client, const IHS_SocketAddress *ad
+             response.response.data = encrypted;
+             response.response.len = sizeof(encrypted);
+             int encryptRet = IHS_CryptoSymmetricEncrypt(request->challenge.data, request->challenge.len,
+-                                                        client->base.secretKey, sizeof(client->base.secretKey),
++                                                        proofKey, IHS_CRYPTO_SHA256_SIZE,
+                                                         response.response.data, &response.response.len);
+             if (encryptRet != 0) {
+                 IHS_ClientLog(client, IHS_LogLevelWarn, "Client",
+@@ -114,22 +121,48 @@ void IHS_ClientStreamingCallback(IHS_Client *client, const IHS_SocketAddress *ad
+                     ProtobufCBinaryData enc = response->encrypted_session_key;
+                     uint8_t key[128];
+                     size_t keyLen = sizeof(key);
+-                    int decryptRet = IHS_CryptoSymmetricDecrypt(enc.data, enc.len, client->base.secretKey,
++                    bool commitPendingSecret = false;
++                    int decryptRet = -1;
++                    if (state->hasPendingSecret) {
++                        decryptRet = IHS_CryptoSymmetricDecrypt(enc.data, enc.len, state->pendingSecretKey,
++                                                                sizeof(state->pendingSecretKey), key, &keyLen);
++                        if (decryptRet == 0 && (keyLen == 16 || keyLen == 32)) {
++                            commitPendingSecret = true;
++                        } else {
++                            keyLen = sizeof(key);
++                        }
++                    }
++                    if (!commitPendingSecret) {
++                        decryptRet = IHS_CryptoSymmetricDecrypt(enc.data, enc.len, client->base.secretKey,
+                                                                 sizeof(client->base.secretKey), key, &keyLen);
++                    }
++                    bool validGrant = (decryptRet == 0 && (keyLen == 16 || keyLen == 32) &&
++                                       response->port > 0 && response->port <= 65535);
++                    if (validGrant && commitPendingSecret) {
++                        IHS_ClientUpdateSecretKey(client, state->pendingSecretKey);
++                        IHS_ClientLog(client, IHS_LogLevelInfo, "Client",
++                                      "Committed verified ratcheted secretKey for host %s", hostCopy.hostname);
++                    }
+                     uint16_t streamPort = (uint16_t) response->port;
+-                    IHS_ClientLog(client, IHS_LogLevelInfo, "Client", "Streaming request succeeded: host %s",
+-                                  hostCopy.hostname);
+                     IHS_TimerTaskStopImmediate(timer);
+-                    if (client->callbacks.streaming && client->callbacks.streaming->success) {
+-                        if (decryptRet != 0) {
+-                            IHS_ClientLog(client, IHS_LogLevelWarn, "Client",
+-                                          "Session key decrypt failed for host %s: %d",
+-                                          hostCopy.hostname, decryptRet);
+-                        } else {
++                    if (!validGrant) {
++                        IHS_CryptoZeroize(key, sizeof(key));
++                        IHS_ClientLog(client, IHS_LogLevelWarn, "Client",
++                                      "Rejected invalid session key/port from host %s (decrypt=%d, len=%zu, port=%u)",
++                                      hostCopy.hostname, decryptRet, keyLen, (unsigned)response->port);
++                        if (client->callbacks.streaming && client->callbacks.streaming->failed) {
++                            client->callbacks.streaming->failed(client, &hostCopy, IHS_StreamingFailed,
++                                                                client->callbackContexts.streaming);
++                        }
++                    } else {
++                        IHS_ClientLog(client, IHS_LogLevelInfo, "Client", "Streaming request succeeded: host %s",
++                                      hostCopy.hostname);
++                        if (client->callbacks.streaming && client->callbacks.streaming->success) {
+                             IHS_SocketAddress streamingAddress = {hostCopy.address.ip, streamPort};
+                             client->callbacks.streaming->success(client, &hostCopy, &streamingAddress, key, keyLen,
+                                                                  client->callbackContexts.streaming);
+                         }
++                        IHS_CryptoZeroize(key, sizeof(key));
+                     }
+                     break;
+                 }
+@@ -254,6 +287,8 @@ static uint64_t StreamingRequestTimer(int runCount, void *context) {
+ 
+     IHS_ClientLog(client, IHS_LogLevelDebug, "Client", "Sending streaming request packet to host %s", host.hostname);
+     IHS_ClientSend(client, host.address, k_ERemoteDeviceStreamingRequest, (ProtobufCMessage *) &message);
++    IHS_CryptoZeroize(encryptedPin, sizeof(encryptedPin));
++    IHS_CryptoZeroize(&request, sizeof(request));
+     return 3000;
+ }
+ 
+@@ -263,5 +298,6 @@ static void StreamingRequestCleanup(void *context) {
+     IHS_BaseLock(&client->base);
+     client->taskHandles.streaming = NULL;
+     IHS_BaseUnlock(&client->base);
++    IHS_CryptoZeroize(state, sizeof(*state));
+     free(context);
+ }
+diff --git a/src/crypto/impl_mbedtls.c b/src/crypto/impl_mbedtls.c
+index afbf5b3..2b9ab99 100644
+--- a/src/crypto/impl_mbedtls.c
++++ b/src/crypto/impl_mbedtls.c
+@@ -47,6 +47,23 @@ static int IHS_RandomBytesCb(void *p_rng, unsigned char *output, size_t output_l
+ #endif
+ }
+ 
++void IHS_CryptoZeroize(void *buf, size_t len) {
++    if (buf != NULL && len > 0) {
++        mbedtls_platform_zeroize(buf, len);
++    }
++}
++
++bool IHS_CryptoConstantTimeEquals(const uint8_t *a, const uint8_t *b, size_t len) {
++    if (a == NULL || b == NULL) {
++        return false;
++    }
++    volatile uint8_t diff = 0;
++    for (size_t i = 0; i < len; ++i) {
++        diff |= (uint8_t)(a[i] ^ b[i]);
++    }
++    return diff == 0;
++}
++
+ int IHS_CryptoRandomBytes(uint8_t *out, size_t len) {
+     return IHS_RandomBytesCb(NULL, out, len);
+ }
+@@ -57,25 +74,31 @@ int IHS_CryptoSymmetricEncrypt(const uint8_t *in, size_t inLen, const uint8_t *k
+     if (IHS_RandomBytesCb(NULL, iv, sizeof(iv)) != 0) {
+         return -1;
+     }
+-    return IHS_CryptoSymmetricEncryptWithIV(in, inLen, iv, 16, key, keyLen, true, out, outLen);
++    int ret = IHS_CryptoSymmetricEncryptWithIV(in, inLen, iv, 16, key, keyLen, true, out, outLen);
++    mbedtls_platform_zeroize(iv, sizeof(iv));
++    return ret;
+ }
+ 
+ int IHS_CryptoSymmetricEncryptWithIV(const uint8_t *in, size_t inLen, const uint8_t *iv, size_t ivLen,
+                                      const uint8_t *key, size_t keyLen, bool withIV, uint8_t *out, size_t *outLen) {
++    if ((inLen > 0 && in == NULL) || iv == NULL || ivLen != IHS_CRYPTO_AES_BLOCK_SIZE ||
++        key == NULL || (keyLen != 16 && keyLen != 24 && keyLen != 32) ||
++        out == NULL || outLen == NULL) {
++        return -1;
++    }
+     size_t offset = 0;
+     int ret;
+     if (withIV) {
+-        uint8_t stackIv[IHS_CRYPTO_AES_BLOCK_SIZE];
+-        uint8_t *ivEnc = ivLen <= sizeof(stackIv) ? stackIv : (uint8_t *) malloc(ivLen);
+-        if (ivEnc == NULL) {
++        if (*outLen < ivLen) {
+             return -1;
+         }
+-        if ((ret = CryptoAES_ECB(iv, key, keyLen, ivEnc, true)) != 0) {
+-            if (ivEnc != stackIv) free(ivEnc);
++        uint8_t stackIv[IHS_CRYPTO_AES_BLOCK_SIZE];
++        if ((ret = CryptoAES_ECB(iv, key, keyLen, stackIv, true)) != 0) {
++            mbedtls_platform_zeroize(stackIv, sizeof(stackIv));
+             return ret;
+         }
+-        memcpy(out + offset, ivEnc, ivLen);
+-        if (ivEnc != stackIv) free(ivEnc);
++        memcpy(out + offset, stackIv, ivLen);
++        mbedtls_platform_zeroize(stackIv, sizeof(stackIv));
+         offset += ivLen;
+     }
+     size_t cipherLen = *outLen - offset;
+@@ -89,17 +112,25 @@ int IHS_CryptoSymmetricEncryptWithIV(const uint8_t *in, size_t inLen, const uint
+ 
+ int IHS_CryptoSymmetricDecrypt(const uint8_t *in, size_t inLen, const uint8_t *key, size_t keyLen, uint8_t *out,
+                                size_t *outLen) {
+-    if (inLen < 2 * IHS_CRYPTO_AES_BLOCK_SIZE) return -1;
++    if (in == NULL || inLen < 2 * IHS_CRYPTO_AES_BLOCK_SIZE) return -1;
+     uint8_t iv[16];
+     int ret = CryptoAES_ECB(in, key, keyLen, iv, false);
+-    if (ret != 0) return ret;
+-    return IHS_CryptoSymmetricDecryptWithIV(&in[16], inLen - 16, iv, 16, key, keyLen, out, outLen);
++    if (ret != 0) {
++        mbedtls_platform_zeroize(iv, sizeof(iv));
++        return ret;
++    }
++    ret = IHS_CryptoSymmetricDecryptWithIV(&in[16], inLen - 16, iv, 16, key, keyLen, out, outLen);
++    mbedtls_platform_zeroize(iv, sizeof(iv));
++    return ret;
+ }
+ 
+ int IHS_CryptoSymmetricDecryptWithIV(const uint8_t *in, size_t inLen, const uint8_t *iv, size_t ivLen,
+                                      const uint8_t *key, size_t keyLen, uint8_t *out, size_t *outLen) {
+-    assert(ivLen == 16);
+-    if (inLen == 0) return -1;
++    if (in == NULL || inLen == 0 || iv == NULL || ivLen != IHS_CRYPTO_AES_BLOCK_SIZE ||
++        key == NULL || (keyLen != 16 && keyLen != 24 && keyLen != 32) ||
++        out == NULL || outLen == NULL) {
++        return -1;
++    }
+     return CryptoAES_CBC_PKCS7Pad(in, inLen, iv, key, keyLen, out, outLen, false);
+ }
+ 
+@@ -144,6 +175,8 @@ static int CryptoAES_CBC_PKCS7Pad(const uint8_t *in, size_t inLen, const uint8_t
+     mbedtls_aes_context aes;
+     mbedtls_aes_init(&aes);
+     uint8_t block[IHS_CRYPTO_AES_BLOCK_SIZE], blockIv[IHS_CRYPTO_AES_BLOCK_SIZE];
++    uint8_t last[IHS_CRYPTO_AES_BLOCK_SIZE];
++    memset(last, 0, sizeof(last));
+     memcpy(blockIv, iv, IHS_CRYPTO_AES_BLOCK_SIZE);
+     if (enc) {
+         size_t blockCount = (inLen / IHS_CRYPTO_AES_BLOCK_SIZE + 1), writeLen = blockCount * IHS_CRYPTO_AES_BLOCK_SIZE;
+@@ -151,9 +184,10 @@ static int CryptoAES_CBC_PKCS7Pad(const uint8_t *in, size_t inLen, const uint8_t
+             ret = -1;
+             goto cleanup;
+         }
+-        mbedtls_aes_setkey_enc(&aes, key, keyLen * 8);
++        ret = mbedtls_aes_setkey_enc(&aes, key, (unsigned int)(keyLen * 8));
++        if (ret != 0) goto cleanup;
+         for (size_t i = 0; i < writeLen; i += IHS_CRYPTO_AES_BLOCK_SIZE) {
+-            size_t inCopyLen = MIN(inLen - i, IHS_CRYPTO_AES_BLOCK_SIZE);
++            size_t inCopyLen = i < inLen ? MIN(inLen - i, IHS_CRYPTO_AES_BLOCK_SIZE) : 0;
+             if (inCopyLen > 0) {
+                 memcpy(block, in + i, inCopyLen);
+             }
+@@ -174,7 +208,7 @@ static int CryptoAES_CBC_PKCS7Pad(const uint8_t *in, size_t inLen, const uint8_t
+             ret = -1;
+             goto cleanup;
+         }
+-        ret = mbedtls_aes_setkey_dec(&aes, key, keyLen * 8);
++        ret = mbedtls_aes_setkey_dec(&aes, key, (unsigned int)(keyLen * 8));
+         if (ret != 0) goto cleanup;
+         size_t prefix = inLen - IHS_CRYPTO_AES_BLOCK_SIZE;
+         for (size_t i = 0; i < prefix; i += IHS_CRYPTO_AES_BLOCK_SIZE) {
+@@ -183,15 +217,12 @@ static int CryptoAES_CBC_PKCS7Pad(const uint8_t *in, size_t inLen, const uint8_t
+                                        IHS_CRYPTO_AES_BLOCK_SIZE, blockIv, block, out + i);
+             if (ret != 0) goto cleanup;
+         }
+-        uint8_t last[IHS_CRYPTO_AES_BLOCK_SIZE];
+         memcpy(block, in + prefix, IHS_CRYPTO_AES_BLOCK_SIZE);
+         ret = mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_DECRYPT,
+                                    IHS_CRYPTO_AES_BLOCK_SIZE, blockIv, block, last);
+         if (ret != 0) goto cleanup;
+         uint8_t padLen = last[IHS_CRYPTO_AES_BLOCK_SIZE - 1];
+-        if (!padLen || padLen > IHS_CRYPTO_AES_BLOCK_SIZE ||
+-            !CheckPKCS7Pad(last + IHS_CRYPTO_AES_BLOCK_SIZE - padLen, padLen) ||
+-            *outLen < inLen - padLen) {
++        if (!CheckPKCS7Pad(last, padLen) || *outLen < inLen - padLen) {
+             ret = -1;
+             goto cleanup;
+         }
+@@ -203,31 +234,42 @@ static int CryptoAES_CBC_PKCS7Pad(const uint8_t *in, size_t inLen, const uint8_t
+         *outLen = plainLen;
+     }
+ cleanup:
++    mbedtls_platform_zeroize(block, sizeof(block));
++    mbedtls_platform_zeroize(blockIv, sizeof(blockIv));
++    mbedtls_platform_zeroize(last, sizeof(last));
+     mbedtls_aes_free(&aes);
+     return ret;
+ }
+ 
+ static int CryptoAES_ECB(const uint8_t *in, const uint8_t *key, size_t keyLen, uint8_t *out, bool enc) {
++    if (in == NULL || key == NULL || (keyLen != 16 && keyLen != 24 && keyLen != 32) || out == NULL) {
++        return -1;
++    }
+     int ret;
+     mbedtls_aes_context aes;
+     mbedtls_aes_init(&aes);
+     if (enc) {
+-        mbedtls_aes_setkey_enc(&aes, key, keyLen * 8);
++        ret = mbedtls_aes_setkey_enc(&aes, key, (unsigned int)(keyLen * 8));
+     } else {
+-        mbedtls_aes_setkey_dec(&aes, key, keyLen * 8);
++        ret = mbedtls_aes_setkey_dec(&aes, key, (unsigned int)(keyLen * 8));
++    }
++    if (ret == 0) {
++        ret = mbedtls_aes_crypt_ecb(&aes, enc ? MBEDTLS_AES_ENCRYPT : MBEDTLS_AES_DECRYPT, in, out);
+     }
+-    ret = mbedtls_aes_crypt_ecb(&aes, enc ? MBEDTLS_AES_ENCRYPT : MBEDTLS_AES_DECRYPT, in, out);
+     mbedtls_aes_free(&aes);
+     return ret;
+ }
+ 
+-static bool CheckPKCS7Pad(const uint8_t *data, uint8_t pad) {
+-    for (int i = 0; i < pad; i++) {
+-        if (data[i] != pad) {
+-            return false;
+-        }
++static bool CheckPKCS7Pad(const uint8_t *blockData, uint8_t pad) {
++    volatile uint8_t bad = (uint8_t)((pad == 0 || pad > IHS_CRYPTO_AES_BLOCK_SIZE) ? 1u : 0u);
++    size_t start = (pad >= 1 && pad <= IHS_CRYPTO_AES_BLOCK_SIZE)
++                       ? (size_t)(IHS_CRYPTO_AES_BLOCK_SIZE - pad)
++                       : 0u;
++    for (size_t i = 0; i < IHS_CRYPTO_AES_BLOCK_SIZE; ++i) {
++        uint8_t mask = (uint8_t)(i >= start ? 0xFFu : 0x00u);
++        bad |= (uint8_t)((blockData[i] ^ pad) & mask);
+     }
+-    return true;
++    return bad == 0;
+ }
+ 
+ uint32_t IHS_CryptoRandomUInt32(void) {
+diff --git a/src/crypto.h b/src/crypto.h
+index 020a63f..b1d3103 100644
+--- a/src/crypto.h
++++ b/src/crypto.h
+@@ -27,3 +27,5 @@ int IHS_CryptoX25519PublicKey(const uint8_t privateKey[IHS_CRYPTO_X25519_KEY_SIZ
+ int IHS_CryptoKeyExchange(const uint8_t privateKey[IHS_CRYPTO_X25519_KEY_SIZE],
+                           const uint8_t peerPublicKey[IHS_CRYPTO_X25519_KEY_SIZE],
+                           uint8_t secret[IHS_CRYPTO_SHA256_SIZE]);
++void IHS_CryptoZeroize(void *buf, size_t len);
++bool IHS_CryptoConstantTimeEquals(const uint8_t *a, const uint8_t *b, size_t len);
+diff --git a/src/session/channels/ch_control.c b/src/session/channels/ch_control.c
+index f8869d0..f44d394 100644
+--- a/src/session/channels/ch_control.c
++++ b/src/session/channels/ch_control.c
+@@ -104,6 +104,7 @@ bool IHS_SessionChannelControlSend(IHS_SessionChannel *channel, EStreamControlMe
+         uint8_t *cipher = IHS_BufferPointerForAppend(&frame.body, cipherSize);
+         if (IHS_SessionFrameEncrypt(channel->session, serialized, serializedLen, cipher, &cipherSize,
+                                     control->sendEncryptSequence++) != 0) {
++            IHS_CryptoZeroize(serialized, messageCapacity);
+             free(serialized);
+             IHS_SessionFrameClear(&frame, true);
+             IHS_MutexUnlock(channel->session->controlSendMutex);
+@@ -111,6 +112,7 @@ bool IHS_SessionChannelControlSend(IHS_SessionChannel *channel, EStreamControlMe
+             IHS_SessionDisconnect(channel->session);
+             return false;
+         }
++        IHS_CryptoZeroize(serialized, messageCapacity);
+         free(serialized);
+         frame.body.size += cipherSize;
+     } else {
+@@ -182,28 +184,59 @@ static void OnControlReceived(IHS_SessionChannel *channel, IHS_SessionPacket *pa
+     IHS_BufferInit(&frame.body, 1024, 1024 * 1024);
+ 
+     for (; IHS_SessionPacketsWindowPoll(window, &frame); IHS_SessionPacketsWindowReleaseFrame(&frame)) {
++        if (frame.body.size < 1) {
++            continue;
++        }
+         EStreamControlMessage type = *IHS_BufferPointer(&frame.body);
+         IHS_BufferOffsetBy(&frame.body, 1);
++        IHS_SessionConnectionState connState = channel->session->state.connectionState;
++        if (connState >= IHS_SessionConnectionStateNegotiating) {
++            if (!IsMessageEncrypted(type)) {
++                IHS_SessionLog(channel->session, IHS_LogLevelWarn, "Control",
++                               "Rejected unencrypted post-auth control message: %s", ControlMessageTypeName(type));
++                continue;
++            }
++        } else {
++            bool allowedPreAuth = (connState == IHS_SessionConnectionStateHandshaking &&
++                                   type == k_EStreamControlServerHandshake) ||
++                                  (connState == IHS_SessionConnectionStateAuthenticating &&
++                                   type == k_EStreamControlAuthenticationResponse);
++            if (!allowedPreAuth || IsMessageEncrypted(type)) {
++                IHS_SessionLog(channel->session, IHS_LogLevelWarn, "Control",
++                               "Rejected unexpected pre-auth control message: %s (state=%d)",
++                               ControlMessageTypeName(type), (int)connState);
++                continue;
++            }
++        }
+         if (IsMessageEncrypted(type)) {
+             IHS_Buffer plain;
+             IHS_BufferInit(&plain, 1024, 1024 * 1024);
+-            uint64_t expectSequence = control->recvEncryptSequence++, actualSequence;
++            uint64_t expectSequence = control->recvEncryptSequence, actualSequence = 0;
+             switch (IHS_SessionFrameDecrypt(channel->session, &frame.body, &plain, expectSequence, &actualSequence)) {
+                 case IHS_SessionPacketResultOK: {
++                    control->recvEncryptSequence = expectSequence + 1;
+                     IHS_SessionChannelControlOnMessageReceived(channel, type, &plain, &frame.header);
+                     break;
+                 }
+                 case IHS_SessionFrameDecryptHashMismatch:
+                 case IHS_SessionFrameDecryptOldSequence: {
+-                    // Ignore this packet
++                    // Ignore replayed or corrupted packet without advancing sequence counter
+                     break;
+                 }
+                 case IHS_SessionFrameDecryptSequenceMismatch: {
+-                    IHS_SessionLog(channel->session, IHS_LogLevelWarn, "Control",
+-                                   "Mismatched message sequence %llu (expect %llu). id=%d, retransmit=%d, type=%s",
+-                                   actualSequence, expectSequence, frame.header.packetId, frame.header.retransmitCount,
+-                                   ControlMessageTypeName(type));
+-                    control->recvEncryptSequence = actualSequence + 1;
++                    if (actualSequence > expectSequence && (actualSequence - expectSequence) <= 32) {
++                        IHS_SessionLog(channel->session, IHS_LogLevelWarn, "Control",
++                                       "Advancing control sequence %llu -> %llu (id=%d, type=%s)",
++                                       (unsigned long long)expectSequence, (unsigned long long)actualSequence,
++                                       frame.header.packetId, ControlMessageTypeName(type));
++                        control->recvEncryptSequence = actualSequence + 1;
++                        IHS_SessionChannelControlOnMessageReceived(channel, type, &plain, &frame.header);
++                    } else {
++                        IHS_SessionLog(channel->session, IHS_LogLevelWarn, "Control",
++                                       "Rejected out-of-window control sequence %llu (expect %llu, type=%s)",
++                                       (unsigned long long)actualSequence, (unsigned long long)expectSequence,
++                                       ControlMessageTypeName(type));
++                    }
+                     break;
+                 }
+                 case IHS_SessionFrameDecryptFailed: {
+@@ -213,6 +246,9 @@ static void OnControlReceived(IHS_SessionChannel *channel, IHS_SessionPacket *pa
+                     break;
+                 }
+             }
++            if (plain.data != NULL && plain.capacity > 0) {
++                IHS_CryptoZeroize(plain.data, plain.capacity);
++            }
+             IHS_BufferClear(&plain, true);
+         } else {
+             IHS_SessionChannelControlOnMessageReceived(channel, type, &frame.body, &frame.header);
+diff --git a/src/session/channels/ch_control_negotiation.c b/src/session/channels/ch_control_negotiation.c
+index ce463d3..28f1a67 100644
+--- a/src/session/channels/ch_control_negotiation.c
++++ b/src/session/channels/ch_control_negotiation.c
+@@ -104,11 +104,13 @@ static void OnNegotiationInit(IHS_SessionChannel *channel, const CNegotiationIni
+     session->state.enableFec = ihsConf.enableFec;
+     session->state.lowLatencyVideo = ihsConf.lowLatencyVideo;
+     __atomic_store_n(&session->state.lowLatencyAudio, ihsConf.lowLatencyAudio, __ATOMIC_RELAXED);
+-    const int32_t bitrate = (ihsConf.maxBitrateKbps == -1 || ihsConf.maxBitrateKbps == 0) ? ihsConf.maxBitrateKbps : (ihsConf.maxBitrateKbps > 0 ? ihsConf.maxBitrateKbps : 15000);
++    int32_t bitrate = (ihsConf.maxBitrateKbps == -1 || ihsConf.maxBitrateKbps == 0) ? ihsConf.maxBitrateKbps : (ihsConf.maxBitrateKbps > 0 ? ihsConf.maxBitrateKbps : 15000);
+     uint32_t capsBitrate = (bitrate > 0) ? (uint32_t)bitrate : 35000u;
+-    if (bitrate == k_EStreamBitrateAutodetect && ihsConf.autoBitrateLimitKbps > 0 &&
+-        ihsConf.autoBitrateLimitKbps < capsBitrate) {
+-        capsBitrate = ihsConf.autoBitrateLimitKbps;
++    if (bitrate == k_EStreamBitrateAutodetect && ihsConf.autoBitrateLimitKbps > 0) {
++        if (ihsConf.autoBitrateLimitKbps < capsBitrate) {
++            capsBitrate = ihsConf.autoBitrateLimitKbps;
++        }
++        bitrate = (int32_t)capsBitrate;
+     }
+     const uint32_t fps = (ihsConf.maxFps == 30 || ihsConf.maxFps == 60 || ihsConf.maxFps == 90 || ihsConf.maxFps == 120) ? (uint32_t)ihsConf.maxFps : 60;
+     const EStreamQualityPreference quality = (ihsConf.quality >= 1 && ihsConf.quality <= 3)
+diff --git a/src/session/channels/ch_discovery.c b/src/session/channels/ch_discovery.c
+index 701afad..85b7a5d 100644
+--- a/src/session/channels/ch_discovery.c
++++ b/src/session/channels/ch_discovery.c
+@@ -174,7 +174,8 @@ static void OnPingRequest(IHS_SessionChannel *channel, const IHS_SessionPacket *
+     IHS_BufferAppendUInt32LE(&outPacket.body, msgSize);
+     IHS_BufferAppendMessage(&outPacket.body, (const ProtobufCMessage *) &response);
+ 
+-    IHS_SessionPacketPadTo(&outPacket, request->packet_size_requested);
++    size_t cappedPad = request->packet_size_requested > 1472u ? 1472u : (size_t) request->packet_size_requested;
++    IHS_SessionPacketPadTo(&outPacket, cappedPad);
+     IHS_SessionQueuePacket(channel->session, &outPacket, false);
+     IHS_SessionPacketClear(&outPacket, true);
+ }
+diff --git a/src/session/channels/video/ch_data_video.c b/src/session/channels/video/ch_data_video.c
+index 1687bbb..fa7ab73 100644
+--- a/src/session/channels/video/ch_data_video.c
++++ b/src/session/channels/video/ch_data_video.c
+@@ -209,6 +209,9 @@ static void DataReceived(IHS_SessionChannel *channel, const IHS_SessionDataFrame
+     IHS_SessionChannelVideo *videoCh = (IHS_SessionChannelVideo *) channel;
+     IHS_VideoFrameHeader vhead;
+     IHS_BufferOffsetBy(body, (int) VideoFrameHeaderParse(&vhead, IHS_BufferPointer(body)));
++    if (vhead.subFrameEnd != 0 && vhead.subFrameEnd < vhead.subFrameStart) {
++        return;
++    }
+ 
+     IHS_MutexLock(videoCh->stateMutex);
+ 
+@@ -253,6 +256,16 @@ static void DataReceived(IHS_SessionChannel *channel, const IHS_SessionDataFrame
+     }
+     if (vhead.flags & VideoFrameFlagEncrypted) {
+         const IHS_SessionInfo *config = &channel->session->info;
++        if (body->size < IHS_CRYPTO_AES_BLOCK_SIZE ||
++            (body->size % IHS_CRYPTO_AES_BLOCK_SIZE) != 0 ||
++            (config->sessionKeyLen != 16 && config->sessionKeyLen != 32)) {
++            IHS_SessionLog(channel->session, IHS_LogLevelWarn, "Video",
++                           "Rejected malformed encrypted video frame (size=%zu, keyLen=%zu)",
++                           body->size, config->sessionKeyLen);
++            IHS_SessionChannelDataLost(channel);
++            videoCh->states.waitingKeyFrame = IHS_TimerNow();
++            goto unlock;
++        }
+         IHS_Buffer plain;
+         IHS_BufferInit(&plain, 0, 0);
+         IHS_BufferEnsureMaxSizeExact(&plain, body->size);
+@@ -264,6 +277,9 @@ static void DataReceived(IHS_SessionChannel *channel, const IHS_SessionDataFrame
+         if (decryptRet != 0) {
+             IHS_SessionLog(channel->session, IHS_LogLevelWarn, "Video",
+                            "Failed to decrypt video frame: %d, request keyframe", decryptRet);
++            if (plain.data != NULL && plain.capacity > 0) {
++                IHS_CryptoZeroize(plain.data, plain.capacity);
++            }
+             IHS_BufferClear(&plain, true);
+             IHS_SessionChannelDataLost(channel);
+             videoCh->states.waitingKeyFrame = IHS_TimerNow();
+@@ -271,6 +287,9 @@ static void DataReceived(IHS_SessionChannel *channel, const IHS_SessionDataFrame
+         }
+         plain.size = outLen;
+         AddPartialFrame(videoCh, header->id, header->timestamp, &vhead, &plain);
++        if (plain.data != NULL && plain.capacity > 0) {
++            IHS_CryptoZeroize(plain.data, plain.capacity);
++        }
+         IHS_BufferClear(&plain, true);
+     } else {
+         AddPartialFrame(videoCh, header->id, header->timestamp, &vhead, body);
+diff --git a/src/session/frame_crypto.c b/src/session/frame_crypto.c
+index 4c63686..b8abf68 100644
+--- a/src/session/frame_crypto.c
++++ b/src/session/frame_crypto.c
+@@ -34,8 +34,16 @@
+ 
+ int IHS_SessionFrameEncrypt(IHS_Session *session, const uint8_t *in, size_t inLen, uint8_t *out, size_t *outLen,
+                             uint64_t sequence) {
+-    int ret;
++    if (session == NULL || out == NULL || outLen == NULL || (inLen > 0 && in == NULL)) {
++        return -1;
++    }
++    const uint8_t *key = session->info.sessionKey;
++    const size_t keyLen = session->info.sessionKeyLen;
++    if (keyLen != 16 && keyLen != 32) {
++        return -1;
++    }
+ 
++    int ret = -1;
+     uint8_t stackBuf[512];
+     size_t plainLen = sizeof(uint64_t) + inLen;
+     uint8_t *plain = plainLen <= sizeof(stackBuf) ? stackBuf : (uint8_t *) malloc(plainLen);
+@@ -43,14 +51,16 @@ int IHS_SessionFrameEncrypt(IHS_Session *session, const uint8_t *in, size_t inLe
+         return -1;
+     }
+     IHS_WriteUInt64LE(plain, sequence);
+-    memcpy(&plain[sizeof(uint64_t)], in, inLen);
++    if (inLen > 0) {
++        memcpy(&plain[sizeof(uint64_t)], in, inLen);
++    }
+ 
+     const mbedtls_md_info_t *md = mbedtls_md_info_from_type(MBEDTLS_MD_MD5);
+-    uint8_t *iv = out;
+     unsigned char ivLen = mbedtls_md_get_size(md);
+-
+-    const uint8_t *key = session->info.sessionKey;
+-    const size_t keyLen = session->info.sessionKeyLen;
++    if (*outLen <= ivLen) {
++        goto exit;
++    }
++    uint8_t *iv = out;
+ 
+     if ((ret = mbedtls_md_hmac(md, key, keyLen, plain, plainLen, iv)) != 0) {
+         goto exit;
+@@ -62,7 +72,8 @@ int IHS_SessionFrameEncrypt(IHS_Session *session, const uint8_t *in, size_t inLe
+         goto exit;
+     }
+     *outLen = ivLen + encLen;
+-    exit:
++exit:
++    IHS_CryptoZeroize(plain, plainLen);
+     if (plain != stackBuf) {
+         free(plain);
+     }
+@@ -71,8 +82,15 @@ int IHS_SessionFrameEncrypt(IHS_Session *session, const uint8_t *in, size_t inLe
+ 
+ IHS_SessionFrameDecryptResult IHS_SessionFrameDecrypt(IHS_Session *session, const IHS_Buffer *in, IHS_Buffer *out,
+                                                       uint64_t expectSequence, uint64_t *actualSequence) {
++    if (session == NULL || in == NULL || out == NULL || in->size < 2 * IHS_CRYPTO_AES_BLOCK_SIZE ||
++        ((in->size - IHS_CRYPTO_AES_BLOCK_SIZE) % IHS_CRYPTO_AES_BLOCK_SIZE) != 0) {
++        return IHS_SessionFrameDecryptFailed;
++    }
+     const uint8_t *key = session->info.sessionKey;
+     const size_t keyLen = session->info.sessionKeyLen;
++    if (keyLen != 16 && keyLen != 32) {
++        return IHS_SessionFrameDecryptFailed;
++    }
+     IHS_SessionFrameDecryptResult result = IHS_SessionFrameDecryptFailed;
+     IHS_BufferEnsureMaxSizeExact(out, in->size);
+     size_t outLen = IHS_BufferMaxSize(out);
+@@ -81,17 +99,27 @@ IHS_SessionFrameDecryptResult IHS_SessionFrameDecrypt(IHS_Session *session, cons
+                                          IHS_BufferPointerAt(out, 0), &outLen) != 0) {
+         goto exit;
+     }
++    if (outLen < sizeof(uint64_t)) {
++        IHS_CryptoZeroize(IHS_BufferPointerAt(out, 0), outLen);
++        goto exit;
++    }
+     out->size = outLen;
+ 
+     const mbedtls_md_info_t *md = mbedtls_md_info_from_type(MBEDTLS_MD_MD5);
+     uint8_t hash[16];
+     int hmacRet;
+     if ((hmacRet = mbedtls_md_hmac(md, key, keyLen, IHS_BufferPointerAt(out, 0), out->size, hash)) != 0) {
++        IHS_CryptoZeroize(IHS_BufferPointerAt(out, 0), out->size);
++        out->size = 0;
+         result = IHS_SessionFrameDecryptFailed;
+         IHS_SessionLog(session, IHS_LogLevelWarn, "Crypto", "HMAC failed: %x\n", -hmacRet);
+         goto exit;
+     }
+-    if (memcmp(hash, IHS_BufferPointerAt(in, 0), 16) != 0) {
++    bool macValid = IHS_CryptoConstantTimeEquals(hash, IHS_BufferPointerAt(in, 0), sizeof(hash));
++    IHS_CryptoZeroize(hash, sizeof(hash));
++    if (!macValid) {
++        IHS_CryptoZeroize(IHS_BufferPointerAt(out, 0), out->size);
++        out->size = 0;
+         result = IHS_SessionFrameDecryptHashMismatch;
+         IHS_SessionLog(session, IHS_LogLevelWarn, "Crypto", "HMAC mismatch\n");
+         goto exit;
+@@ -110,22 +138,28 @@ IHS_SessionFrameDecryptResult IHS_SessionFrameDecrypt(IHS_Session *session, cons
+         goto exit;
+     }
+     result = IHS_SessionFrameDecryptOK;
+-    exit:
++exit:
+     return result;
+ }
+ 
+ int IHS_SessionFrameHMACSHA256(IHS_Session *session, const uint8_t *in, size_t inLen, uint8_t *out, size_t *outLen) {
++    if (session == NULL || out == NULL || outLen == NULL || (inLen > 0 && in == NULL)) {
++        return MBEDTLS_ERR_MD_BAD_INPUT_DATA;
++    }
++    const uint8_t *key = session->info.sessionKey;
++    const size_t keyLen = session->info.sessionKeyLen;
++    if (keyLen != 16 && keyLen != 32) {
++        return MBEDTLS_ERR_MD_BAD_INPUT_DATA;
++    }
+     const mbedtls_md_info_t *md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+     unsigned char mdSize = mbedtls_md_get_size(md);
+     if (*outLen < mdSize) {
+         return MBEDTLS_ERR_MD_BAD_INPUT_DATA;
+     }
+-    const uint8_t *key = session->info.sessionKey;
+-    const size_t keyLen = session->info.sessionKeyLen;
+     int ret;
+     if ((ret = mbedtls_md_hmac(md, key, keyLen, in, inLen, out)) != 0) {
+         return ret;
+     }
+     *outLen = mdSize;
+     return ret;
+-}
+\ No newline at end of file
++}
+diff --git a/src/session/packet.c b/src/session/packet.c
+index f2fd260..88b88ad 100644
+--- a/src/session/packet.c
++++ b/src/session/packet.c
+@@ -101,6 +101,9 @@ IHS_SessionPacketReturn IHS_SessionPacketParse(IHS_SessionPacket *packet, IHS_Bu
+ }
+ 
+ void IHS_SessionPacketPadTo(IHS_SessionPacket *packet, size_t padTo) {
++    if (padTo > 1472u) {
++        padTo = 1472u;
++    }
+     size_t curSize = IHS_PACKET_HEADER_SIZE + packet->body.size;
+     if (padTo <= curSize) return;
+     IHS_BufferFillMem(&packet->body, packet->body.size, 0xFE, padTo - curSize);
+diff --git a/src/session/session.c b/src/session/session.c
+index a98d48d..f35def5 100644
+--- a/src/session/session.c
++++ b/src/session/session.c
+@@ -166,6 +166,7 @@ void IHS_SessionDestroy(IHS_Session *session) {
+     IHS_MutexDestroy(session->hidReportMutex);
+     IHS_QueueDestroy(session->sendQueue, QueuedPacketDestroy, NULL);
+     IHS_SessionLog(session, IHS_LogLevelInfo, "Session", "Destroying session, bye!");
++    IHS_CryptoZeroize(session->info.sessionKey, sizeof(session->info.sessionKey));
+     IHS_BaseDestroy(&session->base);
+     free(session);
+ }
+@@ -268,8 +269,13 @@ uint32_t IHS_SessionAudioTakeMissingFrames(IHS_Session *session) {
+ }
+ 
+ static void SessionRecvCallback(IHS_Base *base, const IHS_SocketAddress *address, IHS_Buffer *data) {
+-    (void) address;
+     IHS_Session *session = (IHS_Session *) base;
++    // Drop off-host UDP datagrams before parsing so LAN peers cannot inject media or tear down sessions.
++    if (address == NULL ||
++        IHS_IPAddressCompare(&address->ip, &session->info.address.ip) != 0 ||
++        address->port != session->info.address.port) {
++        return;
++    }
+     IHS_SessionPacket packet;
+     IHS_SessionPacketReturn ret = IHS_SessionPacketParse(&packet, data);
+     if (ret != IHS_SessionPacketResultOK) {
+@@ -283,6 +289,22 @@ static void SessionRecvCallback(IHS_Base *base, const IHS_SocketAddress *address
+         }
+         return;
+     }
++    if (packet.header.type != IHS_SessionPacketTypeUnconnected) {
++        if (packet.header.dstConnectionId != session->state.connectionId) {
++            IHS_SessionPacketClear(&packet, true);
++            return;
++        }
++        if (session->state.connectionState == IHS_SessionConnectionStateConnecting) {
++            if (packet.header.type != IHS_SessionPacketTypeConnectACK ||
++                packet.header.channelId != IHS_SessionChannelIdDiscovery) {
++                IHS_SessionPacketClear(&packet, true);
++                return;
++            }
++        } else if (packet.header.srcConnectionId != session->state.hostConnectionId) {
++            IHS_SessionPacketClear(&packet, true);
++            return;
++        }
++    }
+     if (session->networkTestMode && packet.header.channelId >= IHS_SessionChannelIdStats &&
+         session->networkTestAckCounter < 3) {
+         ++session->networkTestAckCounter;
+@@ -408,7 +430,11 @@ static void SessionInitialized(IHS_Base *base, void *context) {
+     }
+ 
+     IHS_BaseLock(&session->base);
+-    session->state.connectionId = IHS_CryptoRandomUInt32();
++    uint8_t connId = 0;
++    do {
++        connId = (uint8_t)IHS_CryptoRandomUInt32();
++    } while (connId == 0);
++    session->state.connectionId = connId;
+     session->state.connectionState = IHS_SessionConnectionStateConnecting;
+     IHS_BaseUnlock(&session->base);
+ 
