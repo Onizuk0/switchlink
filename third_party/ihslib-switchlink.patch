@@ -3867,7 +3867,7 @@ index 54641f0..1d3ddba 100644
 \ No newline at end of file
 +}
 diff --git a/src/hid/sdl/src/sdl_hid_write.c b/src/hid/sdl/src/sdl_hid_write.c
-index aebc34f..151d250 100644
+index aebc34f..f916cce 100644
 --- a/src/hid/sdl/src/sdl_hid_write.c
 +++ b/src/hid/sdl/src/sdl_hid_write.c
 @@ -1,30 +1,9 @@
@@ -3922,7 +3922,7 @@ index aebc34f..151d250 100644
  typedef struct __attribute__((__packed__)) {
      WriteCommandType type: 8;
      uint8_t r: 8;
-@@ -52,137 +30,655 @@ typedef struct __attribute__((__packed__)) {
+@@ -52,137 +30,652 @@ typedef struct __attribute__((__packed__)) {
      uint8_t b: 8;
  } LEDCommand;
  
@@ -3964,6 +3964,7 @@ index aebc34f..151d250 100644
 +    uint32_t holdMs;
 +    uint64_t createdNs;
 +    bool isStop;
++    enum { BODY, TRIGGER, RESET_ALL } channel;
 +} SwitchRumbleFrame;
 +
 +static struct {
@@ -3988,8 +3989,6 @@ index aebc34f..151d250 100644
 +    unsigned count;
 +
 +    HidVibrationValue currentValues[2];
-+    bool active;
-+    uint64_t expireNs;
 +} g_rumble = {
 +    .lock = PTHREAD_MUTEX_INITIALIZER,
 +};
@@ -4010,11 +4009,12 @@ index aebc34f..151d250 100644
 +        v[i] = values[src];
 +    }
 +    if (g_rumble.hidSrvOpen) {
-+        return serviceDispatchIn(&g_rumble.hidSrv, 206, g_rumble.appletResourceUserId,
++        Result rc = serviceDispatchIn(&g_rumble.hidSrv, 206, g_rumble.appletResourceUserId,
 +            .buffer_attrs = {SfBufferAttr_HipcPointer | SfBufferAttr_In,
 +                             SfBufferAttr_HipcPointer | SfBufferAttr_In},
 +            .buffers = {{handles, (size_t)count * sizeof(handles[0])},
 +                        {v, (size_t)count * sizeof(v[0])}});
++        if (R_SUCCEEDED(rc)) return rc;
 +    }
 +    return hidSendVibrationValues(handles, v, count);
 +}
@@ -4033,60 +4033,54 @@ index aebc34f..151d250 100644
 +    g_rumble.running = true;
 +    pthread_cond_broadcast(&g_rumble.wake);
 +
-+    uint64_t nextStepNs = 0;
++    uint64_t nextStepNs = 0, expiry[2] = {0};
++    HidVibrationValue layers[2][2] = {0};
++    const HidVibrationValue silent = {0, 160, 0, 320};
 +    while (!g_rumble.stopping) {
 +        uint64_t now = RumbleNowNs();
-+        if (g_rumble.count > 0 && (nextStepNs == 0 || now >= nextStepNs)) {
++        bool changed = false;
++        for (int i = 0; i < 2; ++i) {
++            if (expiry[i] && now >= expiry[i]) {
++                expiry[i] = 0;
++                changed = true;
++            }
++        }
++        if (g_rumble.count && now >= nextStepNs) {
 +            SwitchRumbleFrame frame = g_rumble.ring[g_rumble.head];
 +            g_rumble.head = (g_rumble.head + 1u) % RUMBLE_RING_CAP;
 +            g_rumble.count--;
-+            if (!frame.isStop && frame.createdNs > 0 && now > frame.createdNs && (now - frame.createdNs) > 250000000ULL) continue;
-+
++            if (frame.channel == RESET_ALL) {
++                expiry[0] = expiry[1] = 0;
++            } else if (frame.isStop || now <= frame.createdNs + 250000000ULL) {
++                unsigned i = frame.channel;
++                layers[i][0] = frame.values[0];
++                layers[i][1] = frame.values[1];
++                expiry[i] = frame.isStop ? 0 : now + (uint64_t)frame.holdMs * 1000000ULL;
++                nextStepNs = now + RUMBLE_STEP_NS;
++            }
++            changed = true;
++        }
++        if (changed) {
++            HidVibrationValue mixed[2];
++            for (int j = 0; j < 2; ++j) {
++                mixed[j] = expiry[BODY] ? layers[BODY][j] : silent;
++                if (expiry[TRIGGER] && layers[TRIGGER][j].amp_high > mixed[j].amp_high) {
++                    mixed[j].amp_high = layers[TRIGGER][j].amp_high;
++                    mixed[j].freq_high = 320.0f;
++                }
++                g_rumble.currentValues[j] = mixed[j];
++            }
 +            HidVibrationDeviceHandle handles[2] = {g_rumble.handles[0], g_rumble.handles[1]};
 +            int hCount = g_rumble.devReady ? g_rumble.handleCount : 0;
 +            u32 style = g_rumble.style;
-+
-+            bool anyNz = !frame.isStop &&
-+                (frame.values[0].amp_low > 0.0f || frame.values[0].amp_high > 0.0f ||
-+                 frame.values[1].amp_low > 0.0f || frame.values[1].amp_high > 0.0f);
-+            g_rumble.currentValues[0] = frame.values[0];
-+            g_rumble.currentValues[1] = frame.values[1];
-+            g_rumble.active = anyNz;
-+            g_rumble.expireNs = anyNz ? (now + (uint64_t)frame.holdMs * 1000000ULL) : 0;
-+            nextStepNs = (g_rumble.count > 0) ? (now + RUMBLE_STEP_NS) : 0;
-+
 +            pthread_mutex_unlock(&g_rumble.lock);
-+            if (hCount > 0) {
-+                RumbleSendValuesIo(handles, frame.values, hCount, style);
-+            }
++            if (hCount > 0) RumbleSendValuesIo(handles, mixed, hCount, style);
 +            pthread_mutex_lock(&g_rumble.lock);
 +            continue;
 +        }
-+
-+        if (g_rumble.count == 0 && g_rumble.active && g_rumble.expireNs > 0 && now >= g_rumble.expireNs) {
-+            g_rumble.active = false;
-+            g_rumble.expireNs = 0;
-+            HidVibrationDeviceHandle handles[2] = {g_rumble.handles[0], g_rumble.handles[1]};
-+            int hCount = g_rumble.devReady ? g_rumble.handleCount : 0;
-+            u32 style = g_rumble.style;
-+            HidVibrationValue zero[2] = {
-+                {0.0f, 160.0f, 0.0f, 320.0f},
-+                {0.0f, 160.0f, 0.0f, 320.0f},
-+            };
-+            pthread_mutex_unlock(&g_rumble.lock);
-+            if (hCount > 0) {
-+                RumbleSendValuesIo(handles, zero, hCount, style);
-+            }
-+            pthread_mutex_lock(&g_rumble.lock);
-+            continue;
-+        }
-+
-+        uint64_t wakeNs = 0;
-+        if (g_rumble.count > 0 && nextStepNs > 0) {
-+            wakeNs = nextStepNs;
-+        } else if (g_rumble.active && g_rumble.expireNs > 0) {
-+            wakeNs = g_rumble.expireNs;
-+        }
++        uint64_t wakeNs = g_rumble.count ? nextStepNs : 0;
++        for (int i = 0; i < 2; ++i)
++            if (expiry[i] && (!wakeNs || expiry[i] < wakeNs)) wakeNs = expiry[i];
 +
 +        if (wakeNs > 0) {
 +            struct timespec ts = {
@@ -4159,7 +4153,6 @@ index aebc34f..151d250 100644
 +    g_rumble.devReady = false;
 +    g_rumble.count = 0;
 +    g_rumble.head = 0;
-+    g_rumble.active = false;
 +    pthread_mutex_unlock(&g_rumble.lock);
 +}
 +
@@ -4196,37 +4189,32 @@ index aebc34f..151d250 100644
 +    unsigned a = OrdinaryIndex(low), b = OrdinaryIndex(high);
 +    return 0x403d0074u | b << 9 | (a & 1u) << 23 | (a >> 1) << 24;
 +}
- 
--static void HandleRumbleTriggers(IHS_HIDDeviceSDL *sdl, const RumbleCommand *rumble);
++
 +static int ClampInt(int x, int low, int high) {
 +    return x < low ? low : x > high ? high : x;
 +}
- 
--static void HandleSetLED(IHS_HIDDeviceSDL *sdl, const LEDCommand *led);
++
 +static void HdReset(IHS_HIDRumbleState *s) {
 +    s->amplitude[0] = -256;
 +    s->amplitude[1] = -256;
 +    s->frequency[0] = 0;
 +    s->frequency[1] = 0;
 +}
- 
--static void HandleSetSensorEnabled(IHS_HIDDeviceSDL *sdl, const ByteCommand *byte);
++
 +static HidVibrationValue HdCurrentValue(const IHS_HIDRumbleState *s) {
 +    HidVibrationValue out;
 +    out.amp_low   = s->amplitude[0] < -254 ? 0.0f : exp2f((float)s->amplitude[0] / 32.0f);
 +    out.freq_low  = 160.0f * exp2f((float)s->frequency[0] / 32.0f);
-+    out.amp_high  = s->amplitude[1] < -254 ? 0.0f : exp2f((float)s->frequency[1] / 32.0f);
++    out.amp_high  = s->amplitude[1] < -254 ? 0.0f : exp2f((float)s->amplitude[1] / 32.0f);
 +    out.freq_high = 320.0f * exp2f((float)s->frequency[1] / 32.0f);
 +    return out;
 +}
- 
--static void HandleSetPS5Rumble(IHS_HIDDeviceSDL *sdl, const ByteCommand *byte);
++
 +static int HdAmplitude(unsigned code) {
 +    return code == 0 ? -256 : code < 16 ? (int)code * 8 - 248 :
 +           code < 32 ? (int)code * 2 - 158 : (int)code - 127;
 +}
- 
--static void HandleSetPlayerIndex(IHS_HIDDeviceSDL *sdl, const ByteCommand *byte);
++
 +static void HdAbsolute(IHS_HIDRumbleState *s, unsigned band, unsigned am, unsigned fm) {
 +    s->amplitude[band] = HdAmplitude(am);
 +    s->frequency[band] = (int)fm - 64;
@@ -4247,12 +4235,14 @@ index aebc34f..151d250 100644
 +        s->frequency[band] = ClampInt(s->frequency[band] + 1 - (int)((code - 17) % 3), -64, 64);
 +    }
 +}
-+
+ 
+-static void HandleRumbleTriggers(IHS_HIDDeviceSDL *sdl, const RumbleCommand *rumble);
 +static void HdPair(IHS_HIDRumbleState *s, uint32_t word, unsigned high_shift, unsigned low_shift) {
 +    HdCommand(s, 0, (word >> low_shift) & 31);
 +    HdCommand(s, 1, (word >> high_shift) & 31);
 +}
-+
+ 
+-static void HandleSetLED(IHS_HIDDeviceSDL *sdl, const LEDCommand *led);
 +static unsigned HdDecodeWordSamples(IHS_HIDRumbleState *s, uint32_t word, HidVibrationValue outSamples[3]) {
 +    unsigned kind = word >> 30;
 +    if (kind == 0) {
@@ -4285,7 +4275,8 @@ index aebc34f..151d250 100644
 +        HdPair(s, word, 20, 25);
 +        count = 3;
 +    }
-+
+ 
+-static void HandleSetSensorEnabled(IHS_HIDDeviceSDL *sdl, const ByteCommand *byte);
 +    outSamples[0] = HdCurrentValue(s);
 +    if (count > 1) {
 +        unsigned shift = kind == 1 ? 13 : (kind == 2 && (word & 0x3ff) != 0) ? 8 : 10;
@@ -4298,7 +4289,8 @@ index aebc34f..151d250 100644
 +    }
 +    return count;
 +}
-+
+ 
+-static void HandleSetPS5Rumble(IHS_HIDDeviceSDL *sdl, const ByteCommand *byte);
 +static bool EnsureSwitchVibrationReady(IHS_HIDDeviceSDL *sdl) {
 +    EnsureRumbleWorkerStarted();
 +    HidNpadIdType id = (HidNpadIdType)(HidNpadIdType_No1 + (sdl->instanceId >= 0 ? sdl->instanceId : 0));
@@ -4325,7 +4317,8 @@ index aebc34f..151d250 100644
 +        sdl->vibStyle = style;
 +        sdl->vibCount = count;
 +        sdl->vibInitialized = true;
-+
+ 
+-static void HandleSetPlayerIndex(IHS_HIDDeviceSDL *sdl, const ByteCommand *byte);
 +        pthread_mutex_lock(&g_rumble.lock);
 +        g_rumble.handles[0] = sdl->vibHandles[0];
 +        g_rumble.handles[1] = sdl->vibHandles[1];
@@ -4344,7 +4337,7 @@ index aebc34f..151d250 100644
 +}
 +
 +static void PushRumbleFrameLocked(const HidVibrationValue v0, const HidVibrationValue v1,
-+                                  uint32_t holdMs, bool isStop) {
++                                  uint32_t holdMs, bool isStop, unsigned channel) {
 +    if (g_rumble.count == RUMBLE_RING_CAP) {
 +        g_rumble.head = (g_rumble.head + 1u) % RUMBLE_RING_CAP;
 +        g_rumble.count--;
@@ -4354,7 +4347,7 @@ index aebc34f..151d250 100644
 +        .values = {v0, v1},
 +        .holdMs = holdMs,
 +        .createdNs = RumbleNowNs(),
-+        .isStop = isStop,
++        .isStop = isStop, .channel = channel,
 +    };
 +    g_rumble.count++;
 +}
@@ -4576,7 +4569,14 @@ index aebc34f..151d250 100644
 +            pthread_mutex_lock(&g_rumble.lock);
 +            for (unsigned c = 0; c < cmdN; ++c) {
 +                const IHS_HIDRumbleCmd *cmd = &localCmds[c];
-+                if (cmd->type == COMMAND_SEND_EFFECT) {
++                if (cmd->type == COMMAND_RUMBLE_TRIGGERS) {
++                    HidVibrationValue left = {0, 160, cmd->lowFreq * (0.55f / 65535.f), 320};
++                    HidVibrationValue right = {0, 160, cmd->highFreq * (0.55f / 65535.f), 320};
++                    if (sdl->vibCount == 1)
++                        left.amp_high = right.amp_high = fmaxf(left.amp_high, right.amp_high);
++                    PushRumbleFrameLocked(left, right, cmd->durationMs ? cmd->durationMs : 250u,
++                                          !cmd->lowFreq && !cmd->highFreq, TRIGGER);
++                } else if (cmd->type == COMMAND_SEND_EFFECT) {
 +                    const uint8_t *p0 = cmd->effectData + 2;
 +                    const uint8_t *p1 = cmd->effectData + 6;
 +                    uint32_t w0 = (uint32_t)p0[0] | (uint32_t)p0[1] << 8 | (uint32_t)p0[2] << 16 | (uint32_t)p0[3] << 24;
@@ -4595,19 +4595,16 @@ index aebc34f..151d250 100644
 +                            firstNonZero[1] = v1;
 +                            loggedAnyNonZero = true;
 +                        }
-+                        PushRumbleFrameLocked(v0, v1, 30u, !nz);
++                        PushRumbleFrameLocked(v0, v1, 30u, !nz, BODY);
 +                    }
 +                } else {
 +                    uint32_t word = HdOrdinaryWord(cmd->lowFreq, cmd->highFreq);
 +                    HidVibrationValue s0[3], s1[3];
 +                    HdDecodeWordSamples(&sdl->hdState[0], word, s0);
 +                    HdDecodeWordSamples(&sdl->hdState[1], word, s1);
-+                    // Ordinary rumble: clear pending queue and apply immediately
-+                    g_rumble.head = 0;
-+                    g_rumble.count = 0;
 +                    if (cmd->lowFreq == 0 && cmd->highFreq == 0) {
 +                        HidVibrationValue z = {0.0f, 160.0f, 0.0f, 320.0f};
-+                        PushRumbleFrameLocked(z, z, 0u, true);
++                        PushRumbleFrameLocked(z, z, 0u, true, BODY);
 +                    } else {
 +                        HidVibrationValue vL = s0[0];
 +                        HidVibrationValue vR = s1[0];
@@ -4622,7 +4619,7 @@ index aebc34f..151d250 100644
 +                            loggedAnyNonZero = true;
 +                        }
 +                        uint32_t hold = cmd->durationMs > 0 ? cmd->durationMs : 250u;
-+                        PushRumbleFrameLocked(vL, vR, hold, false);
++                        PushRumbleFrameLocked(vL, vR, hold, false, BODY);
 +                    }
 +                }
 +            }
@@ -4654,7 +4651,7 @@ index aebc34f..151d250 100644
 +    g_rumble.head = 0;
 +    g_rumble.count = 0;
 +    HidVibrationValue z = {0.0f, 160.0f, 0.0f, 320.0f};
-+    PushRumbleFrameLocked(z, z, 0u, true);
++    PushRumbleFrameLocked(z, z, 0u, true, RESET_ALL);
 +    pthread_cond_signal(&g_rumble.wake);
 +    pthread_mutex_unlock(&g_rumble.lock);
  #endif
