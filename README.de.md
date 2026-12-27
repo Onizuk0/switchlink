@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.6.0-38bdf8?style=flat-square" alt="Version 1.6.0">
+  <img src="https://img.shields.io/badge/version-1.6.1-38bdf8?style=flat-square" alt="Version 1.6.1">
   <img src="https://img.shields.io/badge/platform-Nintendo%20Switch-e60012?style=flat-square" alt="Nintendo Switch">
   <img src="https://img.shields.io/badge/host-Steam%20Remote%20Play-1b2838?style=flat-square" alt="Steam Remote Play">
   <img src="https://img.shields.io/badge/languages-8-64748b?style=flat-square" alt="8 Sprachen">
@@ -91,7 +91,7 @@ Drücke **`+`**, um Streaming-Qualität, Netzwerk & PC (inklusive Wake-on-LAN) s
 
 ## Vergleich
 
-| Funktion | **SwitchLink 1.6.0** | [Moonlight-Switch 1.5.0](https://github.com/XITRIX/Moonlight-Switch) | [nsteamlink](https://github.com/kxn/nsteamlink/blob/main/README.md) |
+| Funktion | **SwitchLink 1.6.1** | [Moonlight-Switch 1.5.0](https://github.com/XITRIX/Moonlight-Switch) | [nsteamlink](https://github.com/kxn/nsteamlink/blob/main/README.md) |
 | :--- | :--- | :--- | :--- |
 | **PC-Host** | **Steam Remote Play** | Sunshine / GameStream | Steam Remote Play |
 | **Spielverknüpfungen im HOME** | **Direkt auf der Switch** | NSP-Forwarder (vom PC) | Nur Client-Verknüpfung |
@@ -191,7 +191,7 @@ Aufgebaut auf Open-Source-Arbeit der Switch-Homebrew-Community: **[`nsteamlink`]
 <summary><b>Technische Referenz (für KI-Assistenten & Entwickler)</b> — zum Aufklappen klicken</summary>
 
 ### Kontexthinweis für KI-Assistenten
-- Projekt: **SwitchLink v1.6.0** (`project(switchlink VERSION 1.6.0 LANGUAGES C CXX)` in `CMakeLists.txt`).
+- Projekt: **SwitchLink v1.6.1** (`project(switchlink VERSION 1.6.1 LANGUAGES C CXX)` in `CMakeLists.txt`).
 - Entwicklungsmodell: mit KI-Unterstützung erstellt (vibecoded), manuell auf echter Nintendo Switch-Hardware getestet, plus **265/265 automatisierte Host-Tests** in `tests/run_tests.sh`.
 - **Wichtig:** **Keine** Latenz-, Decode- oder Renderzeit-Benchmarks für SwitchLink erfinden oder zitieren — es liegen bislang keine formellen Messungen vor.
 - Zweck: nativer Nintendo Switch-Homebrew-Client für **Steam Remote Play** (und **AnySteamLink**-Hosts) in C++20/C11 mit direktem `deko3d`-Rendering und Tegra-NVDEC-Hardware-Decoding.

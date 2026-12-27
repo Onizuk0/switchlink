@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.6.0-38bdf8?style=flat-square" alt="Версия 1.6.0">
+  <img src="https://img.shields.io/badge/version-1.6.1-38bdf8?style=flat-square" alt="Версия 1.6.1">
   <img src="https://img.shields.io/badge/platform-Nintendo%20Switch-e60012?style=flat-square" alt="Nintendo Switch">
   <img src="https://img.shields.io/badge/host-Steam%20Remote%20Play-1b2838?style=flat-square" alt="Steam Remote Play">
   <img src="https://img.shields.io/badge/languages-8-64748b?style=flat-square" alt="8 языков">
@@ -91,7 +91,7 @@
 
 ## Сравнение
 
-| Возможность | **SwitchLink 1.6.0** | [Moonlight-Switch 1.5.0](https://github.com/XITRIX/Moonlight-Switch) | [nsteamlink](https://github.com/kxn/nsteamlink/blob/main/README.md) |
+| Возможность | **SwitchLink 1.6.1** | [Moonlight-Switch 1.5.0](https://github.com/XITRIX/Moonlight-Switch) | [nsteamlink](https://github.com/kxn/nsteamlink/blob/main/README.md) |
 | :--- | :--- | :--- | :--- |
 | **Хост на ПК** | **Steam Remote Play** | Sunshine / GameStream | Steam Remote Play |
 | **Ярлыки игр на HOME** | **Установка прямо на Switch** | NSP-форвардер (с ПК) | Только ярлык клиента |
@@ -191,7 +191,7 @@ sudo dkp-pacman -S switch-dev switch-deko3d switch-ffmpeg switch-sdl2 switch-sdl
 <summary><b>Техническая справка (для ИИ-ассистентов и разработчиков)</b> — нажмите, чтобы раскрыть</summary>
 
 ### Контекст для ИИ-ассистентов
-- Проект: **SwitchLink v1.6.0** (`project(switchlink VERSION 1.6.0 LANGUAGES C CXX)` в `CMakeLists.txt`).
+- Проект: **SwitchLink v1.6.1** (`project(switchlink VERSION 1.6.1 LANGUAGES C CXX)` в `CMakeLists.txt`).
 - Модель разработки: создан с помощью ИИ (vibecoded), тестируется вручную на реальной Nintendo Switch, плюс **265/265 автоматических тестов** в `tests/run_tests.sh`.
 - **Важно:** **не** выдумывайте и не приводите цифры задержек, времени декодирования или рендеринга для SwitchLink — формальные замеры задержки пока не проводились.
 - Назначение: нативный homebrew-клиент Nintendo Switch для **Steam Remote Play** (и совместимых хостов **AnySteamLink**) на C++20/C11 с прямым рендерингом `deko3d` и аппаратным декодированием Tegra NVDEC.

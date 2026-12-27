@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(switchlink VERSION 1.6.0 LANGUAGES C CXX)
+project(switchlink VERSION 1.6.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -17,7 +17,8 @@ foreach(ihslib_upgrade IN ITEMS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ihslib-
                                 "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ihslib-stability-upgrade.patch"
                                 "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ihslib-security-upgrade.patch"
                                 "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ihslib-game-icon-upgrade.patch"
-                                "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ihslib-pin-retry-upgrade.patch")
+                                "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ihslib-pin-retry-upgrade.patch"
+                                "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ihslib-rumble-upgrade.patch")
     execute_process(
         COMMAND "${GIT_EXECUTABLE}" apply --check --directory=third_party/ihslib "${ihslib_upgrade}"
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"

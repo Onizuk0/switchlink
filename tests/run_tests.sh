@@ -4,6 +4,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 mkdir -p build-switch/host-tests
 python3 cmake/shortcut_characters.py build-switch
+python3 tests/test_rumble_worker.py
 /usr/bin/gcc -std=c11 -O2 -Wall -Wextra -Werror \
     -Ithird_party/ihslib/include -Ithird_party/ihslib/src \
     -c third_party/ihslib/src/session/channels/fec_decoder.c \

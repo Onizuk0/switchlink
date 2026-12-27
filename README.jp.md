@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.6.0-38bdf8?style=flat-square" alt="バージョン 1.6.0">
+  <img src="https://img.shields.io/badge/version-1.6.1-38bdf8?style=flat-square" alt="バージョン 1.6.1">
   <img src="https://img.shields.io/badge/platform-Nintendo%20Switch-e60012?style=flat-square" alt="Nintendo Switch">
   <img src="https://img.shields.io/badge/host-Steam%20Remote%20Play-1b2838?style=flat-square" alt="Steam Remote Play">
   <img src="https://img.shields.io/badge/languages-8-64748b?style=flat-square" alt="8言語">
@@ -91,7 +91,7 @@
 
 ## 比較
 
-| 機能 | **SwitchLink 1.6.0** | [Moonlight-Switch 1.5.0](https://github.com/XITRIX/Moonlight-Switch) | [nsteamlink](https://github.com/kxn/nsteamlink/blob/main/README.md) |
+| 機能 | **SwitchLink 1.6.1** | [Moonlight-Switch 1.5.0](https://github.com/XITRIX/Moonlight-Switch) | [nsteamlink](https://github.com/kxn/nsteamlink/blob/main/README.md) |
 | :--- | :--- | :--- | :--- |
 | **PC ホスト** | **Steam Remote Play** | Sunshine / GameStream | Steam Remote Play |
 | **HOME のゲーム起動** | **Switch 本体で直接作成** | NSP フォワーダー（PC 作成） | クライアント起動のみ |
@@ -191,7 +191,7 @@ Switch Homebrew コミュニティのオープンソース成果に支えられ�
 <summary><b>技術リファレンス（AI アシスタント・開発者向け）</b> — クリックして展開</summary>
 
 ### AI アシスタント向けコンテキスト
-- プロジェクト：**SwitchLink v1.6.0**（`CMakeLists.txt` にて `project(switchlink VERSION 1.6.0 LANGUAGES C CXX)`）。
+- プロジェクト：**SwitchLink v1.6.1**（`CMakeLists.txt` にて `project(switchlink VERSION 1.6.1 LANGUAGES C CXX)`）。
 - 開発形態：AI 支援（vibecoded）＋実機 Nintendo Switch 手動テスト＋`tests/run_tests.sh` の **265/265 自動テスト**。
 - **重要：** SwitchLink の遅延・デコード時間・描画時間に関する数値は正式に計測されていないため、**推測や引用をしないでください**。
 - 用途：C++20/C11、`deko3d` 直接描画、Tegra NVDEC ハードウェアデコードを用いた **Steam Remote Play**（および **AnySteamLink**）向けネイティブ Switch Homebrew クライアント。

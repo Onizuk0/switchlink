@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.6.0-38bdf8?style=flat-square" alt="版本 1.6.0">
+  <img src="https://img.shields.io/badge/version-1.6.1-38bdf8?style=flat-square" alt="版本 1.6.1">
   <img src="https://img.shields.io/badge/platform-Nintendo%20Switch-e60012?style=flat-square" alt="Nintendo Switch">
   <img src="https://img.shields.io/badge/host-Steam%20Remote%20Play-1b2838?style=flat-square" alt="Steam Remote Play">
   <img src="https://img.shields.io/badge/languages-8-64748b?style=flat-square" alt="8 种语言">
@@ -91,7 +91,7 @@
 
 ## 客户端对比
 
-| 功能 | **SwitchLink 1.6.0** | [Moonlight-Switch 1.5.0](https://github.com/XITRIX/Moonlight-Switch) | [nsteamlink](https://github.com/kxn/nsteamlink/blob/main/README.md) |
+| 功能 | **SwitchLink 1.6.1** | [Moonlight-Switch 1.5.0](https://github.com/XITRIX/Moonlight-Switch) | [nsteamlink](https://github.com/kxn/nsteamlink/blob/main/README.md) |
 | :--- | :--- | :--- | :--- |
 | **PC 主机端** | **Steam Remote Play** | Sunshine / GameStream | Steam Remote Play |
 | **主界面游戏快捷方式** | **在 Switch 上直接安装** | NSP 转发器（PC 端制作） | 仅客户端快捷方式 |
@@ -191,7 +191,7 @@ sudo dkp-pacman -S switch-dev switch-deko3d switch-ffmpeg switch-sdl2 switch-sdl
 <summary><b>技术参考（供 AI 助手与开发者阅读）</b> — 点击展开</summary>
 
 ### 给 AI 助手的上下文说明
-- 项目：**SwitchLink v1.6.0**（`CMakeLists.txt` 中 `project(switchlink VERSION 1.6.0 LANGUAGES C CXX)`）。
+- 项目：**SwitchLink v1.6.1**（`CMakeLists.txt` 中 `project(switchlink VERSION 1.6.1 LANGUAGES C CXX)`）。
 - 开发方式：在 AI 协助下开发（vibecoded），在真实 Nintendo Switch 主机上手动测试，并包含 `tests/run_tests.sh` 中的 **265/265 自动化主机测试**。
 - **重要提示：** 请**不要**为 SwitchLink 编造或引用任何延迟、解码耗时或渲染耗时数据；目前尚未进行正式延迟测量。
 - 定位：原生 Nintendo Switch 自制客户端，用于 **Steam Remote Play**（及兼容的 **AnySteamLink** 主机），基于 C++20/C11、`deko3d` 直接渲染与 Tegra NVDEC 硬件解码。
