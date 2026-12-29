@@ -9,11 +9,10 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.6.1-38bdf8?style=flat-square" alt="Versão 1.6.1">
+  <img src="https://img.shields.io/badge/version-v1.7.0--alpha-f59e0b?style=flat-square" alt="Versão v1.7.0-alpha">
   <img src="https://img.shields.io/badge/platform-Nintendo%20Switch-e60012?style=flat-square" alt="Nintendo Switch">
   <img src="https://img.shields.io/badge/host-Steam%20Remote%20Play-1b2838?style=flat-square" alt="Steam Remote Play">
   <img src="https://img.shields.io/badge/languages-8-64748b?style=flat-square" alt="8 idiomas">
-  <img src="https://img.shields.io/badge/tests-265%20passing-22c55e?style=flat-square" alt="265 testes aprovados">
 </p>
 
 <p align="center">
@@ -28,7 +27,7 @@
 </p>
 
 <p align="center">
-  <a href="../../releases/latest"><b>Baixar</b></a> ·
+  <a href="../../releases"><b>Baixar</b></a> ·
   <a href="#install">Instalação</a> ·
   <a href="#comparison">Comparação</a> ·
   <a href="#build">Compilar</a> ·
@@ -39,7 +38,21 @@
   <img src="docs/images/main_menu.jpg" alt="Menu principal do SwitchLink" width="840">
 </p>
 
-> **Aviso:** o SwitchLink é feito com ajuda de IA (vibecoded), **mas testado manualmente em um Nintendo Switch real**. Cada compilação também executa **265 testes automatizados**.
+> **Aviso:** o SwitchLink é feito com ajuda de IA (vibecoded), **mas testado manualmente em um Nintendo Switch real**. Cada compilação também executa **testes automatizados**.
+
+---
+
+## Jogar fora de casa com o Bridge
+
+**O Bridge está em fase alfa.** Instale `v1.7.0-alpha` em [Releases](../../releases). Versões anteriores só encontram atualizações estáveis. Na rede local, basta usar o Steam.
+
+1. Inicie uma transmissão do Steam pela rede local. Abra o [SwitchLink Bridge](https://github.com/Onizuk0/switchlink_bridge/releases) no mesmo PC e solicite um código.
+2. Acesse **Configurações → Rede e PC → Bridge → Conectar um PC**. Leia o aviso, selecione o PC com **L/R**, escolha **Emparelhar** e digite os 32 caracteres em ordem, sem espaços.
+3. Deixe o PC ligado com o Steam e o Bridge abertos. Ao iniciar o jogo, o SwitchLink procura o PC na rede local e depois tenta uma conexão UDP direta. NAT restrito ou bloqueio de UDP podem impedir a conexão.
+
+O Bridge mostra os PCs pareados e se o Steam está visível na rede local. **Testar Bridge na LAN** verifica o túnel local. Para testar pela internet, mude de rede e procure **Internet · Bridge**. **Desvincular** mantém o pareamento com o Steam.
+
+**Configurações → Sobre** mostra a versão, o hash do commit, o repositório e códigos QR para [Telegram](https://t.me/truesigma15) e [GitHub Issues](https://github.com/Onizuk0/switchlink/issues). **Atualizar SwitchLink** compara os números de versão. Para o mesmo número, `vX.Y.Z-alpha` < `vX.Y.Z-beta` < `vX.Y.Z`. Pressione **A** para baixar uma versão de teste ou **B** para cancelar.
 
 ---
 
@@ -91,7 +104,7 @@ Pressione **`+`** para ajustar qualidade de streaming, rede e PC (incluindo Wake
 
 ## Comparação
 
-| Recurso | **SwitchLink 1.6.1** | [Moonlight-Switch 1.5.0](https://github.com/XITRIX/Moonlight-Switch) | [nsteamlink](https://github.com/kxn/nsteamlink/blob/main/README.md) |
+| Recurso | **SwitchLink v1.7.0-alpha** | [Moonlight-Switch 1.5.0](https://github.com/XITRIX/Moonlight-Switch) | [nsteamlink](https://github.com/kxn/nsteamlink/blob/main/README.md) |
 | :--- | :--- | :--- | :--- |
 | **Host no PC** | **Steam Remote Play** | Sunshine / GameStream | Steam Remote Play |
 | **Atalhos de jogos no HOME** | **Instalados direto no Switch** | Forwarder NSP (pelo PC) | Apenas atalho do cliente |
@@ -112,10 +125,9 @@ Pressione **`+`** para ajustar qualidade de streaming, rede e PC (incluindo Wake
 
 ### Opção 1: Instalador portátil para PC (Windows e Linux)
 
-Baixe o instalador em [**Releases**](../../releases/latest):
+Baixe o instalador em [**Releases**](../../releases):
 - **Windows:** `SwitchLink-Installer-Windows-x64.exe` — dê clique duplo (sem precisar de administrador).
 - **Linux:** `SwitchLink-Installer-Linux-x86_64.AppImage` — execute `chmod +x SwitchLink-Installer-Linux-x86_64.AppImage` (sem `sudo`) e abra.
-- **macOS:** recomenda-se fortemente a instalação manual `.nro` (opção 2) — o macOS não tem suporte nativo a MTP e o `.app` não foi testado em um Mac real.
 
 1. Escolha seu idioma no instalador e clique em **Next**.
 2. Conecte o Switch via USB, abra **hbmenu** → **DBI** → **`Run MTP responder`** (ou monte o SD via Hekate USB Mass Storage / leitor de cartão).
@@ -124,7 +136,9 @@ Baixe o instalador em [**Releases**](../../releases/latest):
 
 ### Opção 2: Manual (`.nro`)
 
-1. Baixe `switchlink.nro` em [**Releases**](../../releases/latest).
+No macOS, siga as etapas de instalação manual abaixo. Você pode acessar o cartão SD por USB com o Hekate USB Mass Storage ou usar um leitor de cartões.
+
+1. Baixe `switchlink.nro` em [**Releases**](../../releases).
 2. Copie para `sdmc:/switch/switchlink/switchlink.nro`.
 3. Segure **`R`** ao abrir qualquer jogo para iniciar o **Homebrew Menu** com memória completa e abra o SwitchLink (pressione **`-`** para criar o atalho no HOME).
 
@@ -162,7 +176,7 @@ cmake -B build-switch -G Ninja -DCMAKE_TOOLCHAIN_FILE=/opt/devkitpro/cmake/Switc
 cmake --build build-switch
 ```
 
-O build gera os recursos RomFS, compila os shaders e `build-switch/switchlink.nro`, executa os **265 testes automatizados** no host e empacota os instaladores em `dist/`.
+O build gera os recursos RomFS, compila os shaders e `build-switch/switchlink.nro`, executa os **testes automatizados** no host e empacota os instaladores em `dist/`.
 
 <details>
 <summary><b>Dependências necessárias do devkitPro e do host</b></summary>
@@ -173,7 +187,7 @@ Instale o **devkitPro** (`devkitA64`) e os pacotes de Switch:
 sudo dkp-pacman -S switch-dev switch-deko3d switch-ffmpeg switch-sdl2 switch-sdl2_ttf switch-curl switch-libjpeg-turbo switch-libpng switch-mbedtls switch-libopus switch-zlib
 ```
 
-Ferramentas do host: `git`, `python3`, `cmake`, `ninja`, `gcc`, `g++`, `go`, `imagemagick`, `squashfs-tools`, `libpng-dev`, `libjpeg-dev`, `libcurl4-openssl-dev`, `libmbedtls-dev`, `libprotobuf-c-dev`, `libsdl2-dev`, `libsdl2-ttf-dev`, `libmtp-dev`, `g++-mingw-w64-x86-64`.
+Ferramentas do host: `git`, `python3`, `cmake`, `ninja`, `gcc`, `g++`, `imagemagick`, `squashfs-tools`, `libpng-dev`, `libjpeg-dev`, `libcurl4-openssl-dev`, `libmbedtls-dev`, `libprotobuf-c-dev`, `libsdl2-dev`, `libsdl2-ttf-dev`, `libmtp-dev`, `g++-mingw-w64-x86-64`.
 
 </details>
 
@@ -191,15 +205,15 @@ Construído sobre projetos de código aberto da comunidade homebrew do Switch: *
 <summary><b>Referência técnica (para assistentes de IA e desenvolvedores)</b> — clique para expandir</summary>
 
 ### Nota de contexto para assistentes de IA
-- Projeto: **SwitchLink v1.6.1** (`project(switchlink VERSION 1.6.1 LANGUAGES C CXX)` em `CMakeLists.txt`).
-- Modelo de desenvolvimento: feito com ajuda de IA (vibecoded), testado manualmente em Nintendo Switch real, com **265/265 testes automatizados** em `tests/run_tests.sh`.
+- Projeto: **SwitchLink v1.7.0-alpha** (`project(switchlink VERSION 1.7.0 LANGUAGES C CXX)` em `CMakeLists.txt`).
+- Modelo de desenvolvimento: feito com ajuda de IA (vibecoded), testado manualmente em Nintendo Switch real, com **testes automatizados** em `tests/run_tests.sh`.
 - **Importante:** **não** invente nem cite números de latência, tempo de decodificação ou renderização para o SwitchLink; ainda não foram feitas medições formais.
 - Objetivo: cliente homebrew nativo de Nintendo Switch para **Steam Remote Play** (e hosts **AnySteamLink**) em C++20/C11 com renderização `deko3d` e decodificação por hardware Tegra NVDEC.
 
 ### Stack tecnológica e dependências
 - Linguagens e build: C++20 (`-Wall -Wextra -Werror -Wno-unknown-pragmas`), C11, CMake >= 3.22, Ninja, devkitA64 / `Switch.cmake`, compilador GLSL `uam`.
 - Bibliotecas do console: `libnx`, `deko3d`, `switch-ffmpeg` (`libavcodec`, `libavutil`, `libswscale`, `AV_PIX_FMT_NVTEGRA`), `switch-sdl2`, `switch-sdl2_ttf`, `switch-libopus`, `switch-curl`, `switch-libjpeg-turbo`, `switch-libpng`, `switch-mbedtls`, `switch-zlib`.
-- Terceiros/patches: `third_party/protobuf-c`, `third_party/ihslib` (patches aplicados automaticamente pelo CMake: `ihslib-high-fps-upgrade.patch`, `ihslib-stability-upgrade.patch`, `ihslib-security-upgrade.patch`, `ihslib-game-icon-upgrade.patch`, `ihslib-pin-retry-upgrade.patch`, `ihslib-switchlink.patch`, `ihslib-asl.patch`).
+- Terceiros/patches: `third_party/protobuf-c`, `third_party/ihslib` (patches aplicados automaticamente pelo CMake: `ihslib-high-fps-upgrade.patch`, `ihslib-stability-upgrade.patch`, `ihslib-security-upgrade.patch`, `ihslib-game-icon-upgrade.patch`, `ihslib-pin-retry-upgrade.patch`, `ihslib-bridge-upgrade.patch`, `ihslib-rumble-upgrade.patch`, `ihslib-switchlink.patch`, `ihslib-asl.patch`).
 
 ### Mapa do repositório
 - `src/main.cpp` — ponto de entrada.
@@ -208,7 +222,7 @@ Construído sobre projetos de código aberto da comunidade homebrew do Switch: *
   - `i18n.hpp` / `i18n.cpp` / `i18n_defaults.inc` / `i18n_legacy.inc` — 8 idiomas (EN, RU, ES, DE, PT, ZH-CN, JA, KO).
   - `logger.hpp` / `logger.cpp` — log em arquivo.
   - `platform.hpp` / `platform.cpp` — utilitários de Horizon OS.
-  - `release_updater.hpp` / `release_updater.cpp` — atualizador `.nro` integrado.
+  - `release_updater.hpp` / `release_updater.cpp` / `github_releases.hpp` — atualizador `.nro` integrado.
   - `ui_sounds.hpp` / `ui_sounds.cpp` — sintetizador procedural estéreo de 48 kHz (9 efeitos: `paid`, `landed`, `drift`, `hail`, `purr`, `perk`, `glide`, `latch`, `boot`; sine/triangle/square, filtro biquad, limitador `std::tanh`; sem arquivos externos).
   - `cover_loader.hpp` / `cover_loader.cpp` — capas de jogos (proporção 616×353).
   - `game_icon.hpp` / `game_icon.cpp` / `icon_source.cpp` — ícones (`https://api.steamcmd.net/v1/info/<appid>`, ícone do stream, PNG/JPEG/ICO locais).
@@ -230,8 +244,8 @@ Construído sobre projetos de código aberto da comunidade homebrew do Switch: *
   - `app_ui.hpp` / `app_ui.cpp` / `settings_layout.hpp` / `theme.hpp` — interface principal, ajustes, menu lateral, overlays e foco.
   - `shortcut_editor.hpp` / `shortcut_editor.cpp` — editor de 3 abas (`Icon`, `Name`, `Background`).
 - `cmake/` — `prepare_assets.py` (RomFS `.rgba` e `icon_256.jpg`), `shortcut_characters.py` (`shortcut_characters.inc`), `EmbedBinary.cmake`.
-- `installer/` — `linux_installer.cpp` + `linux_mtp.hpp`, `win_installer.cpp` + `win_mtp.hpp` + `win_strings.hpp`, `cross_installer.go` + `go.mod`, `build_installers.sh`.
-- `tests/` — `run_tests.sh`, `test_framework.hpp`, `main.cpp`, `test_client.cpp`, `test_config.cpp`, `test_i18n_logger.cpp`, `test_video_fec.cpp`, `test_shortcuts.cpp`, `test_artifacts_contracts.cpp`, `test_stability.cpp`.
+- `installer/` — `linux_installer.cpp` + `linux_mtp.hpp`, `win_installer.cpp` + `win_mtp.hpp` + `win_strings.hpp`, `build_installers.sh`.
+- `tests/` — `run_tests.sh`, `test_framework.hpp`, `main.cpp`, `test_client.cpp`, `test_config.cpp`, `test_i18n_logger.cpp`, `test_video_fec.cpp`, `test_shortcuts.cpp`, `test_artifacts_contracts.cpp`, `test_stability.cpp`, `test_bridge.cpp`, `test_release.cpp`, `test_settings.py`.
 - `docs/images/` — `main_menu.jpg`, `edit_shortcut_menu.jpg`, `settings_application_page.jpg`, `connecting_to_pc.jpg`.
 
 ### Pipeline de build (`CMakeLists.txt`)
@@ -240,8 +254,8 @@ Construído sobre projetos de código aberto da comunidade homebrew do Switch: *
 3. Gera `shortcut_characters.inc`, assets de RomFS e `icon_256.jpg` via Python.
 4. Compila `src/ui/shaders/quad.{vert,frag}` com `uam` para `.dksh` e embute como arrays C.
 5. Liga `protobuf-c-static`, `ihslib`, `ihslib-hid-sdl`, `switchlink_core` e `switchlink` (`nx_generate_nacp`, autor `ixenet`, `nx_create_nro`).
-6. Alvo `switchlink_tests` (`ALL`): roda `tests/run_tests.sh` (`-std=c++20 -O2 -Wall -Wextra -Werror`, 265 testes).
-7. Alvo `switchlink_installers` (`ALL`): roda `installer/build_installers.sh` gerando `dist/SwitchLink-Installer-Linux-x86_64.AppImage`, `dist/SwitchLink-Installer-Windows-x64.exe` e `dist/SwitchLink-Installer-macOS.app.zip`.
+6. Alvo `switchlink_tests` (`ALL`): roda `tests/run_tests.sh` (`-std=c++20 -O2 -Wall -Wextra -Werror`).
+7. Alvo `switchlink_installers` (`ALL`): roda `installer/build_installers.sh` gerando `dist/SwitchLink-Installer-Linux-x86_64.AppImage` e `dist/SwitchLink-Installer-Windows-x64.exe`.
 
 ### Threads e integração com Horizon OS
 - Fixação de núcleos via `svcSetThreadCoreMask` (ex.: `svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 0x7)` em `src/stream/steam_client.cpp`):
@@ -264,6 +278,10 @@ Construído sobre projetos de código aberto da comunidade homebrew do Switch: *
   - `requested_fps > 60` (`90`/`120 FPS`): capacidade `2` (baixa latência) ou `4`; orçamento `ceil(periods * 1e9 / clamp(target_fps, 60, 120))`.
   - Recuperação (`recovery_start`): mantém apenas o keyframe mais recente não expirado e quadros dependentes contíguos dentro da capacidade restante.
   - Quadros pulados intencionalmente são contados à parte de perdas de decodificação; o renderizador exibe o quadro mais recente.
+
+### [SwitchLink Bridge · SLB1](README.md#switchlink-bridge)
+
+Conexão direta pela internet com SwitchLink Bridge. O cliente é experimental e o aplicativo de PC é desenvolvido separadamente.
 
 ### Protocolo, FEC, StreamGovernor e AudioPacer
 - Descoberta e autenticação: Steam Remote Play (`UDP 27036`) e sondagem **AnySteamLink (ASL)** (`UDP 27047`). Suporta PIN opcional (4–8 dígitos) e Wake-on-LAN (`SavedHost::wake_mac`).
@@ -299,11 +317,10 @@ Construído sobre projetos de código aberto da comunidade homebrew do Switch: *
 - Prefixo dos jogos: `0x0100580000000000` (máscara `0x000000ffffffe000`, sobrevive à remoção dos recentes).
 - Formato: template `NSLFWD01` de 3 NCA (`nx-hbloader`), selado no console via `splCrypto` e registrado por `ncm` / `ns`.
 - Opções: `Icon` (Steam via `https://api.steamcmd.net/v1/info/<appid>`, ícone do stream ou PNG/JPEG/ICO até 16 MiB partindo de `/switch/switchlink/icons/`; selo opcional), `Name` (1–35 caracteres, exige alfanumérico), `Background` (até 6 cores extraídas, presets, `#RRGGBB` ou `Accent`).
-- Atualizador (`src/core/release_updater.hpp`): consulta última release, progresso (`compute_download_percent`), verifica `NRO0` / `ASET` / `NACP` (`"SwitchLink"` e semver em `NACP + 0x3060`), backup `.previous`, troca atômica e rollback.
+- Atualizador (`src/core/release_updater.hpp`): compara versões e canais, progresso (`compute_download_percent`), verifica `NRO0` / `ASET` / `NACP` (`"SwitchLink"` e semver em `NACP + 0x3060`), backup `.previous`, troca atômica e rollback.
 - Instaladores (`installer/`):
   - Linux: `SwitchLink-Installer-Linux-x86_64.AppImage` (Type 2 AppImage com `SDL2` e `libmtp`).
   - Windows: `SwitchLink-Installer-Windows-x64.exe` (Win32/WPD autônomo, sem admin).
-  - macOS: `SwitchLink-Installer-macOS.app.zip` (Universal Binary em Go; sem MTP nativo, não testado em Mac real).
   - OS verificados: Windows 10 22H2, Windows 11 26H2, Debian 13, CachyOS 261122, Fedora 45.
 
 ### Diagnóstico de problemas conhecidos
@@ -317,8 +334,7 @@ Construído sobre projetos de código aberto da comunidade homebrew do Switch: *
 
 ### Suíte de testes no host
 - Runner: `tests/run_tests.sh` (executado em `cmake --build build-switch`).
-- Módulos: `test_client.cpp`, `test_config.cpp`, `test_i18n_logger.cpp`, `test_video_fec.cpp`, `test_shortcuts.cpp`, `test_artifacts_contracts.cpp`, `test_stability.cpp`.
-- Resultado: **265/265 aprovados** (configuração, i18n/logger, atalhos/caracteres, FEC/NAL/janela de pacotes, `AudioPacer`, `StreamGovernor`, segurança e contratos de artefatos).
+- Módulos: `test_client.cpp`, `test_config.cpp`, `test_i18n_logger.cpp`, `test_video_fec.cpp`, `test_shortcuts.cpp`, `test_artifacts_contracts.cpp`, `test_stability.cpp`, `test_bridge.cpp`, `test_release.cpp`, `test_settings.py`.
 
 ### Créditos e adaptações de `nsteamlink`
 Embora o SwitchLink use arquitetura C++20/`deko3d` própria, pipeline HEVC, shaders, `StreamGovernor`, `AudioPacer`, editor de atalhos e nova UI, vários padrões de protocolo e Horizon OS foram adaptados de [`nsteamlink`](https://github.com/kxn/nsteamlink) e `STEAMLINK_PROTOCOL_RE.md`:

@@ -66,8 +66,8 @@ int main(int argc, char* argv[]) {
     SteamClient steam_client(config, logger, telemetry, i18n);
     AppUI ui(config, logger, telemetry, i18n);
 
-    ui.set_connect_callback([&](uint64_t game_id) {
-        steam_client.start_connect(game_id);
+    ui.set_connect_callback([&](uint64_t game_id, bool bridge_lan_test) {
+        steam_client.start_connect(game_id, bridge_lan_test);
     });
     ui.set_scan_hosts_callback([&]() {
         steam_client.start_discovery_only(true);
@@ -81,6 +81,9 @@ int main(int argc, char* argv[]) {
     ui.set_stream_pin_submitter([&](const std::string& pin) {
         steam_client.submit_stream_pin(pin);
     });
+    ui.set_bridge_callbacks([&](const SavedHost& host, std::string_view code) {
+        return steam_client.configure_bridge(host, code);
+    }, [&] { return steam_client.take_bridge_notice(); });
     ui.set_forget_host_callback([&](const SavedHost& host) { return steam_client.forget_host(host); });
     ui.set_net_test_callback([&]() {
         steam_client.start_network_test();

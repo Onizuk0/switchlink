@@ -13,13 +13,16 @@ def needs_update(src, dst):
     dst_mtime = os.path.getmtime(dst)
     return os.path.getmtime(src) > dst_mtime or script_mtime > dst_mtime
 
-def png_to_rgba(src, dst, size):
+def png_to_rgba(src, dst, size, resize=True):
     if not needs_update(src, dst):
         return
+    geometry = ["-filter", "Mitchell", "-resize", f"{size}x{size}!"] if resize else []
     raw = subprocess.check_output([
-        "magick", src, "-background", "none", "-filter", "Mitchell",
-        "-resize", f"{size}x{size}!", "-depth", "8", "rgba:-"
+        "magick", src, "-background", "none",
+        *geometry, "-depth", "8", "rgba:-"
     ])
+    if len(raw) != size * size * 4:
+        raise ValueError(f"{src}: expected {size}x{size} RGBA")
     with open(dst, "wb") as f:
         f.write(struct.pack("<II", size, size))
         f.write(raw)
@@ -32,6 +35,12 @@ for cat, sz in [("buttons", 64), ("icons", 256), ("flags", 256)]:
         if fn.endswith("_512x512.png"):
             name = fn[:-len("_512x512.png")]
             png_to_rgba(os.path.join(src_d, fn), os.path.join(dst_d, f"{name}.rgba"), sz)
+
+os.makedirs(os.path.join(romfs, "qr"), exist_ok=True)
+# Native 8 px modules with a four-module quiet zone on every side.
+for name in ("tg", "github_issues"):
+    png_to_rgba(os.path.join(root, "assets", "qr", f"{name}_qr.png"),
+                os.path.join(romfs, "qr", f"{name}.rgba"), 328, resize=False)
 
 bg_src = os.path.join(root, "assets", "bg_1920x1080.jpg")
 bg_dst = os.path.join(romfs, "bg.jpg")

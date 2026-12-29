@@ -93,12 +93,7 @@ mksquashfs "$APPDIR" build-switch/installer/app.squashfs -root-owned -noappend -
 cat "$RUNTIME" build-switch/installer/app.squashfs > dist/SwitchLink-Installer-Linux-x86_64.AppImage
 chmod +x dist/SwitchLink-Installer-Linux-x86_64.AppImage
 
-# 2. Build portable Windows (.exe) and macOS (.app) installers embedding fresh switchlink.nro
-cp -f build-switch/switchlink.nro installer/switchlink.nro
-if [ ! -f installer/go.mod ]; then
-    (cd installer && /usr/bin/go mod init switchlink_installer)
-fi
-
+# 2. Reuse the embedded NRO for the portable Windows installer.
 x86_64-w64-mingw32-gcc -O2 -c build-switch/installer/embedded_nro.c -o build-switch/installer/embedded_nro_win.o
 x86_64-w64-mingw32-g++ -std=c++20 -O2 -Wall -Wextra -mwindows -municode \
     -static -static-libgcc -static-libstdc++ \
@@ -107,41 +102,5 @@ x86_64-w64-mingw32-g++ -std=c++20 -O2 -Wall -Wextra -mwindows -municode \
     -lgdi32 -luser32 -lole32 -luuid -lportabledeviceguids -loleaut32 \
     -o dist/SwitchLink-Installer-Windows-x64.exe
 
-MAC_APP="dist/SwitchLink-Installer-macOS.app"
-mkdir -p "$MAC_APP/Contents/MacOS"
-cat << 'PLIST' > "$MAC_APP/Contents/Info.plist"
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>CFBundleExecutable</key><string>SwitchLink-Installer</string>
-    <key>CFBundleIdentifier</key><string>com.ixenet.switchlink.installer</string>
-    <key>CFBundleName</key><string>SwitchLink Installer</string>
-    <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>1.6.1</string>
-    <key>LSMinimumSystemVersion</key><string>11.0</string>
-</dict>
-</plist>
-PLIST
-(cd installer && GOOS=darwin GOARCH=amd64 /usr/bin/go build -ldflags="-s -w" -o ../build-switch/installer/mac_amd64 cross_installer.go)
-(cd installer && GOOS=darwin GOARCH=arm64 /usr/bin/go build -ldflags="-s -w" -o ../build-switch/installer/mac_arm64 cross_installer.go)
-python3 - << 'MACFAT'
-import struct
-a = open("build-switch/installer/mac_amd64", "rb").read()
-b = open("build-switch/installer/mac_arm64", "rb").read()
-off_a = 4096
-off_b = (off_a + len(a) + 16383) & ~16383
-with open("dist/SwitchLink-Installer-macOS.app/Contents/MacOS/SwitchLink-Installer", "wb") as f:
-    f.write(struct.pack(">II", 0xCAFEBABE, 2))
-    f.write(struct.pack(">IIIII", 0x01000007, 0x00000003, off_a, len(a), 12))
-    f.write(struct.pack(">IIIII", 0x0100000C, 0x00000000, off_b, len(b), 14))
-    f.write(b"\x00" * (off_a - f.tell()))
-    f.write(a)
-    f.write(b"\x00" * (off_b - f.tell()))
-    f.write(b)
-MACFAT
-chmod +x "$MAC_APP/Contents/MacOS/SwitchLink-Installer"
-rm -f installer/switchlink.nro
-
 echo "=== Built Portable Installers with latest switchlink.nro ==="
-ls -lh dist/SwitchLink-Installer-Linux-x86_64.AppImage dist/SwitchLink-Installer-Windows-x64.exe "$MAC_APP/Contents/MacOS/SwitchLink-Installer"
+ls -lh dist/SwitchLink-Installer-Linux-x86_64.AppImage dist/SwitchLink-Installer-Windows-x64.exe

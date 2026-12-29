@@ -5,6 +5,7 @@ cd "$ROOT"
 mkdir -p build-switch/host-tests
 python3 cmake/shortcut_characters.py build-switch
 python3 tests/test_rumble_worker.py
+python3 tests/test_settings.py
 /usr/bin/gcc -std=c11 -O2 -Wall -Wextra -Werror \
     -Ithird_party/ihslib/include -Ithird_party/ihslib/src \
     -c third_party/ihslib/src/session/channels/fec_decoder.c \
@@ -63,7 +64,8 @@ done
     -Isrc -Ibuild-switch -Ithird_party/ihslib/include -Ithird_party/ihslib/src \
     src/core/config.cpp src/core/i18n.cpp src/core/logger.cpp src/video/nal_inspector.cpp \
     src/core/shortcut_options.cpp src/core/shortcut_package.cpp src/core/game_icon.cpp src/core/icon_source.cpp src/core/cover_loader.cpp tests/test_shortcuts.cpp build-switch/host-tests/shortcut_template.o \
-    tests/main.cpp tests/test_client.cpp tests/test_config.cpp tests/test_i18n_logger.cpp \
+    src/bridge/protocol.cpp src/bridge/rendezvous.cpp src/bridge/transport.cpp tests/test_bridge.cpp \
+    tests/main.cpp tests/test_client.cpp tests/test_config.cpp tests/test_i18n_logger.cpp tests/test_release.cpp \
     tests/test_video_fec.cpp tests/test_artifacts_contracts.cpp tests/test_stability.cpp \
     build-switch/host-tests/fec_decoder.o \
     build-switch/host-tests/ihs_ip_posix.o \
@@ -78,6 +80,6 @@ done
     build-switch/host-tests/packet.o \
     build-switch/host-tests/impl_mbedtls.o \
     build-switch/host-tests/frame_crypto.o \
-    -lprotobuf-c -lmbedcrypto -lcurl -lpng -ljpeg -lz \
+    -lprotobuf-c -lmbedtls -lmbedx509 -lmbedcrypto -lcurl -lpng -ljpeg -lz \
     -o build-switch/host-tests/switchlink_tests
 exec build-switch/host-tests/switchlink_tests

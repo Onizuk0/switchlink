@@ -42,7 +42,7 @@ static size_t count_subseq(const std::vector<uint8_t>& hay, const std::vector<ui
 
 // Register individual validation test for EVERY .rgba asset in build-switch/romfs/
 static int reg_romfs_tests = []() {
-    const char* cats[3] = {"buttons", "flags", "icons"};
+    const char* cats[] = {"buttons", "flags", "icons", "qr"};
     for (const char* cat : cats) {
         fs::path dir = fs::path("build-switch/romfs") / cat;
         if (!fs::exists(dir)) continue;
@@ -61,6 +61,21 @@ static int reg_romfs_tests = []() {
                 SL_EXPECT(w >= 32 && w <= 512 && h >= 32 && h <= 512);
                 SL_EXPECT_EQ(b.size(), 8u + static_cast<size_t>(w) * h * 4u);
                 if (std::string(cat) == "buttons") { SL_EXPECT_EQ(w, 64u); SL_EXPECT_EQ(h, 64u); }
+                else if (std::string(cat) == "qr") {
+                    SL_EXPECT_EQ(w, 328u);
+                    SL_EXPECT_EQ(h, 328u);
+                    for (unsigned y = 0; y < h; ++y) {
+                        for (unsigned x = 0; x < w; ++x) {
+                            const auto offset = 8 + 4 * (y * w + x);
+                            const auto gray = b[offset];
+                            SL_EXPECT((gray == 0 || gray == 255) && b[offset + 1] == gray &&
+                                      b[offset + 2] == gray && b[offset + 3] == 255);
+                            if (x < 32 || y < 32 || x >= w - 32 || y >= h - 32)
+                                SL_EXPECT(gray == 255);
+                        }
+                    }
+                    SL_EXPECT(b[8 + 4 * (32 * w + 32)] == 0);
+                }
                 else { SL_EXPECT_EQ(w, 256u); SL_EXPECT_EQ(h, 256u); }
                 bool any_visible = false;
                 for (size_t i = 8 + 3; i < b.size(); i += 4) { if (b[i] > 16) { any_visible = true; break; } }
@@ -97,11 +112,14 @@ SL_TEST("Assets: every draw_icon(\"cat\",\"name\") in app_ui.cpp exists in RomFS
         if (!fs::exists(p)) throw sl_test::Failure("Missing RomFS icon: " + p.string());
     }
     SL_EXPECT(checked >= 15);
+    SL_EXPECT(fs::exists("build-switch/romfs/qr/github_issues.rgba"));
+    SL_EXPECT(fs::exists("build-switch/romfs/qr/tg.rgba"));
     const char* extra_icons[] = {
         "display-settings", "hd", "full-hd", "high-quality", "30fps", "60fps", "auto",
         "network-check", "stars", "panorama", "hevc", "desktop", "fix", "off", "sound",
         "overlay", "flash", "touch", "delete", "add", "check", "error", "info", "wifi-4-bar",
-        "update"
+        "update", "cast", "cast-pause", "feedback", "reconnect", "clock-loader", "wifi-3-bar",
+        "check-box", "controller", "box"
     };
     for (const char* name : extra_icons) {
         fs::path p = fs::path("build-switch/romfs/icons") / (std::string(name) + ".rgba");
@@ -202,7 +220,7 @@ SL_TEST("Contracts: DekoRenderer batch limits >= 2048 quads / 256 descriptors & 
     std::string fsrc = read_text("src/ui/shaders/quad.frag");
     SL_EXPECT(fsrc.find("mix(s0, s1, p.options.z)") != std::string::npos);
     std::string ui = read_text("src/ui/app_ui.cpp");
-    SL_EXPECT(ui.find("{i18n_.tr(\"row_bitrate\"),     bitrate_display_name(prof.bitrate_kbps), \"icons\", \"network-check\",    \"desc_bitrate\"}") != std::string::npos);
+    SL_EXPECT(ui.find("{i18n_.tr(\"row_bitrate\"),     bitrate_display_name(prof.bitrate_kbps), \"icons\", \"wifi-3-bar\",       \"desc_bitrate\"}") != std::string::npos);
     SL_EXPECT(ui.find("{i18n_.tr(\"row_update\"), update_val, \"icons\", \"update\", \"desc_update\"}") != std::string::npos);
 }
 
@@ -271,14 +289,21 @@ SL_TEST("Updater: parse_version and matches_release validate built switchlink.nr
     std::smatch m;
     SL_EXPECT(std::regex_search(cmake, m, std::regex(R"(project\(switchlink VERSION ([0-9]+\.[0-9]+\.[0-9]+))")));
     Version built_ver{};
-    SL_EXPECT(parse_version(m[1].str(), built_ver));
+    std::string label = "v" + m[1].str();
+    SL_EXPECT(std::regex_search(cmake, m, std::regex(R"re(set\(SWITCHLINK_CHANNEL "(alpha|beta)?")re")));
+    if (m[1].matched) label += "-" + m[1].str();
+    SL_EXPECT(parse_version(label, built_ver));
 
     const fs::path nro_path = "build-switch/switchlink.nro";
     const size_t nro_size = fs::file_size(nro_path);
     SL_EXPECT(matches_release(nro_path, nro_size, built_ver));
     SL_EXPECT(!matches_release(nro_path, nro_size - 1, built_ver));
     Version wrong_ver = built_ver;
-    wrong_ver[2] += 1;
+    wrong_ver.channel = built_ver.channel == switchlink::updater_detail::Channel::Stable
+        ? switchlink::updater_detail::Channel::Alpha : switchlink::updater_detail::Channel::Stable;
+    SL_EXPECT(!matches_release(nro_path, nro_size, wrong_ver));
+    wrong_ver = built_ver;
+    wrong_ver.patch += 1;
     SL_EXPECT(!matches_release(nro_path, nro_size, wrong_ver));
 }
 

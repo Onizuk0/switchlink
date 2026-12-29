@@ -6,8 +6,7 @@
 *.nacp
 *.dksh
 
-# Temporary installer payload & editor files
-/installer/switchlink.nro
+# Editor files
 .DS_Store
 *.swp
 *~

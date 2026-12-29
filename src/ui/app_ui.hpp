@@ -49,11 +49,16 @@ public:
     bool launch_home_game();
     void shutdown();
 
-    void set_connect_callback(std::function<void(uint64_t)> cb) { on_connect_ = std::move(cb); }
+    void set_connect_callback(std::function<void(uint64_t, bool)> cb) { on_connect_ = std::move(cb); }
     void set_scan_hosts_callback(std::function<void()> cb) { on_scan_hosts_ = std::move(cb); }
     void set_resume_discovery_callback(std::function<void()> cb) { on_resume_discovery_ = std::move(cb); }
     void set_stream_pin_requester(std::function<bool(bool&, std::string&)> cb) { on_take_pin_prompt_ = std::move(cb); }
     void set_stream_pin_submitter(std::function<void(const std::string&)> cb) { on_submit_stream_pin_ = std::move(cb); }
+    using BridgeCallback = std::function<bool(const SavedHost&, std::string_view)>;
+    void set_bridge_callbacks(BridgeCallback configure, std::function<const char*()> notice) {
+        on_bridge_ = std::move(configure);
+        bridge_notice_ = std::move(notice);
+    }
     void set_forget_host_callback(std::function<bool(const SavedHost&)> cb) { on_forget_host_ = std::move(cb); }
     void set_net_test_callback(std::function<void()> cb) { on_net_test_ = std::move(cb); }
     void set_disconnect_callback(std::function<void()> cb) { on_disconnect_ = std::move(cb); }
@@ -105,7 +110,7 @@ private:
     void start_fade_out_then(std::function<void()> action);
     void trigger_home_shortcut_install();
     void begin_connect_to_host(const std::string& ip, uint64_t game_id, bool check_first_time_offer);
-    void launch_stream_with_tutorial_check(uint64_t game_id);
+    void launch_stream_with_tutorial_check(uint64_t game_id, bool bridge_lan_test = false);
 
     const FontGroup& active_fonts() const;
     const FontGroup& fonts_for_lang(int lang_idx) const;
@@ -153,6 +158,16 @@ private:
     std::string filter_display_name(VideoFilter f) const;
     std::string bitrate_display_name(int kbps) const;
     void open_manual_ip_keyboard();
+    settings::BridgeSelection bridge_selection(int step = 0) const;
+    void cycle_bridge_host(int step);
+    void select_bridge_action();
+    void configure_bridge(const SavedHost& host);
+    void render_bridge();
+    void render_about();
+    enum class Prompt { None, Bridge, Update };
+    void respond_to_prompt(bool accept);
+    void render_prompt();
+    std::string route_label(const StreamStats& stats) const;
     void prompt_host_stream_pin(bool rejected, const std::string& host_name);
     bool poll_stream_sdl_events();
     void handle_side_menu_action(int btn);
@@ -251,7 +266,12 @@ private:
     bool show_applet_popup_ = false;
     bool show_desktop_fail_popup_ = false;
     SavedHost host_to_forget_;
+    bool unlink_bridge_only_ = false;
+    Prompt prompt_ = Prompt::None;
+    uint64_t bridge_host_id_ = 0;
+    uint64_t pairing_host_id_ = 0;
     uint64_t pending_stream_game_id_ = 0;
+    bool pending_bridge_lan_test_ = false;
     std::string log_clear_status_;
     std::string toast_text_;
     bool toast_bottom_ = false;
@@ -273,11 +293,13 @@ private:
     SDL_Rect btn_main_secondary_{}, btn_main_scan_{}, btn_main_home_{}, btn_main_settings_{};
     SDL_Rect btn_settings_back_{};
 
-    std::function<void(uint64_t)> on_connect_;
+    std::function<void(uint64_t, bool)> on_connect_;
     std::function<void()> on_scan_hosts_;
     std::function<void()> on_resume_discovery_;
     std::function<bool(bool&, std::string&)> on_take_pin_prompt_;
     std::function<void(const std::string&)> on_submit_stream_pin_;
+    BridgeCallback on_bridge_;
+    std::function<const char*()> bridge_notice_;
     std::function<bool(const SavedHost&)> on_forget_host_;
     std::function<void()> on_net_test_;
     std::function<void()> on_disconnect_;

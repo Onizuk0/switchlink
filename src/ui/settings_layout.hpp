@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/config.hpp"
+#include "core/routes.hpp"
 
 #include <span>
 #include <sstream>
@@ -11,11 +12,12 @@
 namespace switchlink {
 enum class SettingsTab {
     Root, App, Game, Handheld, Docked, Network, Language, Volume, Controls, Logs, Update,
-    AddApplication, AddGame, RemoveRecent
+    About, Bridge, BridgePair, AddApplication, AddGame, RemoveRecent
 };
 } // namespace switchlink
 
 namespace switchlink::settings {
+inline constexpr int kBridgeRow = 6;
 inline constexpr char kAddToHomeIcon[] = "add_to_home";
 
 struct Tile {
@@ -27,8 +29,8 @@ struct Tile {
 inline std::span<const Tile> tiles(SettingsTab page) {
     using enum SettingsTab;
     static constexpr Tile root[] = {
-        {Handheld, "stream_quality", "display-settings"}, {Network, "tab_network", "network-check"},
-        {App, "tab_app", "settings"}
+        {Handheld, "stream_quality", "display-settings"}, {Network, "tab_network", "wifi-4-bar"},
+        {App, "tab_app", "settings"}, {About, "about_title", "info"}
     };
     static constexpr Tile app[] = {
         {Language, "row_language", "language"}, {Volume, "volume_title", "sound"},
@@ -49,14 +51,19 @@ inline bool quality(SettingsTab page) {
     return page == SettingsTab::Handheld || page == SettingsTab::Docked;
 }
 
+inline int columns(SettingsTab page) { return page == SettingsTab::Root ? 4 : 3; }
+
 inline int move_tile(SettingsTab page, int focus, int dx, int dy) {
-    const int rows = static_cast<int>(tiles(page).size()) / 3;
+    const int cols = columns(page);
+    const int rows = static_cast<int>(tiles(page).size()) / cols;
     if (rows == 0) return focus;
-    return ((focus / 3 + dy + rows) % rows) * 3 + (focus % 3 + dx + 3) % 3;
+    return ((focus / cols + dy + rows) % rows) * cols + (focus % cols + dx + cols) % cols;
 }
 
 struct Parent { SettingsTab page; int focus; };
 inline Parent parent(SettingsTab page, bool game) {
+    if (page == SettingsTab::Bridge) return {SettingsTab::Network, kBridgeRow};
+    if (page == SettingsTab::BridgePair) return {SettingsTab::Bridge, 0};
     if (quality(page) && game) return {SettingsTab::Game, 0};
     if (page == SettingsTab::Docked) page = SettingsTab::Handheld;
     for (auto group : {SettingsTab::Root, SettingsTab::App}) {
@@ -69,6 +76,34 @@ inline Parent parent(SettingsTab page, bool game) {
     return {SettingsTab::Root, 0};
 }
 
+
+inline bool bridge_page(SettingsTab page) {
+    return page == SettingsTab::Bridge || page == SettingsTab::BridgePair;
+}
+
+// Discovery can reorder the saved list. Anchor the carousel by Steam ID,
+// without changing the PC used for normal launches while browsing.
+struct BridgeSelection {
+    const SavedHost* host{};
+    int index{}, count{};
+};
+
+inline BridgeSelection bridge_selection(const AppConfig& config, const Routes& routes,
+                                        bool pairing, uint64_t preferred, int step = 0) {
+    std::vector<const SavedHost*> candidates;
+    int index = 0;
+    for (const auto& host : config.saved_hosts) {
+        if (!host.client_id || !host.paired || host.port == 27047 || host.ip.empty() ||
+            config.forgotten_host_ids.contains(host.client_id) ||
+            routes.get(host.client_id).linked == pairing) continue;
+        if (host.client_id == preferred) index = static_cast<int>(candidates.size());
+        candidates.push_back(&host);
+    }
+    const int count = static_cast<int>(candidates.size());
+    if (!count) return {};
+    index = (index + step + count) % count;
+    return {candidates[index], index, count};
+}
 
 inline const char* warning_key(const StreamProfile& profile, std::string_view description) {
     const bool high_bitrate = profile.bitrate_kbps > AppConfig::kRecommendedMaxBitrateKbps;

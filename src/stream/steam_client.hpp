@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/config.hpp"
+#include "bridge/connector.hpp"
 #include "core/game_icon.hpp"
 #include "core/i18n.hpp"
 #include "core/logger.hpp"
@@ -44,12 +45,14 @@ public:
     SteamClient(const SteamClient&) = delete;
     SteamClient& operator=(const SteamClient&) = delete;
 
-    bool start_connect(uint64_t game_id = 0);
+    bool start_connect(uint64_t game_id = 0, bool bridge_lan_test = false);
     bool wake_host(const SavedHost& host);
     bool forget_host(const SavedHost& host);
     bool start_discovery_only(bool show_forgotten = false);
     bool ping_manual_ip(const std::string& ip);
     bool start_network_test();
+    bool configure_bridge(const SavedHost& host, std::string_view code);
+    const char* take_bridge_notice() { return std::exchange(bridge_notice_, nullptr); }
     void stop();
 
     void tick();
@@ -73,8 +76,14 @@ public:
     void submit_stream_pin(const std::string& pin);
 
 private:
-    bool init_ihs_client(uint64_t game_id = 0);
-    bool start_connect_attempt(uint64_t game_id);
+    bool init_ihs_client(uint64_t game_id = 0, bool bridge_lan_test = false);
+    bool create_client();
+    void close_client();
+    void arm_bridge();
+    bool begin_bridge();
+    void tick_bridge();
+    void fail_bridge(const char* reason);
+    bool start_connect_attempt(uint64_t game_id, bool bridge_lan_test = false);
     void stop_transport();
     void destroy_session();
     void tick_reconnect();
@@ -148,6 +157,14 @@ private:
     TelemetryStore& telemetry_;
     const I18n& i18n_;
     VideoDecoder decoder_;
+
+    bridge::Connector connector_;
+    std::unique_ptr<bridge::Tunnel> tunnel_;
+    std::chrono::steady_clock::time_point fallback_at_{}, bridge_deadline_{};
+    const char* bridge_notice_ = nullptr;
+    uint32_t local_ip_ = 0, local_mask_ = 0;
+    bool tested_bridge_ = false;
+    bool bridge_lan_test_ = false;
 
     uint64_t device_id_ = 0;
     uint8_t secret_key_[32]{};

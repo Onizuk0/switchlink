@@ -227,7 +227,8 @@ bool poll_switch_sixaxis(IHS_Session* session, SDL_JoystickID instance_id, Logge
 } // namespace
 
 SteamClient::SteamClient(AppConfig& config, Logger& logger, TelemetryStore& telemetry, const I18n& i18n)
-    : config_(config), logger_(logger), telemetry_(telemetry), i18n_(i18n), decoder_(&logger) {
+    : config_(config), logger_(logger), telemetry_(telemetry), i18n_(i18n), decoder_(&logger),
+      connector_(Platform::data_dir(), [&logger](const std::string& line) { logger.info(line); }) {
     g_ihs_logger = &logger_;
     IHS_Init();
     load_or_create_identity();
@@ -495,7 +496,7 @@ void SteamClient::close_audio() {
     last_audio_resample_ppm_.store(0, std::memory_order_relaxed);
 }
 
-bool SteamClient::init_ihs_client(uint64_t game_id) {
+bool SteamClient::init_ihs_client(uint64_t game_id, bool bridge_lan_test) {
     stop_transport();
 
     active_game_id_ = game_id;
@@ -527,6 +528,16 @@ bool SteamClient::init_ihs_client(uint64_t game_id) {
     client_cfg_.secretKey = secret_key_;
     client_cfg_.deviceName = "SwitchLink";
 
+    client_cfg_.transport = nullptr;
+    uint32_t gw = 0, d1 = 0, d2 = 0;
+    local_ip_ = local_mask_ = 0;
+    nifmGetCurrentIpConfigInfo(&local_ip_, &local_mask_, &gw, &d1, &d2);
+    bridge_lan_test_ = bridge_lan_test;
+    // The diagnostic opens only a DTLS tunnel. Start IHS after READY.
+    return bridge_lan_test || create_client();
+}
+
+bool SteamClient::create_client() {
     client_ = IHS_ClientCreate(&client_cfg_);
     if (!client_) {
         logger_.error("IHS_ClientCreate failed");
@@ -580,6 +591,11 @@ void SteamClient::ping_saved_hosts() {
 bool SteamClient::start_discovery_only(bool show_forgotten) {
     reconnect_attempts_ = 0;
     if (!init_ihs_client()) return false;
+    telemetry_.routes.reset();
+    for (const auto& host : config_.saved_hosts) {
+        if (host.client_id && host.paired)
+            telemetry_.routes.link(host.client_id, connector_.linked(host.client_id, device_id_));
+    }
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         host_locked_ = false;
@@ -664,11 +680,12 @@ bool SteamClient::start_network_test() {
         return false;
     }
     ping_saved_hosts();
+    arm_bridge();
     logger_.info("Started 20-second Network Benchmark discovery");
     return true;
 }
 
-bool SteamClient::start_connect(uint64_t game_id) {
+bool SteamClient::start_connect(uint64_t game_id, bool bridge_lan_test) {
     reconnect_attempts_ = 0;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
@@ -677,17 +694,17 @@ bool SteamClient::start_connect(uint64_t game_id) {
         has_pin_target_host_ = false;
     }
     stream_pin_needed_.store(false);
-    return start_connect_attempt(game_id);
+    return start_connect_attempt(game_id, bridge_lan_test);
 }
 
-bool SteamClient::start_connect_attempt(uint64_t game_id) {
+bool SteamClient::start_connect_attempt(uint64_t game_id, bool bridge_lan_test) {
     net_test_mode_.store(false);
     net_test_stop_requested_.store(false);
     host_disconnected_.store(false);
     desktop_capture_failed_.store(false);
     pending_game_id_ = game_id;
     config_.sync_legacy_from_active();
-    if (!init_ihs_client(game_id)) return false;
+    if (!init_ihs_client(game_id, bridge_lan_test)) return false;
 
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
@@ -706,6 +723,20 @@ bool SteamClient::start_connect_attempt(uint64_t game_id) {
         st.status_text = i18n_.tr(reconnect_attempts_ ? "status_reconnecting" : "status_searching");
     });
 
+    if (bridge_lan_test) {
+        const auto* selected = config_.selected_host();
+        in_addr peer{};
+        if (!selected || !requested_host_id_ || !requested_host_was_paired_ || requested_host_port_ == 27047 ||
+            forgotten_host_ids_.contains(requested_host_id_) ||
+            inet_pton(AF_INET, selected->ip.c_str(), &peer) != 1 ||
+            !lan_test_peer(ntohl(local_ip_), ntohl(local_mask_), ntohl(peer.s_addr))) {
+            fail_bridge("bridge_need_lan");
+            return false;
+        }
+        requested_host_ip_ = selected->ip;
+        return begin_bridge();
+    }
+
     if (!IHS_ClientStartDiscovery(client_, 2000)) {
         logger_.error(std::string("IHS_ClientStartDiscovery failed: ") + IHS_ClientError(client_));
         telemetry_.modify([this](StreamStats& st) {
@@ -715,6 +746,7 @@ bool SteamClient::start_connect_attempt(uint64_t game_id) {
     }
 
     ping_saved_hosts();
+    arm_bridge();
     logger_.info("Started Steam LAN discovery for connection (target IP=" +
                  (config_.selected_host_ip.empty() ? std::string("auto") : config_.selected_host_ip) + ")");
     return true;
@@ -753,6 +785,7 @@ bool SteamClient::forget_host(const SavedHost& host) {
     config_ = std::move(updated);
 
     if (host.client_id) {
+        if (!connector_.forget(host.client_id)) logger_.warn("Cannot delete Bridge credential");
         std::error_code error;
         std::filesystem::remove(host_key_path(Platform::data_dir(), host.client_id), error);
         if (error) logger_.warn("Could not delete the old host key: " + error.message());
@@ -795,6 +828,135 @@ void SteamClient::destroy_session() {
     }
 }
 
+void SteamClient::close_client() {
+    if (client_) {
+        IHS_ClientStopDiscovery(client_);
+        IHS_ClientStop(client_);
+        IHS_ClientThreadedJoin(client_);
+        IHS_ClientDestroy(client_);
+        client_ = nullptr;
+    }
+}
+
+bool SteamClient::configure_bridge(const SavedHost& host, std::string_view code) {
+    if (connector_.busy() || tunnel_ || session_ || !host.client_id || !host.paired) return false;
+    if (code.empty()) {
+        if (!connector_.forget(host.client_id)) return false;
+        telemetry_.routes.link(host.client_id, false);
+        bridge_notice_ = "bridge_removed";
+        return true;
+    }
+    // The keyboard applet can suspend discovery for longer than the tile's 5 s TTL.
+    // The UI checked freshness before showing it. Recheck the current subnet here.
+    uint32_t ip = 0, mask = 0, gw = 0, d1 = 0, d2 = 0;
+    in_addr target{};
+    if (host.port == 27047 || telemetry_.routes.get(host.client_id).direct != Route::Lan ||
+        R_FAILED(nifmGetCurrentIpConfigInfo(&ip, &mask, &gw, &d1, &d2)) || !ip || !mask ||
+        inet_pton(AF_INET, host.ip.c_str(), &target) != 1 || ((ip ^ target.s_addr) & mask)) return false;
+    return connector_.begin(host.client_id, device_id_, host.ip, code);
+}
+
+void SteamClient::arm_bridge() {
+    if (requested_host_was_paired_ && !forgotten_host_ids_.contains(requested_host_id_) &&
+        connector_.linked(requested_host_id_, device_id_)) {
+        fallback_at_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(1800);
+    }
+}
+
+bool SteamClient::begin_bridge() {
+    telemetry_.modify([this](StreamStats& st) {
+        st.route = bridge_lan_test_ ? Route::BridgeLanTest : Route::Bridge;
+        st.status_text = i18n_.tr("bridge_connecting");
+    });
+    if (net_test_mode_.load()) telemetry_.modify_net_test([this](NetTestStats& nt) {
+        nt.status_text = i18n_.tr("bridge_connecting");
+    });
+    if (connector_.begin(requested_host_id_, device_id_, requested_host_ip_, {}, bridge_lan_test_)) return true;
+    fail_bridge("bridge_failed");
+    return false;
+}
+
+void SteamClient::fail_bridge(const char* reason) {
+    if (bridge_lan_test_ && std::string_view(reason) == "bridge_failed") reason = "bridge_test_failed";
+    logger_.warn(std::string("[Bridge] stop=") + reason);
+    logger_.flush();
+    stop_transport();
+    const auto msg = i18n_.tr(reason);
+    telemetry_.modify([&](StreamStats& st) { st.status_text = msg; });
+    if (net_test_mode_.exchange(false)) {
+        telemetry_.modify_net_test([&](NetTestStats& nt) {
+            nt.active = false;
+            nt.failed = true;
+            nt.status_text = msg;
+        });
+    }
+    if (reconnect_attempts_) session_lost_.store(true);
+}
+
+void SteamClient::tick_bridge() {
+    using namespace std::chrono;
+    const auto now = steady_clock::now();
+    if (fallback_at_ != steady_clock::time_point{} && now >= fallback_at_) {
+        fallback_at_ = {};
+        {
+            // A late LAN callback either wins the selection or sees a disarmed client.
+            std::lock_guard lock(state_mutex_);
+            if (!connect_on_discover_ || host_locked_) return;
+            connect_on_discover_ = false;
+        }
+        close_client();
+        logger_.info("[Bridge] Steam discovery timeout (1800 ms), starting Internet fallback");
+        if (!begin_bridge()) return;
+    }
+    if (connector_.done()) {
+        auto connected = connector_.finish();
+        if (connector_.pairing()) {
+            if (connected) telemetry_.routes.link(connector_.host(), true);
+            bridge_notice_ = connected ? "bridge_paired" : "bridge_pair_failed";
+            return;
+        }
+        if (!connected) return fail_bridge("bridge_failed");
+        tunnel_ = std::move(connected);
+        client_cfg_.transport = tunnel_->adapter();
+        // The outer endpoint never enters the saved LAN address or the IHS identity.
+        if (!create_client()) return fail_bridge("bridge_failed");
+        {
+            std::lock_guard lock(state_mutex_);
+            connect_on_discover_ = true;
+            host_locked_ = false;
+        }
+        telemetry_.modify([this](StreamStats& st) {
+            st.ping_ms = tunnel_->initial_rtt();
+            st.status_text = i18n_.tr("bridge_steam");
+        });
+        if (net_test_mode_.load()) telemetry_.modify_net_test([this](NetTestStats& nt) {
+            nt.status_text = i18n_.tr("bridge_steam");
+        });
+        logger_.info("[Bridge] Starting Steam discovery through DTLS (6000 ms)");
+        bridge_deadline_ = steady_clock::now() + seconds(6);
+        if (!IHS_ClientStartDiscovery(client_, 750)) return fail_bridge("bridge_failed");
+    }
+    if (tunnel_ && tunnel_->failed()) {
+        if (!session_ || net_test_mode_.load() || !session_had_video_.load())
+            return fail_bridge("bridge_failed");
+        session_lost_.store(true);
+        return;
+    }
+    if (tunnel_ && !session_ && now >= bridge_deadline_) {
+        bool missing;
+        {
+            std::lock_guard lock(state_mutex_);
+            missing = !host_locked_;
+            if (missing) connect_on_discover_ = false;
+        }
+        if (missing) {
+            logger_.warn("[Bridge] Steam discovery timeout, no matching Status");
+            return fail_bridge("bridge_no_steam");
+        }
+        bridge_deadline_ = steady_clock::time_point::max();
+    }
+}
+
 void SteamClient::stop_transport() {
     stop_switch_sixaxis();
     destroy_session();
@@ -809,13 +971,17 @@ void SteamClient::stop_transport() {
     decoder_.shutdown();
     close_audio();
 
-    if (client_) {
-        IHS_ClientStopDiscovery(client_);
-        IHS_ClientStop(client_);
-        IHS_ClientThreadedJoin(client_);
-        IHS_ClientDestroy(client_);
-        client_ = nullptr;
-    }
+    close_client();
+    if (connector_.busy() && connector_.pairing()) bridge_notice_ = "bridge_pair_cancelled";
+    connector_.stop();
+    tunnel_.reset();
+    client_cfg_.transport = nullptr;
+    fallback_at_ = bridge_deadline_ = {};
+    bridge_lan_test_ = false;
+    telemetry_.modify([](StreamStats& st) {
+        st.route = Route::Unknown;
+        st.ping_ms = 0;
+    });
 
     {
         std::lock_guard<std::mutex> lock(frame_mutex_);
@@ -898,7 +1064,7 @@ void SteamClient::tick_reconnect() {
             if (idle < 2000 || (idle < 12000 && !offline())) return;
             logger_.warn("Stream stopped receiving packets for " + std::to_string(idle) + " ms");
         }
-        if (!config_.auto_reconnect || (!had_video && !reconnect_attempts_) || reconnect_attempts_ >= 3) {
+        if (bridge_lan_test_ || !config_.auto_reconnect || (!had_video && !reconnect_attempts_) || reconnect_attempts_ >= 3) {
             if (reconnect_attempts_) logger_.warn("Reconnect attempts exhausted");
             finish();
             return;
@@ -930,7 +1096,7 @@ void SteamClient::tick_reconnect() {
     ++reconnect_attempts_;
     logger_.info("Reconnect attempt " + std::to_string(reconnect_attempts_) + "/3");
     const bool started = start_connect_attempt(pending_game_id_);
-    reconnect_deadline_ = steady_clock::now() + (started ? seconds(10) : seconds(2));
+    reconnect_deadline_ = steady_clock::now() + (started ? seconds(fallback_at_ == steady_clock::time_point{} ? 10 : 32) : seconds(2));
 }
 
 void SteamClient::tick() {
@@ -939,12 +1105,18 @@ void SteamClient::tick() {
     low_latency_audio_.store(low_lat_aud, std::memory_order_relaxed);
     if (session_) {
         IHS_SessionSetLowLatencyAudio(session_, low_lat_aud);
+        if (net_test_mode_.load() && tunnel_) {
+            IHS_SessionNetworkHealth health{};
+            if (IHS_SessionGetNetworkHealth(session_, &health))
+                telemetry_.modify([&](StreamStats& st) { st.ping_ms = health.pingMs; });
+        }
     }
     if (net_test_stop_requested_.exchange(false)) {
         net_test_mode_.store(false);
         stop();
         return;
     }
+    tick_bridge();
     tick_reconnect();
     if (host_disconnected_.load() || waiting_for_network_) return;
     IHS_SessionInfo info{};
@@ -1011,13 +1183,7 @@ void SteamClient::tick() {
 
     // D-A103: Close discovery IHS_Client before opening the media IHS_Session
     // so the discovery UDP socket and thread do not compete for Switch bsd:u resources.
-    if (client_) {
-        IHS_ClientStopDiscovery(client_);
-        IHS_ClientStop(client_);
-        IHS_ClientThreadedJoin(client_);
-        IHS_ClientDestroy(client_);
-        client_ = nullptr;
-    }
+    close_client();
 
     destroy_session();
     if (hid_provider_) {
@@ -1027,6 +1193,7 @@ void SteamClient::tick() {
 
     video_started_ = false;
     session_connected_at_ = {};
+    if (tunnel_) tunnel_->set_session_port(info.address.port);
     session_ = IHS_SessionCreate(&client_cfg_, &info);
     {
         volatile uint8_t* isk = info.sessionKey;
@@ -1421,7 +1588,10 @@ void SteamClient::request_streaming(const IHS_HostInfo& host) {
                  "@" + std::to_string(req.maxFps) + ", " +
                  std::to_string(prof.bitrate_kbps) + " kbps, mode=" +
                  AppConfig::launch_mode_to_string(requested_launch_mode_) + ")");
-    IHS_ClientStreamingRequest(client_, &host, &req);
+    if (!IHS_ClientStreamingRequest(client_, &host, &req) && client_cfg_.transport) {
+        logger_.warn("[Bridge] Failed to start Steam launch request");
+        on_stream_failed(client_, &host, IHS_StreamingFailed, this);
+    }
 }
 
 void SteamClient::request_pairing(IHS_Client* client, const IHS_HostInfo& host) {
@@ -1439,6 +1609,15 @@ void SteamClient::request_pairing(IHS_Client* client, const IHS_HostInfo& host) 
 void SteamClient::on_discovered(IHS_Client* client, const IHS_HostInfo* host, void* context) {
     auto* self = static_cast<SteamClient*>(context);
     if (!host) return;
+    const bool remote = self->client_cfg_.transport != nullptr;
+    if (remote && (host->clientId != self->requested_host_id_ ||
+                   host->address.port != bridge::kSteamPort)) return;
+    uint32_t ip4 = 0;
+    std::memcpy(&ip4, host->address.ip.v4.data, sizeof(ip4));
+    const bool local = self->local_mask_ && ((ip4 ^ self->local_ip_) & self->local_mask_) == 0;
+    const Route route = remote ? (self->bridge_lan_test_ ? Route::BridgeLanTest : Route::Bridge)
+                               : local ? Route::Lan : Route::Direct;
+    if (!remote) self->telemetry_.routes.observed(host->clientId, route);
 
     char* ip_str = IHS_IPAddressToString(&host->address.ip);
     const std::string ip = ip_str ? ip_str : "";
@@ -1455,7 +1634,7 @@ void SteamClient::on_discovered(IHS_Client* client, const IHS_HostInfo* host, vo
         sh.ip = ip;
         sh.client_id = host->clientId;
         sh.port = host->address.port;
-        if (!self->connect_on_discover_ && self->unicast_probed_ips_.insert(ip).second) {
+        if (!remote && !self->connect_on_discover_ && self->unicast_probed_ips_.insert(ip).second) {
             probe_sibling_ports = true;
         }
         if (forgotten && !self->show_forgotten_hosts_ &&
@@ -1474,7 +1653,7 @@ void SteamClient::on_discovered(IHS_Client* client, const IHS_HostInfo* host, vo
             self->session_host_ip_ = ip;
             should_connect = true;
         }
-        self->config_updates_.push_back([sh = std::move(sh), should_connect](AppConfig& config) {
+        if (!remote) self->config_updates_.push_back([sh = std::move(sh), should_connect](AppConfig& config) {
             const auto* previous = config.find_saved_host(sh.ip, sh.client_id);
             bool changed = !previous || previous->ip != sh.ip || previous->hostname != sh.hostname ||
                            (sh.port != 0 && previous->port != sh.port);
@@ -1496,6 +1675,7 @@ void SteamClient::on_discovered(IHS_Client* client, const IHS_HostInfo* host, vo
         return;
     }
 
+    if (remote) self->logger_.info("[Bridge] Steam Status matched, requesting stream");
     // Keep the legacy key available to previously paired hosts during migration.
     if (forgotten || !read_host_key(Platform::data_dir(), host->clientId, self->device_id_, self->secret_key_)) {
         if (!forgotten && self->requested_host_was_paired_) {
@@ -1507,9 +1687,11 @@ void SteamClient::on_discovered(IHS_Client* client, const IHS_HostInfo* host, vo
     IHS_ClientUpdateSecretKey(client, self->secret_key_);
     IHS_ClientStopDiscovery(client);
 
-    self->telemetry_.modify([self, host, ip](StreamStats& st) {
+    self->telemetry_.modify([self, host, ip, route](StreamStats& st) {
+        st.route = route;
         st.host_name = host->hostname;
-        st.status_text = std::string(host->hostname) + " (" + ip + ") — " + self->i18n_.tr("status_found_connecting");
+        st.status_text = std::string(host->hostname) + (via_bridge(route) ? "" : " (" + ip + ")") +
+                         " — " + self->i18n_.tr("status_found_connecting");
     });
 
     if (forgotten) self->request_pairing(client, *host);
@@ -1589,10 +1771,11 @@ void SteamClient::on_stream_success(IHS_Client* client, const IHS_HostInfo* host
         on_stream_failed(client, host, IHS_StreamingFailed, context);
         return;
     }
+    if (self->client_cfg_.transport) self->logger_.info("[Bridge] Steam session granted");
     self->logger_.info("Streaming request granted by host! Preparing session...");
     const bool key_saved = self->save_identity(client);
 
-    if (host) {
+    if (host && !self->client_cfg_.transport) {
         char* ip_str = IHS_IPAddressToString(&host->address.ip);
         if (ip_str) {
             SavedHost sh;
@@ -1633,6 +1816,16 @@ void SteamClient::on_stream_failed(IHS_Client* client, const IHS_HostInfo* host,
     auto* self = static_cast<SteamClient*>(context);
     self->logger_.warn("Streaming request returned result=" + std::to_string(static_cast<int>(result)));
 
+    if (result == IHS_StreamingUnauthorized && self->client_cfg_.transport) {
+        const auto msg = self->i18n_.tr("bridge_repair");
+        self->telemetry_.modify([&](StreamStats& st) { st.status_text = msg; });
+        if (self->net_test_mode_.load()) self->telemetry_.modify_net_test([&](NetTestStats& nt) {
+            nt.active = false;
+            nt.failed = true;
+            nt.status_text = msg;
+        });
+        return;
+    }
     if (result == IHS_StreamingUnauthorized && host) {
         self->request_pairing(client, *host);
         return;
@@ -1697,10 +1890,10 @@ void SteamClient::on_session_configuring(IHS_Session* /*session*/, IHS_SessionCo
     config->lowLatencyVideo = self->requested_low_latency_video_;
     config->lowLatencyAudio = self->low_latency_audio_.load(std::memory_order_relaxed);
     const bool docked = AppConfig::is_docked_now();
-    uint32_t auto_cap_kbps = docked ? 35000u : 28000u;
+    uint32_t auto_cap_kbps = self->client_cfg_.transport ? 8000u : (docked ? 35000u : 28000u);
     {
         std::lock_guard<std::mutex> lock(self->state_mutex_);
-        if (self->tested_bitrate_limit_kbps_ > 0 &&
+        if (self->tested_bitrate_limit_kbps_ > 0 && self->tested_bridge_ == bool(self->client_cfg_.transport) &&
             self->session_host_ip_ == self->tested_host_ip_ &&
             docked == self->network_test_docked_) {
             auto_cap_kbps = self->tested_bitrate_limit_kbps_;
@@ -1777,6 +1970,7 @@ void SteamClient::tick_stream_governor() {
         return;
     }
 
+    telemetry_.modify([&](StreamStats& st) { st.ping_ms = cur.pingMs; });
     const uint64_t cur_drops = total_frames_dropped_.load(std::memory_order_relaxed);
     const uint64_t cur_aud_und = audio_underruns_.load(std::memory_order_relaxed);
     const uint64_t cur_aud_plc = audio_plc_frames_.load(std::memory_order_relaxed);
@@ -2017,8 +2211,8 @@ int SteamClient::on_video_start(IHS_Session* /*session*/, const IHS_StreamVideoC
             const uint64_t now_ms = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::milliseconds>(now_tp.time_since_epoch()).count());
             const bool docked = AppConfig::is_docked_now();
-            uint32_t auto_cap_kbps = docked ? 35000u : 28000u;
-            if (self->tested_bitrate_limit_kbps_ > 0 &&
+            uint32_t auto_cap_kbps = self->client_cfg_.transport ? 8000u : (docked ? 35000u : 28000u);
+            if (self->tested_bitrate_limit_kbps_ > 0 && self->tested_bridge_ == bool(self->client_cfg_.transport) &&
                 self->session_host_ip_ == self->tested_host_ip_ &&
                 docked == self->network_test_docked_) {
                 auto_cap_kbps = self->tested_bitrate_limit_kbps_;
@@ -2494,7 +2688,11 @@ void SteamClient::net_test_worker_loop(std::string host_ip, uint16_t session_por
         const auto step_t0 = std::chrono::steady_clock::now();
         if (tick_100ms % 3 == 1 && overload_streak == 0) {
             double rtt = -1.0;
-            if (udp_ping_supported) {
+            if (client_cfg_.transport) {
+                // No separate UDP/TCP probes to the saved private address on a foreign network.
+                const double ping = telemetry_.snapshot().ping_ms;
+                if (ping > 0) rtt = ping;
+            } else if (udp_ping_supported) {
                 rtt = measure_udp_rtt_ms(host_ip, session_port, ping_seq++);
                 if (rtt >= 0.0) {
                     udp_ping_verified = true;
@@ -2685,6 +2883,7 @@ void SteamClient::net_test_worker_loop(std::string host_ip, uint16_t session_por
         if (steady_samples.size() >= 5 && result.sustained_mbps >= 4.0 && !host_ip.empty() &&
             AppConfig::is_docked_now() == started_docked) {
             std::lock_guard<std::mutex> lock(state_mutex_);
+            tested_bridge_ = client_cfg_.transport != nullptr;
             tested_host_ip_ = host_ip;
             network_test_completed_ = std::chrono::steady_clock::now();
             tested_bitrate_limit_kbps_ = std::min(45000u, static_cast<uint32_t>(result.sustained_mbps * 820.0));

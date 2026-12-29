@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/config.hpp"
+#include "core/routes.hpp"
 #include "video/nal_inspector.hpp"
 
 #include <cstdint>
@@ -10,6 +11,8 @@
 namespace switchlink {
 
 struct StreamStats {
+    Route route = Route::Unknown;
+    double ping_ms = 0.0;
     bool streaming = false;
     std::string host_name;
     std::string status_text = "Ready";
@@ -85,6 +88,7 @@ struct NetTestStats {
 
 class TelemetryStore {
 public:
+    Routes routes;
     StreamStats snapshot() const {
         std::lock_guard<std::mutex> lock(mutex_);
         return stats_;

@@ -1,5 +1,17 @@
 cmake_minimum_required(VERSION 3.22)
-project(switchlink VERSION 1.6.1 LANGUAGES C CXX)
+project(switchlink VERSION 1.7.0 LANGUAGES C CXX)
+set(SWITCHLINK_CHANNEL "alpha") # alpha, beta or empty for a stable release
+set(SWITCHLINK_VERSION "v${PROJECT_VERSION}")
+if(SWITCHLINK_CHANNEL)
+    if(NOT SWITCHLINK_CHANNEL MATCHES "^(alpha|beta)$")
+        message(FATAL_ERROR "Unknown SwitchLink release channel")
+    endif()
+    string(APPEND SWITCHLINK_VERSION "-${SWITCHLINK_CHANNEL}")
+endif()
+string(LENGTH "${SWITCHLINK_VERSION}" version_length)
+if(version_length GREATER 15)
+    message(FATAL_ERROR "SwitchLink version must fit the NACP display version field")
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -11,6 +23,18 @@ foreach(dependency ihslib/CMakeLists.txt protobuf-c/protobuf-c/protobuf-c.c)
     endif()
 endforeach()
 find_package(Git REQUIRED)
+execute_process(COMMAND "${GIT_EXECUTABLE}" rev-parse --short=10 HEAD
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    OUTPUT_VARIABLE SWITCHLINK_REVISION OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+if(NOT SWITCHLINK_REVISION)
+    set(SWITCHLINK_REVISION "—")
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git/HEAD")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS .git/HEAD)
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/.git/HEAD" head_ref)
+    if(head_ref MATCHES "^ref: ([^\n]+)")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ".git/${CMAKE_MATCH_1}")
+    endif()
+endif()
 # Upgrade an already-patched 1.4.1 / 1.5.1 dependency before checking the full patch.
 # A clean checkout or an upgraded dependency does not match these hunks.
 foreach(ihslib_upgrade IN ITEMS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ihslib-high-fps-upgrade.patch"
@@ -18,6 +42,7 @@ foreach(ihslib_upgrade IN ITEMS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ihslib-
                                 "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ihslib-security-upgrade.patch"
                                 "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ihslib-game-icon-upgrade.patch"
                                 "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ihslib-pin-retry-upgrade.patch"
+                                "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ihslib-bridge-upgrade.patch"
                                 "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ihslib-rumble-upgrade.patch")
     execute_process(
         COMMAND "${GIT_EXECUTABLE}" apply --check --directory=third_party/ihslib "${ihslib_upgrade}"
@@ -127,6 +152,9 @@ add_library(switchlink_core STATIC
     src/core/platform.cpp
     src/video/nal_inspector.cpp
     src/video/video_decoder.cpp
+    src/bridge/protocol.cpp
+    src/bridge/rendezvous.cpp
+    src/bridge/transport.cpp
     src/stream/steam_client.cpp
 )
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS cmake/shortcut_characters.py)
@@ -134,7 +162,8 @@ execute_process(COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/cmake/shortcut_char
     "${CMAKE_CURRENT_BINARY_DIR}" COMMAND_ERROR_IS_FATAL ANY)
 target_include_directories(switchlink_core PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 target_include_directories(switchlink_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_compile_definitions(switchlink_core PUBLIC SWITCHLINK_VERSION="${PROJECT_VERSION}")
+target_compile_definitions(switchlink_core PUBLIC
+    SWITCHLINK_VERSION="${SWITCHLINK_VERSION}" SWITCHLINK_REVISION="${SWITCHLINK_REVISION}")
 target_link_libraries(switchlink_core PUBLIC
     PkgConfig::FFMPEG
     PkgConfig::OPUS
@@ -159,16 +188,17 @@ target_link_libraries(switchlink PRIVATE
 )
 target_compile_options(switchlink PRIVATE -Wall -Wextra -Werror -Wno-unknown-pragmas)
 
+file(GLOB switchlink_art CONFIGURE_DEPENDS assets/icons/*.png assets/qr/*.png)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     cmake/prepare_assets.py assets/ico_64x64_nobg.png assets/ico_512x512.png
-    assets/icons/language_512x512.png assets/icons/add_to_home_512x512.png)
+    ${switchlink_art})
 execute_process(COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/cmake/prepare_assets.py"
     "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}" COMMAND_ERROR_IS_FATAL ANY)
 
 nx_generate_nacp(switchlink.nacp
     NAME "SwitchLink"
     AUTHOR "ixenet"
-    VERSION "${PROJECT_VERSION}"
+    VERSION "${SWITCHLINK_VERSION}"
 )
 nx_create_nro(switchlink
     NACP switchlink.nacp
@@ -190,6 +220,6 @@ add_custom_target(switchlink_installers ALL
     COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/installer/build_installers.sh"
     DEPENDS switchlink_tests switchlink_nro
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    COMMENT "Packaging portable Linux/Windows/macOS installers with latest switchlink.nro"
+    COMMENT "Packaging portable Linux and Windows installers with latest switchlink.nro"
     USES_TERMINAL
 )

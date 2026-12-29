@@ -1,9 +1,10 @@
 #pragma once
 
+#include "core/github_releases.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -11,16 +12,38 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 
 namespace switchlink {
 
-enum class UpdateStatus { Idle, Checking, Downloading, Current, Installed, Failed };
+enum class UpdateStatus { Idle, Checking, AwaitingConfirmation, Downloading, Current, Installed, Failed };
 
 class Logger;
 
 namespace updater_detail {
 
-using Version = std::array<unsigned, 3>;
+// A preview approval is single-use and bound to the displayed release.
+class ReleaseOffer {
+public:
+    UpdateStatus consider(const Version& current, const Release& release) {
+        pending_.reset();
+        if (release.version <= current) return UpdateStatus::Current;
+        if (!release.needs_confirmation()) return UpdateStatus::Downloading;
+        pending_ = release;
+        return UpdateStatus::AwaitingConfirmation;
+    }
+
+    std::string label() const { return pending_ ? pending_->version.label() : std::string{}; }
+
+    std::optional<Release> respond(bool accept) {
+        auto release = std::exchange(pending_, std::nullopt);
+        if (!accept) return {};
+        return release;
+    }
+
+private:
+    std::optional<Release> pending_;
+};
 
 inline uint64_t read_le(const uint8_t* bytes, size_t size) {
     uint64_t value = 0;
@@ -28,22 +51,7 @@ inline uint64_t read_le(const uint8_t* bytes, size_t size) {
     return value;
 }
 
-inline bool parse_version(std::string_view text, Version& version) {
-    if (text.starts_with('v')) text.remove_prefix(1);
-    for (size_t i = 0; i < version.size(); ++i) {
-        const size_t dot = text.find('.');
-        const bool last = i + 1 == version.size();
-        if (last != (dot == text.npos)) return false;
-        const auto part = text.substr(0, dot);
-        const auto result = std::from_chars(part.data(), part.data() + part.size(), version[i]);
-        if (result.ec != std::errc{} || result.ptr != part.data() + part.size() || part.size() > 4) return false;
-        if (!last) text.remove_prefix(dot + 1);
-    }
-    return true;
-}
-
-inline bool matches_release(const std::filesystem::path& path, size_t size, const Version& version) {
-    std::ifstream in(path, std::ios::binary | std::ios::ate);
+inline bool matches_release(std::istream& in, size_t size, const Version& version) {
     std::array<uint8_t, 0x80> header;
     if (in.tellg() != static_cast<std::streamoff>(size) || !in.seekg(0) ||
         !in.read(reinterpret_cast<char*>(header.data()), header.size()) ||
@@ -70,6 +78,11 @@ inline bool matches_release(const std::filesystem::path& path, size_t size, cons
     const auto terminator = installed_version.find('\0');
     return terminator != installed_version.npos &&
            parse_version(installed_version.substr(0, terminator), actual) && actual == version;
+}
+
+inline bool matches_release(const std::filesystem::path& path, size_t size, const Version& version) {
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    return matches_release(in, size, version);
 }
 
 inline int compute_download_percent(size_t written_bytes, int64_t dl_total, int64_t dl_now) {
@@ -116,11 +129,18 @@ class ReleaseUpdater {
 public:
     ~ReleaseUpdater();
     void start(Logger& logger);
+    void respond(Logger& logger, bool accept);
+    std::string pending_version() const {
+        return status() == UpdateStatus::AwaitingConfirmation ? offer_.label() : std::string{};
+    }
     void stop();
     UpdateStatus status() const { return status_.load(); }
     int progress_percent() const { return progress_percent_.load(); }
 
 private:
+    void run(Logger& logger, std::optional<updater_detail::Release> approved);
+    // Owned by the worker until AwaitingConfirmation is published.
+    updater_detail::ReleaseOffer offer_;
     std::atomic<UpdateStatus> status_{UpdateStatus::Idle};
     std::atomic<int> progress_percent_{-1};
     std::atomic<bool> cancelled_{false};

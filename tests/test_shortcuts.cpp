@@ -174,7 +174,7 @@ SL_TEST("Settings: all tile paths have icons and translations, B restores focus,
     I18n lang;
     for (auto page : {SettingsTab::Root, SettingsTab::App, SettingsTab::Game}) {
         const auto tiles = settings::tiles(page);
-        SL_EXPECT_EQ(tiles.size(), page == SettingsTab::App ? 6u : 3u);
+        SL_EXPECT_EQ(tiles.size(), page == SettingsTab::App ? 6u : page == SettingsTab::Root ? 4u : 3u);
         for (size_t i = 0; i < tiles.size(); ++i) {
             const auto tile = tiles[i];
             for (int l = 0; l < I18n::kLangCount; ++l) {

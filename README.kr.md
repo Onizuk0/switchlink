@@ -9,11 +9,10 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.6.1-38bdf8?style=flat-square" alt="버전 1.6.1">
+  <img src="https://img.shields.io/badge/version-v1.7.0--alpha-f59e0b?style=flat-square" alt="버전 v1.7.0-alpha">
   <img src="https://img.shields.io/badge/platform-Nintendo%20Switch-e60012?style=flat-square" alt="Nintendo Switch">
   <img src="https://img.shields.io/badge/host-Steam%20Remote%20Play-1b2838?style=flat-square" alt="Steam Remote Play">
   <img src="https://img.shields.io/badge/languages-8-64748b?style=flat-square" alt="8개 언어">
-  <img src="https://img.shields.io/badge/tests-265%20passing-22c55e?style=flat-square" alt="265개 테스트 통과">
 </p>
 
 <p align="center">
@@ -28,7 +27,7 @@
 </p>
 
 <p align="center">
-  <a href="../../releases/latest"><b>다운로드</b></a> ·
+  <a href="../../releases"><b>다운로드</b></a> ·
   <a href="#install">설치</a> ·
   <a href="#comparison">비교</a> ·
   <a href="#build">빌드</a> ·
@@ -39,7 +38,21 @@
   <img src="docs/images/main_menu.jpg" alt="SwitchLink 메인 메뉴" width="840">
 </p>
 
-> **안내:** SwitchLink는 AI의 도움으로 제작되었지만(vibecoded), **실제 Nintendo Switch 하드웨어에서 수동 테스트합니다**. 또한 매 빌드마다 **265개의 자동 테스트**가 실행됩니다.
+> **안내:** SwitchLink는 AI의 도움으로 제작되었지만(vibecoded), **실제 Nintendo Switch 하드웨어에서 수동 테스트합니다**. 또한 매 빌드마다 **자동 테스트**가 실행됩니다.
+
+---
+
+## 집 밖에서 Bridge로 플레이하기
+
+**Bridge는 알파 테스트 중입니다.** [Releases](../../releases)에서 `v1.7.0-alpha`를 설치하세요. 이전 버전의 업데이트 기능은 안정 버전만 찾습니다. 집 안의 로컬 네트워크에서는 Steam만 있으면 됩니다.
+
+1. 집에서 먼저 Steam 스트리밍을 시작하세요. 같은 PC에서 [SwitchLink Bridge](https://github.com/Onizuk0/switchlink_bridge/releases)를 열고 페어링 코드를 받으세요.
+2. Switch에서 **설정 → 네트워크 및 PC → Bridge → PC 연결**을 여세요. 안내를 읽고 **L/R**로 PC를 선택한 다음 **페어링**을 눌러 32자를 순서대로 공백 없이 입력하세요.
+3. PC가 절전 모드에 들어가지 않도록 하고 Steam과 Bridge를 켜 두세요. 게임을 실행하면 먼저 LAN에서 PC를 찾고 이후 UDP 직접 연결을 시도합니다. NAT 제한이나 UDP 차단으로 연결이 실패할 수 있습니다.
+
+Bridge 화면에는 페어링된 PC와 LAN에서 Steam이 감지되는지가 표시됩니다. **Bridge LAN 테스트**로 로컬 터널을 확인할 수 있습니다. 인터넷 연결은 다른 네트워크에서 **Internet · Bridge**가 표시되는지 확인하세요. **연결 해제**를 해도 Steam 페어링은 유지됩니다.
+
+**설정 → 앱 정보**에서 버전, 커밋 해시, 저장소 링크와 [Telegram](https://t.me/truesigma15) 및 [GitHub Issues](https://github.com/Onizuk0/switchlink/issues) QR 코드를 확인할 수 있습니다. **SwitchLink 업데이트**는 버전 번호를 먼저 비교합니다. 번호가 같으면 `vX.Y.Z-alpha` < `vX.Y.Z-beta` < `vX.Y.Z` 순입니다. 테스트 버전을 다운로드하려면 **A**, 취소하려면 **B**를 누르세요.
 
 ---
 
@@ -91,7 +104,7 @@
 
 ## 비교
 
-| 기능 | **SwitchLink 1.6.1** | [Moonlight-Switch 1.5.0](https://github.com/XITRIX/Moonlight-Switch) | [nsteamlink](https://github.com/kxn/nsteamlink/blob/main/README.md) |
+| 기능 | **SwitchLink v1.7.0-alpha** | [Moonlight-Switch 1.5.0](https://github.com/XITRIX/Moonlight-Switch) | [nsteamlink](https://github.com/kxn/nsteamlink/blob/main/README.md) |
 | :--- | :--- | :--- | :--- |
 | **PC 호스트** | **Steam Remote Play** | Sunshine / GameStream | Steam Remote Play |
 | **홈 게임 바로가기** | **Switch에서 직접 설치** | NSP 포워더 (PC 제작) | 클라이언트 바로가기만 |
@@ -112,10 +125,9 @@
 
 ### 방법 1: 포터블 PC 설치기 (Windows & Linux)
 
-[**Releases**](../../releases/latest)에서 OS에 맞는 설치기를 내려받으세요:
+[**Releases**](../../releases)에서 OS에 맞는 설치기를 내려받으세요:
 - **Windows:** `SwitchLink-Installer-Windows-x64.exe` — 더블 클릭 실행(관리자 권한 불필요).
 - **Linux:** `SwitchLink-Installer-Linux-x86_64.AppImage` — `chmod +x SwitchLink-Installer-Linux-x86_64.AppImage`(`sudo` 제외) 실행 후 구동.
-- **macOS:** 수동 `.nro` 설치(방법 2)를 강력히 권장합니다. macOS는 네이티브 MTP를 지원하지 않으며 `.app`은 실제 Mac에서 테스트되지 않았습니다.
 
 1. 설치기에서 언어를 선택하고 **Next**를 클릭합니다.
 2. Switch를 USB로 연결한 뒤 **hbmenu** → **DBI** → **`Run MTP responder`**를 엽니다(또는 Hekate USB Mass Storage / 카드 리더기로 SD 마운트).
@@ -124,7 +136,9 @@
 
 ### 방법 2: 수동 `.nro` 설치
 
-1. [**Releases**](../../releases/latest)에서 `switchlink.nro`를 내려받습니다.
+macOS에서는 아래 절차에 따라 수동으로 설치하세요. Hekate USB Mass Storage로 SD 카드를 USB에 연결하거나 카드 리더기를 사용할 수 있습니다.
+
+1. [**Releases**](../../releases)에서 `switchlink.nro`를 내려받습니다.
 2. `sdmc:/switch/switchlink/switchlink.nro` 경로에 복사합니다.
 3. 아무 게임이나 실행할 때 **`R`**을 길게 눌러 전체 메모리 모드로 **Homebrew Menu**를 열고 SwitchLink를 실행합니다(**`-`**로 홈 바로가기 추가).
 
@@ -162,7 +176,7 @@ cmake -B build-switch -G Ninja -DCMAKE_TOOLCHAIN_FILE=/opt/devkitpro/cmake/Switc
 cmake --build build-switch
 ```
 
-빌드 과정에서 RomFS 리소스 생성, 셰이더 및 `build-switch/switchlink.nro` 컴파일, **265개 자동 호스트 테스트** 실행, `dist/` 설치기 패키징이 자동으로 진행됩니다.
+빌드 과정에서 RomFS 리소스 생성, 셰이더 및 `build-switch/switchlink.nro` 컴파일, **자동 호스트 테스트** 실행, `dist/` 설치기 패키징이 자동으로 진행됩니다.
 
 <details>
 <summary><b>필수 devkitPro 및 호스트 의존성</b></summary>
@@ -173,7 +187,7 @@ cmake --build build-switch
 sudo dkp-pacman -S switch-dev switch-deko3d switch-ffmpeg switch-sdl2 switch-sdl2_ttf switch-curl switch-libjpeg-turbo switch-libpng switch-mbedtls switch-libopus switch-zlib
 ```
 
-호스트 빌드 도구: `git`, `python3`, `cmake`, `ninja`, `gcc`, `g++`, `go`, `imagemagick`, `squashfs-tools`, `libpng-dev`, `libjpeg-dev`, `libcurl4-openssl-dev`, `libmbedtls-dev`, `libprotobuf-c-dev`, `libsdl2-dev`, `libsdl2-ttf-dev`, `libmtp-dev`, `g++-mingw-w64-x86-64`.
+호스트 빌드 도구: `git`, `python3`, `cmake`, `ninja`, `gcc`, `g++`, `imagemagick`, `squashfs-tools`, `libpng-dev`, `libjpeg-dev`, `libcurl4-openssl-dev`, `libmbedtls-dev`, `libprotobuf-c-dev`, `libsdl2-dev`, `libsdl2-ttf-dev`, `libmtp-dev`, `g++-mingw-w64-x86-64`.
 
 </details>
 
@@ -191,15 +205,15 @@ Switch 홈브류 커뮤니티의 오픈소스 프로젝트 위에 구축되었�
 <summary><b>기술 레퍼런스 (AI 어시스턴트 및 개발자용)</b> — 클릭하여 펼치기</summary>
 
 ### AI 어시스턴트 참고 사항
-- 프로젝트: **SwitchLink v1.6.1**(`CMakeLists.txt`의 `project(switchlink VERSION 1.6.1 LANGUAGES C CXX)`).
-- 개발 방식: AI 지원 개발(vibecoded) + 실제 Nintendo Switch 수동 테스트 + `tests/run_tests.sh`의 **265/265 자동 테스트**.
+- 프로젝트: **SwitchLink v1.7.0-alpha**(`CMakeLists.txt`의 `project(switchlink VERSION 1.7.0 LANGUAGES C CXX)`).
+- 개발 방식: AI 지원 개발(vibecoded) + 실제 Nintendo Switch 수동 테스트 + `tests/run_tests.sh`의 **자동 테스트**.
 - **중요:** SwitchLink의 지연 시간, 디코딩 시간, 렌더링 시간 벤치마크 수치는 공식 측정되지 않았으므로 **임의로 생성하거나 인용하지 마세요**.
 - 목적: C++20/C11, `deko3d` 직접 렌더링, Tegra NVDEC 하드웨어 디코딩 기반의 **Steam Remote Play**(및 **AnySteamLink**) 네이티브 Switch 홈브류 클라이언트.
 
 ### 기술 스택 및 의존성
 - 언어 및 빌드: C++20(`-Wall -Wextra -Werror -Wno-unknown-pragmas`), C11, CMake >= 3.22, Ninja, devkitA64 / `Switch.cmake`, `uam` GLSL 컴파일러.
 - 콘솔 라이브러리: `libnx`, `deko3d`, `switch-ffmpeg`(`libavcodec`, `libavutil`, `libswscale`, `AV_PIX_FMT_NVTEGRA`), `switch-sdl2`, `switch-sdl2_ttf`, `switch-libopus`, `switch-curl`, `switch-libjpeg-turbo`, `switch-libpng`, `switch-mbedtls`, `switch-zlib`.
-- 서드파티 및 패치: `third_party/protobuf-c`, `third_party/ihslib`(CMake 구성 시 자동 적용: `ihslib-high-fps-upgrade.patch`, `ihslib-stability-upgrade.patch`, `ihslib-security-upgrade.patch`, `ihslib-game-icon-upgrade.patch`, `ihslib-pin-retry-upgrade.patch`, `ihslib-switchlink.patch`, `ihslib-asl.patch`).
+- 서드파티 및 패치: `third_party/protobuf-c`, `third_party/ihslib`(CMake 구성 시 자동 적용: `ihslib-high-fps-upgrade.patch`, `ihslib-stability-upgrade.patch`, `ihslib-security-upgrade.patch`, `ihslib-game-icon-upgrade.patch`, `ihslib-pin-retry-upgrade.patch`, `ihslib-bridge-upgrade.patch`, `ihslib-rumble-upgrade.patch`, `ihslib-switchlink.patch`, `ihslib-asl.patch`).
 
 ### 저장소 구조
 - `src/main.cpp` — 진입점.
@@ -208,7 +222,7 @@ Switch 홈브류 커뮤니티의 오픈소스 프로젝트 위에 구축되었�
   - `i18n.hpp` / `i18n.cpp` / `i18n_defaults.inc` / `i18n_legacy.inc` — 8개 언어(EN, RU, ES, DE, PT, ZH-CN, JA, KO).
   - `logger.hpp` / `logger.cpp` — 파일 로깅.
   - `platform.hpp` / `platform.cpp` — Horizon OS 유틸리티.
-  - `release_updater.hpp` / `release_updater.cpp` — 앱 내 `.nro` 업데이터.
+  - `release_updater.hpp` / `release_updater.cpp` / `github_releases.hpp` — 앱 내 `.nro` 업데이터.
   - `ui_sounds.hpp` / `ui_sounds.cpp` — 절차적 48 kHz 스테레오 UI 사운드 신시사이저(9종: `paid`, `landed`, `drift`, `hail`, `purr`, `perk`, `glide`, `latch`, `boot`; 사인/삼각/사각파, Biquad 필터, `std::tanh` 소프트 리미터; 외부 음원 없음).
   - `cover_loader.hpp` / `cover_loader.cpp` — 게임 커버 로드(616×353 비율).
   - `game_icon.hpp` / `game_icon.cpp` / `icon_source.cpp` — 아이콘 확보(`https://api.steamcmd.net/v1/info/<appid>`, 스트림 아이콘, 로컬 PNG/JPEG/ICO).
@@ -230,8 +244,8 @@ Switch 홈브류 커뮤니티의 오픈소스 프로젝트 위에 구축되었�
   - `app_ui.hpp` / `app_ui.cpp` / `settings_layout.hpp` / `theme.hpp` — 메인 UI, 설정, 측면 메뉴, 오버레이, 포커스 처리.
   - `shortcut_editor.hpp` / `shortcut_editor.cpp` — 3탭 편집기(`Icon`, `Name`, `Background`).
 - `cmake/` — `prepare_assets.py`(RomFS `.rgba` 및 `icon_256.jpg`), `shortcut_characters.py`(`shortcut_characters.inc`), `EmbedBinary.cmake`.
-- `installer/` — `linux_installer.cpp` + `linux_mtp.hpp`, `win_installer.cpp` + `win_mtp.hpp` + `win_strings.hpp`, `cross_installer.go` + `go.mod`, `build_installers.sh`.
-- `tests/` — `run_tests.sh`, `test_framework.hpp`, `main.cpp`, `test_client.cpp`, `test_config.cpp`, `test_i18n_logger.cpp`, `test_video_fec.cpp`, `test_shortcuts.cpp`, `test_artifacts_contracts.cpp`, `test_stability.cpp`.
+- `installer/` — `linux_installer.cpp` + `linux_mtp.hpp`, `win_installer.cpp` + `win_mtp.hpp` + `win_strings.hpp`, `build_installers.sh`.
+- `tests/` — `run_tests.sh`, `test_framework.hpp`, `main.cpp`, `test_client.cpp`, `test_config.cpp`, `test_i18n_logger.cpp`, `test_video_fec.cpp`, `test_shortcuts.cpp`, `test_artifacts_contracts.cpp`, `test_stability.cpp`, `test_bridge.cpp`, `test_release.cpp`, `test_settings.py`.
 - `docs/images/` — `main_menu.jpg`, `edit_shortcut_menu.jpg`, `settings_application_page.jpg`, `connecting_to_pc.jpg`.
 
 ### 빌드 파이프라인 (`CMakeLists.txt`)
@@ -240,8 +254,8 @@ Switch 홈브류 커뮤니티의 오픈소스 프로젝트 위에 구축되었�
 3. Python으로 `shortcut_characters.inc`, RomFS 에셋, `icon_256.jpg` 생성.
 4. `uam`으로 `src/ui/shaders/quad.{vert,frag}` 컴파일 후 C 배열로 임베드.
 5. `protobuf-c-static`, `ihslib`, `ihslib-hid-sdl`, `switchlink_core`, `switchlink` 링크(`nx_generate_nacp`, 제작자 `ixenet`, `nx_create_nro`).
-6. `switchlink_tests`(`ALL`): `tests/run_tests.sh` 실행(`-std=c++20 -O2 -Wall -Wextra -Werror`, 265개 테스트).
-7. `switchlink_installers`(`ALL`): `installer/build_installers.sh`로 `dist/SwitchLink-Installer-Linux-x86_64.AppImage`, `dist/SwitchLink-Installer-Windows-x64.exe`, `dist/SwitchLink-Installer-macOS.app.zip` 생성.
+6. `switchlink_tests`(`ALL`): `tests/run_tests.sh` 실행(`-std=c++20 -O2 -Wall -Wextra -Werror`).
+7. `switchlink_installers`(`ALL`): `installer/build_installers.sh`로 `dist/SwitchLink-Installer-Linux-x86_64.AppImage` 및 `dist/SwitchLink-Installer-Windows-x64.exe` 생성.
 
 ### 스레딩 및 Horizon OS 통합
 - `svcSetThreadCoreMask`로 코어 고정(예: `src/stream/steam_client.cpp`의 `svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 0x7)`):
@@ -264,6 +278,10 @@ Switch 홈브류 커뮤니티의 오픈소스 프로젝트 위에 구축되었�
   - `requested_fps > 60`(`90`/`120 FPS`): 용량 `2`(저지연) 또는 `4`, 예산 `ceil(periods * 1e9 / clamp(target_fps, 60, 120))`.
   - 복구(`recovery_start`): 남은 용량에 맞는 최신 미만료 키프레임과 연속 의존 프레임만 유지.
   - 의도적 스킵은 디코드 드롭과 별도 집계하며, 렌더러는 최신 디코딩 프레임을 출력.
+
+### [SwitchLink Bridge · SLB1](README.md#switchlink-bridge)
+
+SwitchLink Bridge 인터넷 직접 연결은 실험 단계입니다. PC 앱은 별도 프로젝트입니다.
 
 ### 스트리밍 프로토콜, FEC, StreamGovernor, AudioPacer
 - 탐색 및 인증: Steam Remote Play(`UDP 27036`)와 **AnySteamLink (ASL)**(`UDP 27047`) 프로브. 선택적 4~8자리 연결 PIN 및 Wake-on-LAN(`SavedHost::wake_mac`) 지원.
@@ -299,11 +317,10 @@ Switch 홈브류 커뮤니티의 오픈소스 프로젝트 위에 구축되었�
 - 게임 바로가기 접두사: `0x0100580000000000`(마스크 `0x000000ffffffe000`, 최근 목록 삭제 후 유지).
 - 패키지: `nx-hbloader` 기반 평문 3-NCA 템플릿 `NSLFWD01`을 기기에서 `splCrypto`로 봉인하고 `ncm` / `ns`로 등록.
 - 커스텀: `Icon`(`https://api.steamcmd.net/v1/info/<appid>`, 스트림 아이콘, `/switch/switchlink/icons/` 시작 로컬 PNG/JPEG/ICO 최대 16 MiB; 배지 선택 가능), `Name`(1~35자, 영숫자 포함), `Background`(추출 최대 6색, 프리셋, `#RRGGBB`, 자동 `Accent`).
-- 업데이터(`src/core/release_updater.hpp`): 최신 릴리스 확인, 진행률(`compute_download_percent`), `NRO0` / `ASET` / `NACP` 검증(`"SwitchLink"` 및 `NACP + 0x3060` 버전 일치), `.previous` 백업, 원자적 교체 및 실패 롤백.
+- 업데이터(`src/core/release_updater.hpp`): 버전과 채널 비교, 진행률(`compute_download_percent`), `NRO0` / `ASET` / `NACP` 검증(`"SwitchLink"` 및 `NACP + 0x3060` 버전 일치), `.previous` 백업, 원자적 교체 및 실패 롤백.
 - 설치기(`installer/`):
   - Linux: `SwitchLink-Installer-Linux-x86_64.AppImage`(`SDL2`·`libmtp` 내장 Type 2 AppImage).
   - Windows: `SwitchLink-Installer-Windows-x64.exe`(관리자 불필요 Win32/WPD 단독 바이너리).
-  - macOS: `SwitchLink-Installer-macOS.app.zip`(Go Universal Binary; 네이티브 MTP 미지원, 실기 미검증).
   - 검증 OS: Windows 10 22H2, Windows 11 26H2, Debian 13, CachyOS 261122, Fedora 45.
 
 ### 알려진 문제 기술 진단
@@ -317,8 +334,7 @@ Switch 홈브류 커뮤니티의 오픈소스 프로젝트 위에 구축되었�
 
 ### 호스트 자동 테스트
 - 실행기: `tests/run_tests.sh`(`cmake --build build-switch` 시 자동 실행).
-- 모듈: `test_client.cpp`, `test_config.cpp`, `test_i18n_logger.cpp`, `test_video_fec.cpp`, `test_shortcuts.cpp`, `test_artifacts_contracts.cpp`, `test_stability.cpp`.
-- 현재 상태: **265/265 통과**(설정, i18n/로그, 바로가기 및 문자표, FEC/NAL/패킷 윈도우, `AudioPacer`, `StreamGovernor`, 보안 가드, 산출물 계약).
+- 모듈: `test_client.cpp`, `test_config.cpp`, `test_i18n_logger.cpp`, `test_video_fec.cpp`, `test_shortcuts.cpp`, `test_artifacts_contracts.cpp`, `test_stability.cpp`, `test_bridge.cpp`, `test_release.cpp`, `test_settings.py`.
 
 ### 크레딧 및 `nsteamlink` 참고 사항
 SwitchLink는 독자적인 C++20/`deko3d` 아키텍처, HEVC 파이프라인, 셰이더, `StreamGovernor`, `AudioPacer`, 바로가기 편집기, UI를 사용하지만 다음 프로토콜/Horizon OS 패턴은 [`nsteamlink`](https://github.com/kxn/nsteamlink) 및 `STEAMLINK_PROTOCOL_RE.md`에서 차용·적응했습니다:

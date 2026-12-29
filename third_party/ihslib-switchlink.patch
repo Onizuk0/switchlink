@@ -372,7 +372,6 @@ index 2ffd244..20201f8 100644
 \ No newline at end of file
 +const IHS_SessionInfo *IHS_SessionGetInfo(const IHS_Session *session);
 diff --git a/src/base.c b/src/base.c
-index 850a021..8cf87c1 100644
 --- a/src/base.c
 +++ b/src/base.c
 @@ -33,6 +33,10 @@
@@ -386,7 +385,15 @@ index 850a021..8cf87c1 100644
  
  static void BaseWorker(IHS_Base *base);
  
-@@ -145,6 +149,8 @@ void IHS_BaseWaitWorker(IHS_Base *base) {
+@@ -53,6 +57,7 @@
+     assert(initialized);
+     memset(base, 0, sizeof(IHS_Base));
+     base->broadcast = broadcast;
++    base->transport = config->transport;
+     base->lock = IHS_MutexCreate();
+     base->callbacks.received = recvCb;
+
+@@ -145,6 +150,8 @@
  
  void IHS_BaseDestroy(IHS_Base *base) {
      assert(base != NULL);
@@ -395,23 +402,54 @@ index 850a021..8cf87c1 100644
      IHS_MutexDestroy(base->lock);
  }
  
-@@ -175,8 +181,15 @@ void IHS_BaseUnlock(IHS_Base *base) {
+@@ -156,7 +163,10 @@
+     // socket the worker has agreed to keep alive.
+     IHS_BaseLock(base);
+     bool ret = false;
+-    if (base->socket != NULL) {
++    if (base->transport) {
++        ret = base->transport->send(base->transport->context, base->broadcast, &address,
++                                    IHS_BufferPointer(data), data->size);
++    } else if (base->socket != NULL) {
+         IHS_UDPPacket packet = {.address = address, .buffer = *data};
+         ret = IHS_UDPSocketSend(base->socket, &packet);
+     }
+@@ -175,23 +185,44 @@
  }
  
  static void BaseWorker(IHS_Base *base) {
+-    assert(base != NULL);
+-    IHS_UDPSocket *socket = IHS_UDPSocketOpen(base->broadcast);
 +#ifdef __SWITCH__
 +    svcSetThreadCoreMask(CUR_THREAD_HANDLE, 2, 0x7);
 +#endif
-     assert(base != NULL);
-     IHS_UDPSocket *socket = IHS_UDPSocketOpen(base->broadcast);
-+    if (socket == NULL) {
++    assert(base != NULL);
++    IHS_UDPSocket *socket = base->transport ? NULL : IHS_UDPSocketOpen(base->broadcast);
++    if (!base->transport && socket == NULL) {
 +        IHS_BaseLog(base, IHS_LogLevelError, "Worker", "Failed to open UDP socket");
 +        return;
 +    }
      IHS_BaseLock(base);
      base->socket = socket;
      IHS_BaseUnlock(base);
-@@ -191,7 +204,13 @@ static void BaseWorker(IHS_Base *base) {
+-    if (base->callbacks.run && base->callbacks.run->initialized) {
++    if ((!base->transport || !base->broadcast) && base->callbacks.run && base->callbacks.run->initialized) {
+         base->callbacks.run->initialized(base, base->callbackContexts.run);
+     }
+     IHS_UDPPacket recv;
+     IHS_BufferInit(&recv.buffer, 2048, 2048);
+     while (!base->interrupted) {
+         int ret;
+-        if ((ret = IHS_UDPSocketReceive(socket, &recv)) < 0) {
++        if (base->transport) {
++            ret = base->transport->receive(base->transport->context, base->broadcast, &recv.address,
++                                           IHS_BufferPointerForAppend(&recv.buffer, 2048), 2048);
++            if (ret > 2048) break;
++            if (ret > 0) recv.buffer.size = (size_t)ret;
++        } else {
++            ret = IHS_UDPSocketReceive(socket, &recv);
++        }
++        if (ret < 0) {
              break;
          }
          if (ret) {
@@ -425,6 +463,14 @@ index 850a021..8cf87c1 100644
          }
          IHS_BufferClear(&recv.buffer, false);
      }
+@@ -206,6 +237,6 @@
+     IHS_BaseLock(base);
+     base->socket = NULL;
+     IHS_BaseUnlock(base);
+-    IHS_UDPSocketClose(socket);
++    if (socket) IHS_UDPSocketClose(socket);
+ }
+
 diff --git a/src/client/authorization.c b/src/client/authorization.c
 --- a/src/client/authorization.c
 +++ b/src/client/authorization.c
@@ -13212,3 +13258,37 @@ index 3220801..fbc9e1f 100644
      /* Client end-to-end: 13→18 — 30 ms each (0→30 and 20→50). avg ≈ 30 ms. */
      expect_slot(agg, SLOT_CLIENT, 2, 30.0f);
      /* Frame duration: only one inter-frame interval (frame 1's 18 → frame 2's 18 = 20 ms).
+diff --git a/include/ihslib/common.h b/include/ihslib/common.h
+--- a/include/ihslib/common.h
++++ b/include/ihslib/common.h
+@@ -29,11 +29,20 @@
+ #include <stdint.h>
+
+ #include "net.h"
++#include <stddef.h>
++
++// Borrowed until both workers have joined. receive returns bytes, 0 on timeout, -1 on failure.
++typedef struct IHS_DatagramTransport {
++    void *context;
++    bool (*send)(void *, bool discovery, const IHS_SocketAddress *, const uint8_t *, size_t);
++    int (*receive)(void *, bool discovery, IHS_SocketAddress *, uint8_t *, size_t);
++} IHS_DatagramTransport;
+
+ typedef struct IHS_ClientConfig {
+     uint64_t deviceId;
+     const uint8_t *secretKey;
+     const char *deviceName;
++    const IHS_DatagramTransport *transport;
+ } IHS_ClientConfig;
+
+ typedef enum IHS_SteamUniverse {
+diff --git a/src/base.h b/src/base.h
+--- a/src/base.h
++++ b/src/base.h
+@@ -64,5 +64,6 @@
+         void *run;
+     } callbackContexts;
+
++    const IHS_DatagramTransport *transport;
+     bool broadcast;
+     IHS_UDPSocket *socket;

@@ -1,4 +1,5 @@
 #include "ui/app_ui.hpp"
+#include <mbedtls/platform_util.h>
 #include "ui/theme.hpp"
 #include "core/shortcut_options.hpp"
 #include "ui/settings_layout.hpp"
@@ -39,8 +40,12 @@ constexpr const char* kSwitchFaceLabelMapping =
     "rightshoulder:b7,rightstick:b5,righttrigger:b9,rightx:a2,righty:a3,"
     "start:b10,x:b2,y:b3,";
 
-constexpr SDL_Rect kForgetCancel{270, 439, 350, 64};
-constexpr SDL_Rect kForgetConfirm{660, 439, 350, 64};
+constexpr char kRepository[] = "https://github.com/Onizuk0/switchlink";
+constexpr SDL_Rect kRepositoryButton{268, 170, 744, 50};
+constexpr SDL_Rect kBridgePrevious{85, 217, 84, 94};
+constexpr SDL_Rect kBridgeNext{511, 217, 84, 94};
+constexpr SDL_Rect kPromptCancel{270, 439, 350, 64};
+constexpr SDL_Rect kPromptConfirm{660, 439, 350, 64};
 
 bool point_in_rect(int x, int y, const SDL_Rect& r) {
     return x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
@@ -228,7 +233,7 @@ bool AppUI::launch_home_game() {
                  " iconSource=" + (entry->icon_size ? std::to_string(entry->icon_size) : "SwitchLink"));
     sounds_.suspend();
     screen_ = UiScreen::Streaming;
-    if (on_connect_) on_connect_(pending_stream_game_id_);
+    if (on_connect_) on_connect_(pending_stream_game_id_, false);
     if (entry->can_upgrade()) shortcuts_.tick(config_, logger_, true);
     return true;
 }
@@ -236,7 +241,7 @@ bool AppUI::launch_home_game() {
 void AppUI::load_romfs_assets() {
     shortcuts_.init(config_, ShortcutInstaller::running_id());
     bg_tex_ = load_jpeg_file_to_tex(deko_, "romfs:/bg.jpg");
-    const char* cats[3] = {"buttons", "flags", "icons"};
+    const char* cats[] = {"buttons", "flags", "icons", "qr"};
     for (const char* cat : cats) {
         std::error_code ec;
         const std::string dir = std::string("romfs:/") + cat;
@@ -516,7 +521,8 @@ void AppUI::center_main_tile() {
     tile_scroll_target_ = std::max(0.0f, tile.x + (tile.w - kLogicalW) * 0.5f);
 }
 
-void AppUI::launch_stream_with_tutorial_check(uint64_t game_id) {
+void AppUI::launch_stream_with_tutorial_check(uint64_t game_id, bool bridge_lan_test) {
+    pending_bridge_lan_test_ = bridge_lan_test;
     pending_stream_game_id_ = game_id;
     if (!config_.hotkeys_tutorial_shown) {
         config_.hotkeys_tutorial_shown = true;
@@ -526,12 +532,12 @@ void AppUI::launch_stream_with_tutorial_check(uint64_t game_id) {
         return;
     }
     sounds_.play(UiSfx::Connect);
-    start_fade_out_then([this, game_id]() {
+    start_fade_out_then([this, game_id, bridge_lan_test]() {
         config_.save(Platform::config_path());
         clear_video_frame();
         sounds_.suspend();
         screen_ = UiScreen::Streaming;
-        if (on_connect_) on_connect_(game_id);
+        if (on_connect_) on_connect_(game_id, bridge_lan_test);
     });
 }
 
@@ -559,6 +565,7 @@ void AppUI::show_toast(const char* key, uint64_t duration, bool bottom) {
 
 void AppUI::open_settings(SettingsTab tab, int focus) {
     if (tab == SettingsTab::Language) language_before_picker_ = config_.language_index;
+    if (settings::bridge_page(tab)) bridge_host_id_ = config_.selected_host_id;
     settings_tab_ = tab;
     settings_focus_ = focus;
     settings_entrance_ = 0;
@@ -606,13 +613,18 @@ int AppUI::current_tab_row_count() const {
         case SettingsTab::Handheld:
         case SettingsTab::Docked:
         case SettingsTab::Controls: return 7;
-        case SettingsTab::Network: return 6;
+        case SettingsTab::Network: return settings::kBridgeRow + 1;
+        case SettingsTab::Bridge: return bridge_selection().host ? 3 : 1;
         case SettingsTab::Volume: return 2;
         default: return 1;
     }
 }
 
 void AppUI::switch_settings_tab(int delta) {
+    if (settings::bridge_page(settings_tab_)) {
+        cycle_bridge_host(delta);
+        return;
+    }
     if (settings_tab_ == SettingsTab::Volume) {
         adjust_setting(settings_focus_, delta * 5);
         return;
@@ -673,6 +685,17 @@ void AppUI::upload_video_frame(DecodedFrameNV12& frame) {
 
 bool AppUI::poll_and_render() {
     if (!appletMainLoop()) return false;
+    if (bridge_notice_) {
+        if (const char* message = bridge_notice_()) {
+            if (pairing_host_id_ && screen_ == UiScreen::Settings &&
+                settings::bridge_page(settings_tab_) && telemetry_.routes.get(pairing_host_id_).linked) {
+                open_settings(SettingsTab::Bridge);
+                bridge_host_id_ = pairing_host_id_;
+            }
+            pairing_host_id_ = 0;
+            show_toast(message, 3800, true);
+        }
+    }
 
     const uint64_t now_ms = SDL_GetTicks64();
     const float dt = std::clamp(static_cast<float>(now_ms - last_frame_ms_) / 1000.0f, 0.001f, 0.1f);
@@ -783,7 +806,7 @@ bool AppUI::poll_and_render() {
         } else if (show_hotkeys_popup_) {
             if (down && !touch_was_down_) {
                 show_hotkeys_popup_ = false;
-                launch_stream_with_tutorial_check(pending_stream_game_id_);
+                launch_stream_with_tutorial_check(pending_stream_game_id_, pending_bridge_lan_test_);
             }
         } else if (screen_ != UiScreen::Streaming) {
             if (down && !touch_was_down_) {
@@ -837,7 +860,8 @@ bool AppUI::poll_and_render() {
     // Keep focus on the preview while the user moves the left stick.
     const bool preview_left = screen_ == UiScreen::Settings && settings_tab_ == SettingsTab::Controls &&
                               settings_focus_ == 5;
-    if (in_focus && !preview_left && controller_ && !show_desktop_fail_popup_ && !show_applet_popup_ && !show_hotkeys_popup_ && (screen_ != UiScreen::Streaming || side_menu_open_)) {
+    if (in_focus && !preview_left && controller_ && prompt_ == Prompt::None &&
+        host_to_forget_.ip.empty() && !show_desktop_fail_popup_ && !show_applet_popup_ && !show_hotkeys_popup_ && (screen_ != UiScreen::Streaming || side_menu_open_)) {
         const int ax = SDL_GameControllerGetAxis(controller_, SDL_CONTROLLER_AXIS_LEFTX);
         const int ay = SDL_GameControllerGetAxis(controller_, SDL_CONTROLLER_AXIS_LEFTY);
         int nx = stick_dir_x_, ny = stick_dir_y_;
@@ -902,7 +926,14 @@ bool AppUI::poll_and_render() {
             if (ev.type == SDL_CONTROLLERBUTTONDOWN &&
                 (ev.cbutton.button == SDL_CONTROLLER_BUTTON_A || ev.cbutton.button == SDL_CONTROLLER_BUTTON_B)) {
                 show_hotkeys_popup_ = false;
-                launch_stream_with_tutorial_check(pending_stream_game_id_);
+                launch_stream_with_tutorial_check(pending_stream_game_id_, pending_bridge_lan_test_);
+            }
+            continue;
+        }
+        if (prompt_ != Prompt::None) {
+            if (ev.type == SDL_CONTROLLERBUTTONDOWN) {
+                if (ev.cbutton.button == SDL_CONTROLLER_BUTTON_A) respond_to_prompt(true);
+                if (ev.cbutton.button == SDL_CONTROLLER_BUTTON_B) respond_to_prompt(false);
             }
             continue;
         }
@@ -1062,6 +1093,15 @@ bool AppUI::poll_and_render() {
             render_desktop_fail_popup();
         }
         if (!host_to_forget_.ip.empty()) render_forget_host_popup();
+        // Arm the dialog only when it can actually be drawn. A pending check
+        // must never turn an unrelated button press into download consent.
+        if (updater_.status() == UpdateStatus::AwaitingConfirmation) {
+            if (screen_ == UiScreen::Settings && settings_tab_ == SettingsTab::Update)
+                prompt_ = Prompt::Update;
+            else
+                updater_.respond(logger_, false);
+        }
+        if (prompt_ != Prompt::None) render_prompt();
         if (toast_until_ms_ > now_ms && !toast_text_.empty()) {
             const auto& fg = active_fonts();
             int tw = 0;
@@ -1192,6 +1232,77 @@ std::string AppUI::bitrate_display_name(int kbps) const {
     return oss.str();
 }
 
+settings::BridgeSelection AppUI::bridge_selection(int step) const {
+    return settings::bridge_selection(config_, telemetry_.routes, settings_tab_ == SettingsTab::BridgePair,
+                                      bridge_host_id_, step);
+}
+
+void AppUI::cycle_bridge_host(int step) {
+    const auto selection = bridge_selection(step);
+    if (selection.count < 2 || pairing_host_id_) return;
+    bridge_host_id_ = selection.host->client_id;
+    sounds_.play(UiSfx::Move);
+}
+
+void AppUI::select_bridge_action() {
+    if (pairing_host_id_) { show_toast("bridge_connecting"); return; }
+    const auto* host = bridge_selection().host;
+    if (settings_tab_ == SettingsTab::BridgePair) {
+        if (host) configure_bridge(*host);
+        else show_toast("bridge_first_steam");
+    } else if (settings_focus_ == 0) {
+        prompt_ = Prompt::Bridge;
+    } else if (host && settings_focus_ == 1) {
+        config_.select_host(*host);
+        launch_stream_with_tutorial_check(0, true);
+    } else if (host && settings_focus_ == 2) {
+        host_to_forget_ = *host;
+        unlink_bridge_only_ = true;
+        sounds_.play(UiSfx::Warn);
+    }
+}
+
+void AppUI::respond_to_prompt(bool accept) {
+    const auto prompt = std::exchange(prompt_, Prompt::None);
+    sounds_.play(accept ? UiSfx::Confirm : UiSfx::Back);
+    if (prompt == Prompt::Update) updater_.respond(logger_, accept);
+    else if (prompt == Prompt::Bridge && accept) open_settings(SettingsTab::BridgePair);
+}
+
+void AppUI::configure_bridge(const SavedHost& host) {
+    if (!on_bridge_ || telemetry_.routes.get(host.client_id).recent() != Route::Lan) {
+        show_toast("bridge_need_lan");
+        return;
+    }
+    SwkbdConfig kbd;
+    if (R_FAILED(swkbdCreate(&kbd, 0))) return;
+    swkbdConfigMakePresetPassword(&kbd);
+    swkbdConfigSetHeaderText(&kbd, i18n_.tr("bridge_code").c_str());
+    swkbdConfigSetSubText(&kbd, host.hostname.c_str());
+    swkbdConfigSetGuideText(&kbd, "32 × 0–9 / A–F");
+    swkbdConfigSetStringLenMin(&kbd, 32);
+    swkbdConfigSetStringLenMax(&kbd, 32);
+    char code[129]{};
+    const auto rc = swkbdShow(&kbd, code, sizeof(code));
+    swkbdClose(&kbd);
+    if (R_SUCCEEDED(rc) && code[0]) {
+        if (on_bridge_(host, code)) pairing_host_id_ = host.client_id;
+        else show_toast("bridge_pair_failed");
+    }
+    mbedtls_platform_zeroize(code, sizeof(code));
+}
+
+std::string AppUI::route_label(const StreamStats& stats) const {
+    if (stats.route == Route::Unknown) return {};
+    std::ostringstream label;
+    label << (stats.route == Route::BridgeLanTest ? "LAN · Bridge" :
+              stats.route == Route::Bridge ? "Internet · Bridge" :
+              stats.route == Route::Lan ? "LAN" : "Direct") << "   |   Ping ";
+    if (stats.ping_ms > 0) label << std::fixed << std::setprecision(1) << stats.ping_ms << " " << i18n_.tr("unit_ms");
+    else label << "—";
+    return label.str();
+}
+
 void AppUI::open_manual_ip_keyboard() {
     SwkbdConfig kbd;
     if (R_FAILED(swkbdCreate(&kbd, 0))) return;
@@ -1310,6 +1421,7 @@ void AppUI::wake_selected_host(SavedHost& host) {
 
 void AppUI::prompt_forget_host() {
     if (!on_forget_host_ || config_.saved_hosts.empty()) return;
+    unlink_bridge_only_ = false;
     picker_focus_ = std::clamp(picker_focus_, 0, static_cast<int>(config_.saved_hosts.size()) - 1);
     host_to_forget_ = config_.saved_hosts[static_cast<size_t>(picker_focus_)];
     sounds_.play(UiSfx::Warn);
@@ -1317,6 +1429,13 @@ void AppUI::prompt_forget_host() {
 
 void AppUI::confirm_forget_host() {
     const SavedHost host = std::exchange(host_to_forget_, {});
+    if (std::exchange(unlink_bridge_only_, false)) {
+        const bool removed = on_bridge_ && on_bridge_(host, {});
+        if (removed) settings_focus_ = 0;
+        else show_toast("bridge_remove_failed");
+        sounds_.play(removed ? UiSfx::Confirm : UiSfx::Error);
+        return;
+    }
     const bool forgotten = on_forget_host_(host);
     if (forgotten) {
         tile_focus_ = 0;
@@ -1341,6 +1460,8 @@ StreamProfile& AppUI::stream_profile() {
 }
 
 void AppUI::adjust_setting(int row, int dir) {
+    if (settings::bridge_page(settings_tab_)) { cycle_bridge_host(dir); return; }
+    if (settings_tab_ == SettingsTab::About) return;
     if (settings_tab_ != SettingsTab::Volume) sounds_.play(UiSfx::Move);
     if (settings_tab_ == SettingsTab::Handheld || settings_tab_ == SettingsTab::Docked) {
         const bool is_dock = (settings_tab_ == SettingsTab::Docked);
@@ -1599,6 +1720,15 @@ void AppUI::handle_action_confirm() {
             net_test_return_screen_ = UiScreen::Settings;
             screen_ = UiScreen::NetworkTest;
             if (on_net_test_) on_net_test_();
+        } else if (settings_tab_ == SettingsTab::Network && settings_focus_ == settings::kBridgeRow) {
+            open_settings(SettingsTab::Bridge);
+        } else if (settings::bridge_page(settings_tab_)) {
+            select_bridge_action();
+        } else if (settings_tab_ == SettingsTab::About) {
+            WebCommonConfig web{};
+            if (R_FAILED(webPageCreate(&web, kRepository)) ||
+                R_FAILED(webConfigSetWhitelist(&web, "^https://github[.]com/Onizuk0/switchlink(/.*)?$")) ||
+                R_FAILED(webConfigShow(&web, nullptr))) show_toast("about_link_failed");
         } else if (settings_tab_ == SettingsTab::Network && settings_focus_ == 5) {
             for (auto& host : config_.saved_hosts) {
                 if (config_.matches_selection(host)) {
@@ -1657,10 +1787,15 @@ void AppUI::handle_action_back() {
 }
 
 void AppUI::handle_click_at(int x, int y) {
+    if (prompt_ != Prompt::None) {
+        if (point_in_rect(x, y, kPromptConfirm)) respond_to_prompt(true);
+        else if (point_in_rect(x, y, kPromptCancel)) respond_to_prompt(false);
+        return;
+    }
     if (editor_.active()) { editor_.touch(x, y); return; }
     if (!host_to_forget_.ip.empty()) {
-        if (point_in_rect(x, y, kForgetConfirm)) confirm_forget_host();
-        if (point_in_rect(x, y, kForgetCancel)) {
+        if (point_in_rect(x, y, kPromptConfirm)) confirm_forget_host();
+        if (point_in_rect(x, y, kPromptCancel)) {
             host_to_forget_ = {};
             sounds_.play(UiSfx::Back);
         }
@@ -1722,6 +1857,14 @@ void AppUI::handle_click_at(int x, int y) {
         else if (point_in_rect(x, y, SDL_Rect{680, 582, 360, 52})) open_manual_ip_keyboard();
     } else if (screen_ == UiScreen::Settings) {
         if (point_in_rect(x, y, btn_settings_back_)) { handle_action_back(); return; }
+        if (settings_tab_ == SettingsTab::About) {
+            if (point_in_rect(x, y, kRepositoryButton)) handle_action_confirm();
+            return;
+        }
+        if (settings::bridge_page(settings_tab_)) {
+            if (point_in_rect(x, y, kBridgePrevious)) { cycle_bridge_host(-1); return; }
+            if (point_in_rect(x, y, kBridgeNext)) { cycle_bridge_host(1); return; }
+        }
         if (settings_tab_ == SettingsTab::Game && btn_customize_.w && point_in_rect(x, y, btn_customize_)) {
             settings_focus_ = 1;
             editor_.open();
@@ -1920,14 +2063,17 @@ void AppUI::render_forget_host_popup() {
     const auto& fg = active_fonts();
     deko_.draw_rect(0.0f, 0.0f, 1280.0f, 720.0f, 0, 0, 0, 200);
     draw_rounded_card(SDL_Rect{210, 200, 860, 340}, kCardColor, kWarnYellow, 14, 3);
-    draw_text(fg.title, i18n_.tr("forget_host_title"), kLogicalW / 2, 250, kTextPrimary, true, true);
+    draw_text(fg.title, unlink_bridge_only_ ? "SwitchLink Bridge" : i18n_.tr("forget_host_title"),
+              kLogicalW / 2, 250, kTextPrimary, true, true);
     const std::string host = host_to_forget_.hostname.empty() ? host_to_forget_.ip : host_to_forget_.hostname;
     draw_text_wrapped(fg.body, host, 256, 286, 768, 30, kTextPrimary, true);
-    draw_text_wrapped(fg.small, i18n_.tr("forget_host_body"), 256, 377, 768, 26, kTextMuted, true);
-    draw_rounded_card(kForgetCancel, kPanelColor, kBorderNormal, 10, 1);
-    draw_rounded_card(kForgetConfirm, kCardFocus, kWarnYellow, 10, 2);
-    draw_button_hint("b", i18n_.tr("act_back"), kForgetCancel.x + 24, kForgetCancel.y + kForgetCancel.h / 2);
-    draw_button_hint("a", i18n_.tr("act_forget_host"), kForgetConfirm.x + 24, kForgetConfirm.y + kForgetConfirm.h / 2);
+    draw_text_wrapped(fg.small, i18n_.tr(unlink_bridge_only_ ? "desc_bridge_remove" : "forget_host_body"),
+                      256, 377, 768, 26, kTextMuted, true);
+    draw_rounded_card(kPromptCancel, kPanelColor, kBorderNormal, 10, 1);
+    draw_rounded_card(kPromptConfirm, kCardFocus, kWarnYellow, 10, 2);
+    draw_button_hint("b", i18n_.tr("act_back"), kPromptCancel.x + 24, kPromptCancel.y + kPromptCancel.h / 2);
+    draw_button_hint("a", i18n_.tr(unlink_bridge_only_ ? "bridge_remove" : "act_forget_host"),
+                     kPromptConfirm.x + 24, kPromptConfirm.y + kPromptConfirm.h / 2);
 }
 
 void AppUI::render_applet_warning_popup() {
@@ -1970,6 +2116,15 @@ void AppUI::render_main_menu() {
     deko_.draw_rect(std::lerp(float(tabs[0].x), float(tabs[1].x), main_tab_pos_), 62,
                     std::lerp(float(tabs[0].w), float(tabs[1].w), main_tab_pos_), 3, 120, 202, 255, 245);
 
+    auto route_badge = [&](const SavedHost& host, const SDL_Rect& tile) {
+        const auto state = telemetry_.routes.get(host.client_id);
+        const auto route = state.recent();
+        const bool live = route != Route::Unknown;
+        const char* label = live ? (route == Route::Lan ? "LAN" : "Direct") :
+                            (state.linked ? "Bridge · Auto" : "—");
+        draw_text(fg.small, label, tile.x + 18, tile.y + 33, live ? kGoodGreen : kTextMuted, false, true);
+    };
+
     // 2. Middle 80% Area: square PC tiles and landscape game covers
     const int n_tiles = main_tile_count();
     tile_focus_ = std::clamp(tile_focus_, 0, std::max(0, n_tiles - 1));
@@ -1993,6 +2148,7 @@ void AppUI::render_main_menu() {
                                   tile.x + 24, tile.y + 236, tile.w - 48, 28, kTextPrimary, true);
             } else if (i < static_cast<int>(config_.saved_hosts.size())) {
                 const auto& h = config_.saved_hosts[static_cast<size_t>(i)];
+                route_badge(h, tile);
                 const bool is_sel = config_.matches_selection(h);
                 const float isz = foc ? 156.0f : 140.0f;
                 draw_icon("icons", "desktop",
@@ -2035,6 +2191,7 @@ void AppUI::render_main_menu() {
                                   tile.x + 24, tile.y + 248, tile.w - 48, 28, kTextPrimary, true);
             } else {
                 const auto& h = config_.saved_hosts[static_cast<size_t>(i - 1)];
+                route_badge(h, tile);
                 const bool is_sel = config_.matches_selection(h);
                 const float isz = foc ? 148.0f : 134.0f;
                 draw_icon("icons", "desktop", tile.x + (tile.w - isz) * 0.5f, tile.y + 52.0f, isz, isz);
@@ -2148,10 +2305,11 @@ void AppUI::render_host_picker() {
 
 SDL_Rect AppUI::settings_tile_rect(int index) const {
     const bool grid = settings_tab_ == SettingsTab::App;
-    const int w = grid ? 306 : 330, h = grid ? 218 : 314;
+    const int cols = settings::columns(settings_tab_);
+    const int w = grid ? 306 : (cols == 4 ? 270 : 330), h = grid ? 218 : 314;
     constexpr int gap = 28;
-    const int x = (kLogicalW - 3 * w - 2 * gap) / 2 + (w + gap) * (index % 3);
-    const int y = 360 - (grid ? h + gap / 2 : h / 2) + (h + gap) * (index / 3);
+    const int x = (kLogicalW - cols * w - (cols - 1) * gap) / 2 + (w + gap) * (index % cols);
+    const int y = 360 - (grid ? h + gap / 2 : h / 2) + (h + gap) * (index / cols);
     const int lift = std::lround(settings_lift_[index] * 7);
     const int enter = std::lround((1.f - settings_entrance_) * (16 + 4 * index));
     return {x - lift, y + enter - 2 * lift, w + lift * 2, h + lift * 2};
@@ -2159,6 +2317,7 @@ SDL_Rect AppUI::settings_tile_rect(int index) const {
 
 SDL_Rect AppUI::settings_row_rect(int index) const {
     const int count = current_tab_row_count();
+    if (settings::bridge_page(settings_tab_)) return {650, 320 - count * 42 + index * 84, 550, 70};
     const int step = count == 2 ? 116 : (count == 1 ? 80 : 72);
     const int start = count <= 2 ? 360 - count * step / 2 : 124;
     const int slide = std::lround((1.f - settings_entrance_) * (14 + 2 * index));
@@ -2171,7 +2330,12 @@ std::string AppUI::settings_heading() const {
     const auto path = [&](const std::string& part) { title += " / " + part; };
     if (settings_game_.game_id) path(settings_game_.title);
     if (settings::quality(settings_tab_)) path(i18n_.tr("stream_quality"));
-    else if (settings_tab_ == SettingsTab::Network) path(i18n_.tr("tab_network"));
+    else if (settings_tab_ == SettingsTab::About) path(i18n_.tr("about_title"));
+    else if (settings_tab_ == SettingsTab::Network || settings::bridge_page(settings_tab_)) {
+        path(i18n_.tr("tab_network"));
+        if (settings::bridge_page(settings_tab_)) path("Bridge");
+        if (settings_tab_ == SettingsTab::BridgePair) path(i18n_.tr("bridge_add_pc"));
+    }
     else if (settings_tab_ != SettingsTab::Game) {
         path(i18n_.tr("tab_app"));
         for (auto tile : settings::tiles(SettingsTab::App)) {
@@ -2229,6 +2393,106 @@ void AppUI::render_settings_tiles() {
     draw_footer(actions, {{"b", i18n_.tr("act_back")}});
 }
 
+void AppUI::render_prompt() {
+    const auto& fg = active_fonts();
+    const bool update = prompt_ == Prompt::Update;
+    deko_.draw_rect(0, 0, 1280, 720, 0, 0, 0, 202);
+    draw_rounded_card({210, 182, 860, 358}, kCardColor, kWarnYellow, 14, 3);
+    const auto title = update ? "SwitchLink " + updater_.pending_version() : "SwitchLink Bridge";
+    draw_text(fg.title, title, 640, 241, kWarnYellow, true, true);
+    draw_text_wrapped(fg.body, i18n_.tr(update ? "update_warning" : "bridge_alpha"),
+                      252, 300, 776, 32, kTextPrimary, true);
+    draw_rounded_card(kPromptCancel, kPanelColor, kBorderNormal, 10, 1);
+    draw_rounded_card(kPromptConfirm, kCardFocus, kBorderFocus, 10, 2);
+    draw_button_hint("b", i18n_.tr("prompt_cancel"), kPromptCancel.x + 24, kPromptCancel.y + 32);
+    draw_button_hint("a", i18n_.tr(update ? "update_download" : "prompt_continue"),
+                     kPromptConfirm.x + 24, kPromptConfirm.y + 32);
+}
+
+void AppUI::render_about() {
+    const auto& fg = active_fonts();
+    draw_text(fg.title, "SwitchLink " SWITCHLINK_VERSION, 640, 96, kTextPrimary, true, true);
+    draw_text(fg.small, "Git · " SWITCHLINK_REVISION, 640, 141, kTextMuted, true, true);
+    draw_rounded_card(kRepositoryButton, kCardFocus, kBorderFocus, 10, 2);
+    draw_text(fg.body, kRepository, 640, 195, kTextPrimary, true, true);
+    for (int i = 0; i < 2; ++i) {
+        const SDL_Rect card{kRepositoryButton.x + i * 384, 236, 360, 400};
+        draw_rounded_card(card, kPanelColor, kBorderNormal, 14, 2);
+        draw_icon("qr", i ? "github_issues" : "tg", card.x + 16, card.y + 16, 328, 328);
+        draw_text(fg.body, i ? "GitHub Issues" : "Telegram",
+                  card.x + card.w / 2, card.y + card.h - 28, kTextPrimary, true, true);
+    }
+    draw_footer({{"a", i18n_.tr("about_repository")}}, {{"b", i18n_.tr("act_back")}});
+    const auto& report = i18n_.tr("about_report");
+    int width = 0;
+    TTF_SizeUTF8(fg.small, report.c_str(), &width, nullptr);
+    draw_icon("icons", "feedback", 620 - width / 2, 672, 30, 30);
+    draw_text(fg.small, report, 660, 687, kTextMuted, true, true);
+}
+
+void AppUI::render_bridge() {
+    const auto& fg = active_fonts();
+    const bool pairing = settings_tab_ == SettingsTab::BridgePair;
+    const auto selected = bridge_selection();
+    const auto* host = selected.host;
+    const bool local = host && telemetry_.routes.get(host->client_id).recent() == Route::Lan;
+    const int count = current_tab_row_count();
+    settings_focus_ = std::clamp(settings_focus_, 0, count - 1);
+    draw_rounded_card({80, 110, 520, 490}, kPanelColor, kBorderNormal, 16, 2);
+    draw_vgradient(83, 113, 514, 260, 80, 160, 255, 27, 0);
+    draw_text(fg.body, i18n_.tr(pairing ? "row_host" : "bridge_linked_pc"),
+              340, 163, kTextMuted, true, true);
+    draw_icon("icons", host ? "desktop" : "cast-pause", 280, 205, 120, 120);
+    if (selected.count > 1) {
+        draw_icon("buttons", "l", kBridgePrevious.x + 20, kBridgePrevious.y + 25, 44, 44);
+        draw_icon("buttons", "r", kBridgeNext.x + 20, kBridgeNext.y + 25, 44, 44);
+        draw_text(fg.small, std::to_string(selected.index + 1) + " / " + std::to_string(selected.count),
+                  340, 556, kTextMuted, true, true);
+    }
+    if (host) {
+        bridge_host_id_ = host->client_id;
+        const auto lines = settings::wrap(host->hostname.empty() ? host->ip : host->hostname, 436,
+            [&](const std::string& name) {
+                int width = 0;
+                TTF_SizeUTF8(fg.body, name.c_str(), &width, nullptr);
+                return width;
+            });
+        if (!lines.empty())
+            draw_text(fg.body, lines.front() + (lines.size() > 1 ? "…" : ""), 340, 366, kTextPrimary, true, true);
+        draw_text(fg.small, host->ip, 340, 404, kTextMuted, true, true);
+        draw_text(fg.body, i18n_.tr(pairing_host_id_ == host->client_id ? "bridge_connecting" :
+                                    pairing ? "bridge_unlinked" : "bridge_paired"),
+                  340, 467, pairing ? kTextPrimary : kGoodGreen, true, true);
+        draw_text(fg.small, i18n_.tr(local ? "bridge_lan_seen" : "bridge_lan_unknown"),
+                  340, 507, local ? kGoodGreen : kTextMuted, true, true);
+    } else {
+        draw_text_wrapped(fg.body, i18n_.tr(pairing ? "bridge_first_steam" : "bridge_empty"),
+                          119, 379, 442, 31, kTextMuted, true);
+    }
+
+    const char* labels[] = {pairing ? "bridge_link" : "bridge_add_pc", "bridge_test", "bridge_remove"};
+    const char* icons[] = {pairing ? "cast" : "add", "network-check", "cast-pause"};
+    for (int i = 0; i < count; ++i) {
+        const bool focus = i == settings_focus_;
+        const auto r = settings_row_rect(i);
+        draw_rounded_card(r, focus ? kCardFocus : kCardColor, focus ? kBorderFocus : kBorderNormal,
+                          12, focus ? 3 : 1);
+        draw_icon("icons", icons[i], r.x + 20, r.y + 17, 36, 36);
+        draw_text(fg.body, i18n_.tr(labels[i]), r.x + 76, r.y + 35,
+                  pairing && (!local || pairing_host_id_) ? kTextMuted : kTextPrimary, false, true);
+    }
+    const auto* description = pairing ? (local ? "bridge_code_help" : "bridge_need_lan")
+        : settings_focus_ == 1 ? "desc_bridge_test"
+        : settings_focus_ == 2 ? "desc_bridge_remove" : "desc_bridge";
+    draw_text_wrapped(fg.small, i18n_.tr(description), 660, 468, 530, 25, kTextMuted, true);
+    std::vector<std::pair<std::string, std::string>> actions{{"a", i18n_.tr("act_select")}};
+    if (selected.count > 1) {
+        actions.emplace_back("l", "");
+        actions.emplace_back("r", i18n_.tr("bridge_change_pc"));
+    }
+    draw_footer(actions, {{"b", i18n_.tr("act_back")}});
+}
+
 void AppUI::render_settings() {
     if (editor_.active()) { editor_.draw(); return; }
     const auto& fg = active_fonts();
@@ -2247,6 +2511,8 @@ void AppUI::render_settings() {
         if (!lines.empty()) heading = lines.front() + "…";
     }
     draw_text(font, heading, 640, 33, kTextPrimary, true, true);
+    if (settings_tab_ == SettingsTab::About) { render_about(); return; }
+    if (settings::bridge_page(settings_tab_)) { render_bridge(); return; }
     if (settings_tab_ == SettingsTab::Language) {
         render_language_picker(false);
         return;
@@ -2290,13 +2556,14 @@ void AppUI::render_settings() {
             {i18n_.tr("row_preset"),      preset_display_name(prof.preset),        "icons", "display-settings", "desc_preset"},
             {i18n_.tr("row_resolution"),  res_str,                                 "icons", res_ico,            "desc_resolution"},
             {i18n_.tr("row_fps"),         std::to_string(prof.fps) + " FPS",       "icons", fps_ico,            "desc_fps"},
-            {i18n_.tr("row_bitrate"),     bitrate_display_name(prof.bitrate_kbps), "icons", "network-check",    "desc_bitrate"},
+            {i18n_.tr("row_bitrate"),     bitrate_display_name(prof.bitrate_kbps), "icons", "wifi-3-bar",       "desc_bitrate"},
             {i18n_.tr("row_quality"),     quality_display_name(prof.host_quality), "icons", "stars",            "desc_quality"},
             {i18n_.tr("row_filter"),      filter_display_name(prof.filter),        "icons", "panorama",         "desc_filter"},
-            {i18n_.tr("row_dynamic_res"), prof.dynamic_resolution ? i18n_.tr("val_on") : i18n_.tr("val_off"), "icons", "auto", "desc_dynamic_res"}
+            {i18n_.tr("row_dynamic_res"), prof.dynamic_resolution ? i18n_.tr("val_on") : i18n_.tr("val_off"), "icons", "check-box", "desc_dynamic_res"}
         };
     } else if (settings_tab_ == SettingsTab::Network) {
-        const char* codec_ico = (config_.codec == CodecPreference::Auto) ? "auto" : "hevc";
+        const char* codec_ico = config_.codec == CodecPreference::Auto ? "auto" :
+                                config_.codec == CodecPreference::HEVC ? "hevc" : "check";
         const auto* host = config_.selected_host();
         const std::string mac = host && !host->wake_mac.empty() ? host->wake_mac : "—";
         rows = {
@@ -2305,20 +2572,21 @@ void AppUI::render_settings() {
             {i18n_.tr("row_fec"),         config_.fec_enabled ? i18n_.tr("val_on") : i18n_.tr("val_off"), "icons", "fix", "desc_fec"},
             {i18n_.tr("row_net_test"),    i18n_.tr("act_select"), "icons", "network-check", "desc_net_test"},
             {i18n_.tr("row_auto_reconnect"), config_.auto_reconnect ? i18n_.tr("val_on") : i18n_.tr("val_off"),
-             "icons", "network-check", "desc_auto_reconnect"},
-            {i18n_.tr("row_wake_mac"), mac, "icons", "desktop", "desc_wake_mac"}
+             "icons", "reconnect", "desc_auto_reconnect"},
+            {i18n_.tr("row_wake_mac"), mac, "icons", "off", "desc_wake_mac"},
+            {"Bridge", i18n_.tr("act_select"), "icons", "cast", "desc_bridge"}
         };
     } else if (settings_tab_ == SettingsTab::Volume) {
         rows = {
             {i18n_.tr("row_ui_volume"), std::to_string(config_.ui_sound_volume) + "%", "icons", "sound", "desc_ui_volume"},
-            {i18n_.tr("stream_volume"), std::to_string(config_.stream_volume) + "%", "icons", "controller", "desc_stream_volume"}
+            {i18n_.tr("stream_volume"), std::to_string(config_.stream_volume) + "%", "icons", "cast-pause", "desc_stream_volume"}
         };
     } else if (settings_tab_ == SettingsTab::Controls) {
         rows = {
             {i18n_.tr("row_overlay"),     config_.overlay_enabled ? i18n_.tr("val_on") : i18n_.tr("val_off"), "icons", "overlay", "desc_overlay"},
-            {i18n_.tr("row_low_lat_vid"), config_.low_latency_video ? i18n_.tr("val_low_lat") : i18n_.tr("val_standard"), "icons", "flash", "desc_low_lat_vid"},
-            {i18n_.tr("row_low_lat_aud"), config_.low_latency_audio ? i18n_.tr("val_minimal") : i18n_.tr("val_standard"), "icons", "sound", "desc_low_lat_aud"},
-            {i18n_.tr("row_fast_input"),  config_.fast_vsync_input ? i18n_.tr("val_fast_125") : i18n_.tr("val_standard"), "icons", "flash", "desc_fast_input"},
+            {i18n_.tr("row_low_lat_vid"), config_.low_latency_video ? i18n_.tr("val_low_lat") : i18n_.tr("val_standard"), "icons", "clock-loader", "desc_low_lat_vid"},
+            {i18n_.tr("row_low_lat_aud"), config_.low_latency_audio ? i18n_.tr("val_minimal") : i18n_.tr("val_standard"), "icons", "box", "desc_low_lat_aud"},
+            {i18n_.tr("row_fast_input"),  config_.fast_vsync_input ? i18n_.tr("val_fast_125") : i18n_.tr("val_standard"), "icons", "controller", "desc_fast_input"},
             {i18n_.tr("row_touch_input"), config_.touch_input_enabled ? i18n_.tr("val_on") : i18n_.tr("val_off"), "icons", "touch", "desc_touch_input"},
             {i18n_.tr("row_left_deadzone"), std::to_string(config_.left_stick_deadzone) + "%", "buttons", "stick_l", "desc_deadzone"},
             {i18n_.tr("row_right_deadzone"), std::to_string(config_.right_stick_deadzone) + "%", "buttons", "stick_r", "desc_deadzone"},
@@ -2329,6 +2597,7 @@ void AppUI::render_settings() {
         const char* update_key = "act_select";
         switch (update_status) {
             case UpdateStatus::Idle: break;
+            case UpdateStatus::AwaitingConfirmation: update_key = "update_download"; break;
             case UpdateStatus::Checking: update_key = "update_checking"; break;
             case UpdateStatus::Downloading: update_key = "update_downloading"; break;
             case UpdateStatus::Current: update_key = "update_current"; break;
@@ -2586,7 +2855,9 @@ void AppUI::render_network_test() {
         }
     }
     if (nt.buckets_filled == 0 && !nt.finished) {
-        const std::string live_status = telemetry_.snapshot().status_text;
+        const auto stats = telemetry_.snapshot();
+        const auto live_status = stats.route == Route::Unknown ? stats.status_text :
+                                 route_label(stats) + " · " + stats.status_text;
         SDL_Rect pin_banner{chart.x + 28, chart.y + 76, chart.w - 56, 110};
         draw_rounded_card(pin_banner, SDL_Color{24, 38, 64, 248}, kWarnYellow, 12, 2);
         draw_text_wrapped(fg.body, live_status, pin_banner.x + 20, pin_banner.y + 38, pin_banner.w - 40, 28, kWarnYellow, true);
@@ -2751,6 +3022,8 @@ bool AppUI::render_streaming() {
         const auto& fg = active_fonts();
         const auto stats = telemetry_.snapshot();
         draw_text(fg.body, stats.status_text, kLogicalW / 2, kLogicalH / 2 - 20, kTextPrimary, true, true);
+        if (stats.route != Route::Unknown)
+            draw_text(fg.small, route_label(stats), kLogicalW / 2, kLogicalH / 2 + 28, kAccentHover, true, true);
         draw_footer({{"b", i18n_.tr("act_back")}}, {});
     }
 
@@ -2791,7 +3064,7 @@ void AppUI::render_overlay(const StreamStats& stats) {
     const auto& fg = active_fonts();
     constexpr int kLineStep = 24;
     const bool high_rate = stats.requested_fps > 60;
-    const int kLineCount = high_rate ? 14 : 13;
+    const int kLineCount = high_rate ? 15 : 14;
     SDL_Rect box{18, 18, 480, 16 + kLineCount * kLineStep};
     draw_rounded_card(box, SDL_Color{10, 14, 24, 210}, SDL_Color{90, 130, 200, 200}, 10, 2);
 
@@ -2800,6 +3073,10 @@ void AppUI::render_overlay(const StreamStats& stats) {
     int y = box.y + 8;
 
     draw_text(fg.small, "SwitchLink deko3d (" + filter_display_name(stream_profile().filter) + ")", x, y, kTextPrimary); y += kLineStep;
+    if (stats.route != Route::Unknown) {
+        draw_text(fg.small, route_label(stats), x, y, via_bridge(stats.route) ? kAccentHover : kGoodGreen);
+        y += kLineStep;
+    }
     draw_text(fg.small, i18n_.tr("ov_stream") + NalInspector::wire_codec_name(stats.wire_codec) + " (" + AppConfig::codec_to_string(stats.requested_codec) + ")", x, y, wire_color); y += kLineStep;
     { std::ostringstream oss; oss << i18n_.tr("ov_video") << stats.width << "x" << stats.height << " @ " << std::fixed << std::setprecision(1) << presentation_fps_ << " FPS (" << stats.fps << " dec.)"; draw_text(fg.small, oss.str(), x, y, kTextPrimary); } y += kLineStep;
     { std::ostringstream oss; oss << i18n_.tr("ov_bitrate") << std::fixed << std::setprecision(1) << stats.bitrate_mbps << " " << i18n_.tr("unit_mbps"); draw_text(fg.small, oss.str(), x, y, kTextPrimary); } y += kLineStep;
@@ -3104,22 +3381,11 @@ void AppUI::draw_text(TTF_Font* font, const std::string& text, int x, int y, SDL
 // Bug 4 fix: true pixel-measured word wrap using TTF_SizeUTF8
 void AppUI::draw_text_wrapped(TTF_Font* font, const std::string& text, int x, int y, int max_w, int line_step, SDL_Color color, bool center_x) {
     if (!font || text.empty() || max_w <= 10) return;
-    std::vector<std::string> lines;
-    std::istringstream iss(text);
-    std::string word, current;
-    while (iss >> word) {
-        std::string cand = current.empty() ? word : (current + " " + word);
-        int w = 0, h = 0;
-        TTF_SizeUTF8(font, cand.c_str(), &w, &h);
-        if (w <= max_w || current.empty()) {
-            current = std::move(cand);
-        } else {
-            lines.push_back(std::move(current));
-            current = word;
-        }
-    }
-    if (!current.empty()) lines.push_back(std::move(current));
-
+    const auto lines = settings::wrap(text, max_w, [&](const std::string& line) {
+        int width = 0;
+        TTF_SizeUTF8(font, line.c_str(), &width, nullptr);
+        return width;
+    });
     for (size_t i = 0; i < lines.size() && i < 3; ++i) {
         const int draw_x = center_x ? (x + max_w / 2) : x;
         draw_text(font, lines[i], draw_x, y + static_cast<int>(i) * line_step, color, center_x, false);
